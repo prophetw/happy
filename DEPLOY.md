@@ -737,19 +737,44 @@ python3 -I -B deploy/automation/worker-release.py \
 <a id="linux-worker-maintenance"></a>
 #### 3.1 Linux 用户维护
 
-4090Wsl2 使用 dev（UID 1000）和开启 linger 的用户管理器。维护器在独立用户单元中以 NoNewPrivileges 运行。Worker 仍由系统单元以 dev 身份运行，继续使用原 LoadCredential、KillMode=process、SendSIGKILL=no 和启动恢复配置。Worker 与 TestLoop 使用相同的四把锁。运行前检查 `systemctl is-active happy-worker-maintenance.socket`、`loginctl show-user dev -p Linger` 及 `/run/user/1000/bus`。
+维护通道通过根属 `config.json`（`/usr/local/lib/happy-worker-maintenance/config.json`，`0644`）驱动，安装时自动从真实账号（`User`/UID/GID/home）、运行中的 Worker 进程与 systemd 参数（`Group`、`KillMode`、`NoNewPrivileges`、`SendSIGKILL`、`/proc/<MainPID>/exe`、`worker.json`、`globalCli` 模式）检测，不按机器名分支、不开放全局免密 sudo。
 
-系统套接字由 dev 独占。每个连接按需启动一个系统程序，持有原 Worker 发布锁直至连接关闭。只读接口提供既有 drop-in 摘要和模板预检。变更仅接收 dev 的独立维护单元，限定 Worker 进程身份与安全属性，停机后只允许写入固定模板或按摘要和 inode 撤销该模板，再重载并启动原单元。系统程序不执行仓库脚本、不接收自由命令或路径。注册策略和密钥变更另行维护。缺失用户总线、套接字、权限或有效证据时停止，不调用 sudo、PowerShell、wsl.exe 或 /mnt/c。
+- 运行前检查：`systemctl is-active happy-worker-maintenance.socket`、`loginctl show-user <user> -p Linger` 及 `/run/user/<uid>/bus`。
+- 4090Wsl2（UID `1000`、`Group=dev`、`SendSIGKILL=no`、全局 CLI 为软链）与 MiniNeo（UID `1001`、GID `1002`、`Group=`、`SendSIGKILL=yes`、全局 CLI 为 wrapper 脚本需 `preserve`）共用同一套脚本。
+- 若尚未安装 `config.json`（如升级前已跑的 4090Wsl2），`worker-release.py` 继续兼容既有 4090Wsl2 默认值与在服 socket；安装后统一读取 `config.json` 并在 `gate.py`、`worker-release.py` 和 `worker-release-switch.py` 中严格校验相同边界。
 
-首次初始化由授权系统维护者持原四锁，核验机器、运行身份、两份冷备、干净主线及已审阅文件的 SHA-256。只从管理员持有的已核验副本安装文件，禁止 root 执行用户目录脚本。下列文件相对于 deploy/automation。已安装时先核对所有权和摘要，冲突时保留原件。
+系统套接字由 Worker 用户独占（`SocketMode=0600`）。每个连接按需启动 `gate.py`，持有根属 Worker 发布锁直至连接关闭。只读接口提供 `hashes` 与 `validate`；变更接口仅接收来自 `user-<uid>.slice/user@<uid>.service/app.slice/happy-automation-maintenance-*.service` 的独立用户单元，停机后仅允许写入固定 drop-in 模板或按摘要和 inode 撤销该模板，再 `daemon-reload` 并启动原单元。缺失用户总线、套接字、权限或边界漂移时直接拒绝，不调用 sudo、PowerShell、wsl.exe 或 `/mnt/c`。
 
-| 来源 | root 独占写入的安装位置 |
+##### 通用安装、更新与回滚
+
+将仓库 `deploy/automation/install-worker-maintenance.py` 与 `worker-maintenance-gate.py` 复制到 **root 独占目录**（如 `/root/happy-maint-stage`，目录 `0700`、文件 `0644`、`root:root`）并核验 SHA-256 后再以 root 执行（禁止 root 直接执行用户可改目录脚本）：
+
+```bash
+# 1) 只读预览检测结果（普通用户或 root 均可）
+python3 -I -B deploy/automation/install-worker-maintenance.py --detect
+
+# 2) 安装或更新（在 root 独占暂存目录执行；单锁宿主无需 --extra-lock）
+/usr/bin/python3 -I -B /root/happy-maint-stage/install-worker-maintenance.py --install
+# 若宿主有额外跨仓发布锁（如 4090Wsl2 的 Web / Owner / TestLoop 锁），显式传入：
+#   --extra-lock /home/dev/.local/state/happy-web-static-publish.lock:1000 \
+#   --extra-lock /home/dev/.local/state/workspace-gray-6a73b2c.cVn0BpAS/happy-workspace-owner-8989-release.lock:1000 \
+#   --extra-lock /run/user/1000/testloop-release-switch.lock:1000:create
+
+# 3) 只读状态核验（普通用户或 root 均可）
+python3 -I -B deploy/automation/install-worker-maintenance.py --status
+
+# 4) 回滚维护通道（需先确认无在途维护连接；不影响 Worker 进程、drop-in、锁与释放目录）
+/usr/bin/python3 -I -B /root/happy-maint-stage/install-worker-maintenance.py --rollback
+```
+
+| 安装文件 | root 独占写入路径 |
 | --- | --- |
-| worker-maintenance-gate.py | /usr/local/lib/happy-worker-maintenance/gate.py |
-| happy-worker-maintenance.socket | /etc/systemd/system/happy-worker-maintenance.socket |
-| happy-worker-maintenance@.service | /etc/systemd/system/happy-worker-maintenance@.service |
+| `worker-maintenance-gate.py` | `/usr/local/lib/happy-worker-maintenance/gate.py`（`0644`） |
+| 自动生成的宿主配置 | `/usr/local/lib/happy-worker-maintenance/config.json`（`0644`） |
+| 渲染后的 socket 单元 | `/etc/systemd/system/happy-worker-maintenance.socket`（`0644`） |
+| 渲染后的服务单元 | `/etc/systemd/system/happy-worker-maintenance@.service`（`0644`） |
 
-文件权限 0644，目录 0755。核验 unit 后由系统管理员执行 `systemctl daemon-reload` 和 `systemctl enable --now happy-worker-maintenance.socket`，核对 Worker 调用标识未变化。dev 将 `happy-worker-lock.conf` 放到 `~/.config/user-tmpfiles.d/`，核对其他用户 tmpfiles 规则后启用 `systemctl --user enable --now systemd-tmpfiles-setup.service`。重启时按原路径补齐 TestLoop 临时锁。若要撤销通道，先确认无在途维护、连接数为零，管理员禁用并停止该 socket，保留原服务、所有版本配置和回执。不要直接撤销生效的 drop-in。
+安装或更新时自动备份旧文件到 `/var/lib/happy-automation-maintenance/.maintenance-channel-backups/<时间戳>/`（`0700`），并核验安装前后 Worker `MainPID` 与 `InvocationID` 不变。若宿主需开机自动补齐用户态临时锁（如 4090Wsl2 的 TestLoop 锁），由该用户将 `happy-worker-lock.conf` 放到 `~/.config/user-tmpfiles.d/` 并启用 `systemctl --user enable --now systemd-tmpfiles-setup.service`。
 
 #### 运行中交接
 

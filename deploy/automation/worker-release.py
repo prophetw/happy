@@ -10,6 +10,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import shutil
 import signal
@@ -99,23 +100,65 @@ def read_json(path):
 
 SOCKET = '/run/happy-worker-maintenance.sock'
 USER_ROOT = Path('/home/dev/.local/state/happy-worker-maintenance')
+MAINTENANCE_CONFIG = Path('/usr/local/lib/happy-worker-maintenance/config.json')
 
 
-def user_manager():
-    require(os.geteuid() == 1000, 'DEV_USER_REQUIRED')
-    runtime = Path('/run/user/1000')
+def load_maintenance_config(config_path=None):
+    """Load root-owned host maintenance config when installed; fail closed if tampered."""
+    path = Path(config_path) if config_path is not None else MAINTENANCE_CONFIG
+    if not os.path.lexists(path):
+        return None
+    parent = path.parent
+    require(parent.resolve(strict=True) == parent, 'UNSAFE_MAINTENANCE_CONFIG')
+    pinfo = parent.lstat()
+    require(stat.S_ISDIR(pinfo.st_mode) and pinfo.st_uid == 0 and not pinfo.st_mode & 0o022,
+            'UNSAFE_MAINTENANCE_CONFIG')
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
+            and not info.st_mode & 0o022 and path.resolve(strict=True) == path,
+            'UNSAFE_MAINTENANCE_CONFIG')
+    cfg = json.loads(path.read_text())
+    require(isinstance(cfg, dict) and cfg.get('schemaVersion') == 1, 'INVALID_MAINTENANCE_CONFIG')
+    required_str = (
+        'unit', 'user', 'home', 'killMode', 'sendSIGKILL', 'noNewPrivileges',
+        'dropinDir', 'workerConfig', 'workerEntry', 'nodeExecutable', 'releaseRoot',
+        'profile', 'queueBaseDir', 'machineIdFile', 'globalCli', 'globalCliMode',
+        'socket', 'userRoot',
+    )
+    require(all(isinstance(cfg.get(k), str) and cfg.get(k) for k in required_str), 'INVALID_MAINTENANCE_CONFIG')
+    require(isinstance(cfg.get('group', ''), str), 'INVALID_MAINTENANCE_CONFIG')
+    require(type(cfg.get('uid')) is int and cfg['uid'] > 0
+            and type(cfg.get('gid')) is int and cfg['gid'] >= 0, 'INVALID_MAINTENANCE_CONFIG')
+    entry = pwd.getpwuid(cfg['uid'])
+    require(entry.pw_name == cfg['user'] and entry.pw_gid == cfg['gid'], 'INVALID_MAINTENANCE_CONFIG')
+    require(cfg['globalCliMode'] in ('symlink', 'preserve'), 'INVALID_MAINTENANCE_CONFIG')
+    locks = cfg.get('locks')
+    require(isinstance(locks, list) and len(locks) >= 1
+            and all(isinstance(item, dict) and isinstance(item.get('path'), str)
+                    and type(item.get('expectedUid')) is int for item in locks)
+            and locks[0]['expectedUid'] == 0, 'INVALID_MAINTENANCE_CONFIG')
+    return cfg
+
+
+def user_manager(env=None):
+    expected_uid = env['uid'] if env and 'uid' in env else 1000
+    require(os.geteuid() == expected_uid, 'DEV_USER_REQUIRED')
+    runtime = Path(f'/run/user/{expected_uid}')
     bus = runtime / 'bus'
-    require(bus.is_socket() and bus.lstat().st_uid == 1000, 'USER_MANAGER_UNAVAILABLE')
+    require(bus.is_socket() and bus.lstat().st_uid == expected_uid, 'USER_MANAGER_UNAVAILABLE')
+    node_dir = (str(Path(env['nodeExecutable']).parent)
+                if env and env.get('nodeExecutable')
+                else '/home/dev/.local/share/pnpm/nodejs/22.22.0/bin')
     os.environ.update(XDG_RUNTIME_DIR=str(runtime), DBUS_SESSION_BUS_ADDRESS='unix:path=' + str(bus),
-                      PATH='/home/dev/.local/share/pnpm/nodejs/22.22.0/bin:/usr/bin:/bin',
+                      PATH=f'{node_dir}:/usr/bin:/bin',
                       GIT_TERMINAL_PROMPT='0', GIT_SSH_COMMAND='/usr/bin/ssh -o BatchMode=yes -o ConnectTimeout=10')
     os.umask(0o077)
 
 
-def worker_gate(stack):
+def worker_gate(stack, socket_path=None):
     conn = stack.enter_context(socket.socket(socket.AF_UNIX))
     conn.settimeout(65)
-    conn.connect(SOCKET)
+    conn.connect(socket_path or SOCKET)
     require(struct.unpack('3i', conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1] == 0,
             'UNTRUSTED_MAINTENANCE_SOCKET')
     stream = stack.enter_context(conn.makefile('rb'))
@@ -134,10 +177,42 @@ def worker_gate(stack):
     return request
 
 
-def default_runtime_env():
+def default_runtime_env(config_path=None):
+    cfg = load_maintenance_config(config_path)
+    if cfg is not None:
+        return {
+            'fromConfig': True,
+            'userMode': os.geteuid() != 0,
+            'unit': cfg['unit'],
+            'user': cfg['user'],
+            'uid': cfg['uid'],
+            'gid': cfg['gid'],
+            'group': cfg.get('group', ''),
+            'sendSIGKILL': cfg['sendSIGKILL'],
+            'workerConfig': cfg['workerConfig'],
+            'releaseRoot': cfg['releaseRoot'],
+            'dev': Path(cfg['home']),
+            'profile': Path(cfg['profile']),
+            'globalCli': Path(cfg['globalCli']),
+            'globalCliMode': cfg['globalCliMode'],
+            'nodeExecutable': cfg['nodeExecutable'],
+            'dropinDir': Path(cfg['dropinDir']),
+            'machineIdFile': Path(cfg['machineIdFile']),
+            'queueBaseDir': Path(cfg['queueBaseDir']),
+            'socket': cfg['socket'],
+            'userRoot': Path(cfg['userRoot']),
+            'locks': cfg['locks'],
+        }
     dev = Path('/home/dev')
     return {
         'userMode': os.geteuid() != 0,
+        'user': 'dev',
+        'uid': 1000,
+        'gid': 1000,
+        'sendSIGKILL': 'no',
+        'globalCliMode': 'symlink',
+        'socket': SOCKET,
+        'userRoot': USER_ROOT,
         'dev': dev,
         'profile': dev / '.happy',
         'globalCli': dev / '.local/bin/happy',
@@ -149,7 +224,7 @@ def default_runtime_env():
             {'path': '/var/lib/happy-automation-maintenance/.worker-release.lock', 'expectedUid': 0},
             {'path': str(dev / '.local/state/happy-web-static-publish.lock'), 'expectedUid': 1000},
             {'path': str(dev / '.local/state/workspace-gray-6a73b2c.cVn0BpAS/happy-workspace-owner-8989-release.lock'), 'expectedUid': 1000},
-            {'path': '/run/user/1000/testloop-release-switch.lock', 'expectedUid': 1000},
+            {'path': '/run/user/1000/testloop-release-switch.lock', 'expectedUid': 1000, 'create': True},
         ],
     }
 
@@ -976,7 +1051,7 @@ class ReleaseController:
         ):
             probe = _verify_regular_file(Path(cmd[1]), 'HELPER_CHANGED')
             cmd = [cmd[0], '--input-type=module', '--eval', probe.read_text(), '--', probe.name, *cmd[2:]]
-        full = ['/usr/sbin/runuser', '-u', 'dev', '--', *[str(x) for x in cmd]]
+        full = ['/usr/sbin/runuser', '-u', self.env.get('user', 'dev'), '--', *[str(x) for x in cmd]]
         return subprocess.run(full, input=stdin_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
 
     def _load_installed(self, stage_id):
@@ -1013,15 +1088,20 @@ class ReleaseController:
         return latest
 
     def _acquire_locks(self, stack, manifest):
-        locks = manifest.get('locks') or self.env['locks']
+        env_locks = self.env['locks']
+        locks = manifest.get('locks') or env_locks
         if self.env.get('userMode'):
-            require(locks == self.env['locks'], 'RELEASE_LOCK_CHANGED')
-            self.env['gate'] = worker_gate(stack)
-            locks = locks[1:]
+            def normalize(items):
+                return [(item['path'], item.get('expectedUid', self.env.get('uid', 1000))) for item in items]
+            require(normalize(locks) == normalize(env_locks), 'RELEASE_LOCK_CHANGED')
+            sock = self.env.get('socket')
+            self.env['gate'] = worker_gate(stack, sock) if sock and sock != SOCKET else worker_gate(stack)
+            locks = env_locks[1:]
+        allowed_create = {item['path'] for item in env_locks if item.get('create')}
         for item in locks:
             lock_path = Path(item['path'])
-            expected_uid = item.get('expectedUid', 1000)
-            create = os.O_CREAT if str(lock_path) == '/run/user/1000/testloop-release-switch.lock' else 0
+            expected_uid = item.get('expectedUid', self.env.get('uid', 1000))
+            create = os.O_CREAT if str(lock_path) in allowed_create or str(lock_path) == '/run/user/1000/testloop-release-switch.lock' else 0
             fd = os.open(lock_path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | create, 0o600)
             file_obj = stack.enter_context(os.fdopen(fd, 'rb'))
             info = os.fstat(file_obj.fileno())
@@ -1030,7 +1110,13 @@ class ReleaseController:
 
     def _verify_cli_link(self, entry):
         global_cli = Path(self.env['globalCli'])
-        expected_uid = 1000 if os.geteuid() == 0 else os.geteuid()
+        expected_uid = self.env.get('uid', 1000) if os.geteuid() == 0 else os.geteuid()
+        if self.env.get('globalCliMode') == 'preserve':
+            require(
+                global_cli.is_file() and not global_cli.is_symlink() and global_cli.lstat().st_uid == expected_uid,
+                'GLOBAL_CLI_ENTRY_CHANGED',
+            )
+            return
         require(
             global_cli.is_symlink() and global_cli.lstat().st_uid == expected_uid and global_cli.resolve(strict=True) == entry.resolve(strict=True),
             'GLOBAL_CLI_ENTRY_CHANGED',
@@ -1039,11 +1125,15 @@ class ReleaseController:
     def _replace_cli_link(self, previous, entry):
         global_cli = Path(self.env['globalCli'])
         self._verify_cli_link(previous)
+        if self.env.get('globalCliMode') == 'preserve':
+            return
+        expected_uid = self.env.get('uid', 1000)
+        expected_gid = self.env.get('gid', expected_uid)
         tmp = global_cli.with_name(f'.happy-release-link-{os.getpid()}')
         os.symlink(entry, tmp)
         try:
             if os.geteuid() == 0:
-                os.lchown(tmp, 1000, 1000)
+                os.lchown(tmp, expected_uid, expected_gid)
             os.replace(tmp, global_cli)
             m.sync(global_cli.parent)
             self._verify_cli_link(entry)
@@ -1074,7 +1164,8 @@ class ReleaseController:
     def _baseline_processes(self, state):
         pids = {x['pid'] for x in m.local(state['httpPort'], '/list').get('children', [])}
         worker = m.process(state['pid'])
-        expected_uid = state.get('uid', 1000 if os.geteuid() == 0 else os.geteuid())
+        default_uid = self.env.get('uid', 1000) if os.geteuid() == 0 else os.geteuid()
+        expected_uid = state.get('uid', default_uid)
         for path in Path('/proc').iterdir():
             if not path.name.isdigit() or int(path.name) == state['pid']:
                 continue
@@ -1119,8 +1210,9 @@ class ReleaseController:
         state = m.metadata()
         unit_props = m.unit()
         proc = m.process(int(unit_props['MainPID']))
-        boundary = dict(x.split('=', 1) for x in m.command(['systemctl', 'show', m.UNIT, '--all', '-p', 'SendSIGKILL', '-p', 'ExecStop', '-p', 'ExecStopPost']).splitlines())
-        require(boundary.get('SendSIGKILL') == 'no' and not boundary.get('ExecStop') and not boundary.get('ExecStopPost'), 'STOP_BOUNDARY_CHANGED')
+        expected_send_sigkill = self.env.get('sendSIGKILL', 'no')
+        boundary = dict(x.split('=', 1) for x in m.command(['systemctl', 'show', m.UNIT, '--all', '-p', 'SendSIGKILL', '-p', 'ExecStop', '-p', 'ExecStopPost']).splitlines() if '=' in x)
+        require(boundary.get('SendSIGKILL') == expected_send_sigkill and not boundary.get('ExecStop') and not boundary.get('ExecStopPost'), 'STOP_BOUNDARY_CHANGED')
         require(proc and state and proc['pid'] == state['pid'] == int(m.LOCK.read_text()) and str(old_dir / WORKER).encode() in proc['args'] and proc['exe'] == self.env['nodeExecutable'], 'OLD_WORKER_CHANGED')
         require(default_idle(worker_env(proc['pid'])), 'LIVE_IDLE_THRESHOLD_CHANGED')
 
@@ -1236,6 +1328,8 @@ class ReleaseController:
             'oldCliEntry': str(old_cli_dir / CLI),
             'newCliEntry': str(new_dir / CLI),
             'nodeExecutable': self.env['nodeExecutable'],
+            'workerUser': self.env.get('user', 'dev'),
+            'workerUID': self.env.get('uid', 1000),
             'machineID': reg['machineID'],
             'workerID': reg['id'],
             'queuePolicy': policy,
@@ -1389,12 +1483,14 @@ class ReleaseController:
                     'DEFAULT_IDLE_THRESHOLD_CHANGED',
                 )
                 self._replace_cli_link(Path(plan['oldCliEntry']), Path(plan['newCliEntry']))
+                preserve_cli = self.env.get('globalCliMode') == 'preserve'
+                cli_record = {'globalCLI': str(self.env['globalCli']), 'globalCLIUnchanged': True} if preserve_cli else {'globalCLI': plan['newCliEntry']}
                 switch.record(
                     'worker-verified',
                     installedDropinIdentity=switch.dropin_identity,
-                    globalCLI=plan['newCliEntry'],
                     dropin=plan['dropin'],
                     idleThresholdMs=1800000,
+                    **cli_record,
                 )
                 return _sync_summary(self.root, pins, manifest)
             except Exception as error:
@@ -1457,13 +1553,15 @@ class ReleaseController:
             switch.recover()
             require(switch.report['phase'] == 'original-worker-restored', 'ROLLBACK_NOT_CONFIRMED')
             self._replace_cli_link(Path(plan['newCliEntry']), Path(plan['oldCliEntry']))
+            preserve_cli = self.env.get('globalCliMode') == 'preserve'
+            cli_record = {'globalCLI': str(self.env['globalCli']), 'globalCLIUnchanged': True} if preserve_cli else {'globalCLI': plan['oldCliEntry']}
             try:
                 self._verify_retention(plan, attempt_dir, proc['pid'], 'queue-after-rollback.json')
                 require(not switch.report.get('changedOriginalSessionPIDs'), 'SESSION_IDENTITY_CHANGED')
             except Exception:
-                switch.record('recovery-unconfirmed', rollback='operator-required', globalCLI=plan['oldCliEntry'])
+                switch.record('recovery-unconfirmed', rollback='operator-required', **cli_record)
                 raise
-            switch.record('rollback-complete', globalCLI=plan['oldCliEntry'])
+            switch.record('rollback-complete', **cli_record)
             return _sync_summary(self.root, pins, manifest)
 
     def live(self):
@@ -1473,8 +1571,12 @@ class ReleaseController:
             pid = int(unit['MainPID'])
             proc = m.process(pid)
             state = m.metadata()
-            require(unit['ActiveState'] == 'active' and unit['User'] == 'dev' and unit['KillMode'] == 'process'
-                    and proc and proc['uid'] == 1000 and state and state['pid'] == pid == int(m.LOCK.read_text())
+            expected_user = self.env.get('user', 'dev')
+            expected_uid = self.env.get('uid', 1000)
+            require(unit['ActiveState'] == 'active' and unit['User'] == expected_user and unit['KillMode'] == 'process'
+                    and ('group' not in self.env or unit.get('Group', '') == self.env['group'])
+                    and ('sendSIGKILL' not in self.env or unit.get('SendSIGKILL') == self.env['sendSIGKILL'])
+                    and proc and proc['uid'] == expected_uid and state and state['pid'] == pid == int(m.LOCK.read_text())
                     and proc['exe'] == self.env['nodeExecutable'], 'WORKER_CHANGED')
             release = m.verify_release_directory(Path('/proc', str(pid), 'cwd').resolve().parents[1])
             require(str(release / WORKER).encode() in proc['args'], 'ENTRY_CHANGED')
@@ -1487,8 +1589,9 @@ class ReleaseController:
             status = m.local(state['httpPort'], '/status')
             require(status.get('connected') and status.get('machineId') == read_json(m.CONFIG)['registration']['machineID']
                     and m.unit()['InvocationID'] == unit['InvocationID'], 'WORKER_NOT_READY')
+            global_cli = str(self.env['globalCli']) if self.env.get('globalCliMode') == 'preserve' else str(release / CLI)
             return dict(pid=pid, release=str(release), sourceSHA=sha, connected=True, checkedFiles=len(files),
-                        globalCLI=str(release / CLI), systemDropIns=len(self.env['gate']('hashes')))
+                        globalCLI=global_cli, systemDropIns=len(self.env['gate']('hashes')))
 
     def status(self, stage_id=None):
         manifest = read_json(_verify_regular_file(self.root / 'manifest.json', 'MANIFEST_UNREADABLE'))
@@ -1525,6 +1628,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     env = default_runtime_env()
+    if env.get('fromConfig'):
+        m.configure(env)
+    user_root = Path(env.get('userRoot', USER_ROOT))
     if args.recovery_plan or args.recovery_apply:
         require(os.geteuid() == 0, 'ROOT_REQUIRED')
         maintenance = Path(env['locks'][0]['path']).parent
@@ -1538,7 +1644,7 @@ def main(argv=None):
                 unit = m.unit()
                 pid = int(unit['MainPID'])
                 proc = m.process(pid)
-                require(unit['ActiveState'] == 'active' and proc and proc['uid'] == 1000
+                require(unit['ActiveState'] == 'active' and proc and proc['uid'] == env.get('uid', 1000)
                         and m.LOCK.resolve(strict=True) == m.LOCK and m.LOCK.is_file()
                         and m.LOCK.stat().st_size < 32 and int(m.LOCK.read_text()) == pid, 'WORKER_CHANGED')
                 require(float(Path('/proc/uptime').read_text().split()[0])
@@ -1589,17 +1695,17 @@ def main(argv=None):
         root = Path(args.dest) if args.dest else Path(__file__).resolve().parent
         print(json.dumps(ReleaseController(root, env=env).status(args.stage), indent=2))
         return 0
-    user_manager()
+    user_manager(env)
     if args.live:
-        print(json.dumps(ReleaseController(USER_ROOT, env=env).live(), indent=2))
+        print(json.dumps(ReleaseController(user_root, env=env).live(), indent=2))
         return 0
     require(args.stage and STAGE_ID_RE.fullmatch(args.stage), 'STAGE_REQUIRED')
-    root = USER_ROOT / args.stage
+    root = user_root / args.stage
     if args.dest:
         require(Path(args.dest) == root, 'MAINTENANCE_PATH_CHANGED')
     if args.install:
-        USER_ROOT.mkdir(mode=0o700, exist_ok=True)
-        require(USER_ROOT.resolve() == USER_ROOT and not USER_ROOT.stat().st_mode & 0o077, 'UNSAFE_USER_ROOT')
+        user_root.mkdir(mode=0o700, exist_ok=True)
+        require(user_root.resolve() == user_root and not user_root.stat().st_mode & 0o077, 'UNSAFE_USER_ROOT')
         args.dest = str(root)
         require(args.manifest and args.stage and args.dest, 'INSTALL_ARGS_REQUIRED')
         result = install_stage(args.manifest, args.stage, args.dest, retry=args.retry, env=env)

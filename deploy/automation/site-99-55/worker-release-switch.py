@@ -22,9 +22,37 @@ ALLOWED_RELEASE_ROOT = pathlib.Path('/home/dev/.local/share/happy-automation/rel
 RUNTIME_PACKAGES = ('.', 'packages/happy-cli', 'packages/happy-agent', 'packages/happy-wire')
 WORKER = 'packages/happy-cli/bin/happy-control-worker.mjs'
 WORKER_MAIN = 'packages/happy-cli/dist/daemon/automationMain.mjs'
+WORKER_USER = 'dev'
+WORKER_UID = 1000
+WORKER_GROUP = None
+WORKER_SEND_SIGKILL = None
 MAX_DROPIN_NAME_BYTES = 180
 DROPIN_NAME_RE = re.compile(r'^[~A-Za-z0-9][~A-Za-z0-9._-]*\.conf$')
 DROPIN_SEQ_RE = re.compile(r'^~(\d{6})-[a-z0-9][a-z0-9._-]*\.conf$')
+
+
+def configure(env):
+    """Apply verified host configuration so no machine-specific defaults remain hardcoded."""
+    global UNIT, STATE, LOCK, CONFIG, ALLOWED_RELEASE_ROOT
+    global WORKER_USER, WORKER_UID, WORKER_GROUP, WORKER_SEND_SIGKILL
+    if env.get('unit'):
+        UNIT = env['unit']
+    if env.get('profile'):
+        profile = pathlib.Path(env['profile'])
+        STATE = profile / 'daemon.state.json'
+        LOCK = profile / 'daemon.state.json.lock'
+    if env.get('workerConfig'):
+        CONFIG = pathlib.Path(env['workerConfig'])
+    if env.get('releaseRoot'):
+        ALLOWED_RELEASE_ROOT = pathlib.Path(env['releaseRoot'])
+    if env.get('user'):
+        WORKER_USER = env['user']
+    if env.get('uid') is not None:
+        WORKER_UID = int(env['uid'])
+    if 'group' in env:
+        WORKER_GROUP = env['group']
+    if 'sendSIGKILL' in env:
+        WORKER_SEND_SIGKILL = env['sendSIGKILL']
 
 
 def dynamic_model_policy(previous):
@@ -261,14 +289,14 @@ def process(pid):
 
 
 def unit():
-    raw = command(['systemctl', 'show', UNIT, '-p', 'MainPID', '-p', 'ExecMainPID', '-p', 'ActiveState', '-p', 'SubState', '-p', 'KillMode', '-p', 'User', '-p', 'InvocationID', '-p', 'ExecMainStartTimestampMonotonic', '-p', 'DropInPaths'])
-    return {'InvocationID': '', **dict(s.split('=', 1) for s in raw.splitlines())}
+    raw = command(['systemctl', 'show', UNIT, '-p', 'MainPID', '-p', 'ExecMainPID', '-p', 'ActiveState', '-p', 'SubState', '-p', 'KillMode', '-p', 'User', '-p', 'Group', '-p', 'SendSIGKILL', '-p', 'InvocationID', '-p', 'ExecMainStartTimestampMonotonic', '-p', 'DropInPaths'])
+    return {'InvocationID': '', **dict(s.split('=', 1) for s in raw.splitlines() if '=' in s)}
 
 
 def metadata():
     if not STATE.exists(): return None
     info = STATE.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != 1000 or info.st_nlink != 1: raise RuntimeError('UNSAFE_DAEMON_METADATA')
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != WORKER_UID or info.st_nlink != 1: raise RuntimeError('UNSAFE_DAEMON_METADATA')
     return json.loads(STATE.read_text())
 
 
@@ -315,7 +343,10 @@ class Switch:
     def verify_base(self):
         if sha(self.plan['unitFragment']) != self.plan['unitSHA256']: raise RuntimeError('UNIT_CHANGED')
         u = unit()
-        if u['KillMode'] != 'process' or u['User'] != 'dev': raise RuntimeError('UNIT_PROCESS_BOUNDARY_CHANGED')
+        expected_user = self.plan.get('workerUser', WORKER_USER)
+        if u['KillMode'] != 'process' or u['User'] != expected_user: raise RuntimeError('UNIT_PROCESS_BOUNDARY_CHANGED')
+        if WORKER_GROUP is not None and u.get('Group', '') != WORKER_GROUP: raise RuntimeError('UNIT_PROCESS_BOUNDARY_CHANGED')
+        if WORKER_SEND_SIGKILL is not None and u.get('SendSIGKILL') != WORKER_SEND_SIGKILL: raise RuntimeError('UNIT_PROCESS_BOUNDARY_CHANGED')
         prior = self.plan.get('priorDropIns', [])
         hashes = self.gate('hashes') if self.gate else None
         for existing in prior:
@@ -401,11 +432,13 @@ class Switch:
             if u['InvocationID'] not in ['', owner['invocationID']] or (u['ActiveState'] not in ['inactive', 'failed'] and not (u['SubState'] == 'auto-restart' and u['InvocationID'] == owner['invocationID'])): raise RuntimeError('UNOWNED_WORKER_INVOCATION')
             return u
         p = process(pid)
-        if not p or pid != owner['pid'] or p['startTicks'] != owner['startTicks'] or u['InvocationID'] != owner['invocationID'] or owner['entry'] != expected_entry or p['uid'] != 1000 or expected_entry.encode() not in p['args'] or p['exe'] != self.plan['nodeExecutable']: raise RuntimeError('UNOWNED_WORKER_INVOCATION')
+        expected_uid = self.plan.get('workerUID', WORKER_UID)
+        if not p or pid != owner['pid'] or p['startTicks'] != owner['startTicks'] or u['InvocationID'] != owner['invocationID'] or owner['entry'] != expected_entry or p['uid'] != expected_uid or expected_entry.encode() not in p['args'] or p['exe'] != self.plan['nodeExecutable']: raise RuntimeError('UNOWNED_WORKER_INVOCATION')
         return u
 
     def capture_started(self, entry, started_us):
         end = time.monotonic() + 8; invocation = None
+        expected_uid = self.plan.get('workerUID', WORKER_UID)
         while time.monotonic() < end:
             u = self.verify_base(); pid = int(u['MainPID']); started = int(u['ExecMainStartTimestampMonotonic']); observed = u['InvocationID']
             if invocation is None and re.fullmatch('[a-f0-9]{32}', observed) and started >= started_us:
@@ -419,7 +452,7 @@ class Switch:
                     if p:
                         if self.owner['startTicks'] is not None and (pid != self.owner['pid'] or p['startTicks'] != self.owner['startTicks']): raise RuntimeError('UNOWNED_WORKER_INVOCATION')
                         self.owner.update({'pid': pid, 'startTicks': p['startTicks']})
-                        if p['uid'] == 1000 and entry.encode() in p['args'] and p['exe'] == self.plan['nodeExecutable']: return
+                        if p['uid'] == expected_uid and entry.encode() in p['args'] and p['exe'] == self.plan['nodeExecutable']: return
                 elif u['ActiveState'] == 'failed' or u['SubState'] == 'auto-restart': raise RuntimeError('STARTED_WORKER_EXITED')
             time.sleep(0.1)
         raise RuntimeError('STARTED_WORKER_NOT_IDENTIFIED')
@@ -444,9 +477,10 @@ class Switch:
 
     def ready(self, entry, old_pid):
         end = time.monotonic() + 55
+        expected_uid = self.plan.get('workerUID', WORKER_UID)
         while time.monotonic() < end:
             u = self.owned_unit(entry); pid = int(u['MainPID']); p = process(pid) if pid else None; m = metadata()
-            if p and p['uid'] == 1000 and pid != old_pid and entry.encode() in p['args'] and p['exe'] == self.plan['nodeExecutable'] and m and m.get('pid') == pid:
+            if p and p['uid'] == expected_uid and pid != old_pid and entry.encode() in p['args'] and p['exe'] == self.plan['nodeExecutable'] and m and m.get('pid') == pid:
                 try: status = local(m['httpPort'], '/status')
                 except OSError:
                     time.sleep(0.5); continue
@@ -472,7 +506,8 @@ class Switch:
         config_bytes, dropin_bytes = self.candidate_files()
         u = self.verify_base(); old = process(self.plan['oldPID']); m = metadata()
         verify_dropin_precedence(self.dropin, self.plan.get('expectedDropInPaths', [item['path'] for item in self.plan.get('priorDropIns', [])]))
-        if not old or old['startTicks'] != self.plan['oldStartTicks'] or self.plan['oldEntry'].encode() not in old['args'] or old['exe'] != self.plan['nodeExecutable'] or old['uid'] != 1000 or int(u['MainPID']) != old['pid'] or not m or m.get('pid') != old['pid']: raise RuntimeError('OLD_WORKER_IDENTITY_CHANGED')
+        expected_uid = self.plan.get('workerUID', WORKER_UID)
+        if not old or old['startTicks'] != self.plan['oldStartTicks'] or self.plan['oldEntry'].encode() not in old['args'] or old['exe'] != self.plan['nodeExecutable'] or old['uid'] != expected_uid or int(u['MainPID']) != old['pid'] or not m or m.get('pid') != old['pid']: raise RuntimeError('OLD_WORKER_IDENTITY_CHANGED')
         self.effective_entry(self.plan['oldEntry'])
         self.config_metadata()
         if sha(CONFIG) != self.plan['oldConfigSHA256'] or os.path.lexists(str(self.dropin)): raise RuntimeError('LIVE_CONFIG_CHANGED')
