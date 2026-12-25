@@ -469,15 +469,28 @@ function Inspect-HappyInstanceProcesses([string]$TargetInstallDir) {
     }
 
     $hostedDotRoots = New-Object 'System.Collections.Generic.HashSet[int]'
+    $activeTaskRoots = New-Object 'System.Collections.Generic.HashSet[int]'
     foreach ($proc in $allProcs) {
         $pidInt = [int]$proc.ProcessId
         if ($pidInt -eq $PID) { continue }
+        $exe = if ($proc.ExecutablePath) { [string]$proc.ExecutablePath } else { "" }
         $cmd = if ($proc.CommandLine) { [string]$proc.CommandLine } else { "" }
+        $exeUnderDir = ($exe.Length -gt 0 -and $exe.StartsWith($dirPrefix, [System.StringComparison]::OrdinalIgnoreCase))
         $isHostedDot = (
             ($cmd.IndexOf($hostedDotScript, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or
             (($cmd.IndexOf("happy-hosted-dot.mjs", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -and ($cmd.IndexOf($dotsPrefix, [System.StringComparison]::OrdinalIgnoreCase) -ge 0))
         )
-        if ($isHostedDot) { [void]$hostedDotRoots.Add($pidInt) }
+        if ($isHostedDot) {
+            [void]$hostedDotRoots.Add($pidInt)
+            continue
+        }
+        $isDetachedTaskRoot = (
+            $exeUnderDir -and (
+                ($cmd.IndexOf("packages\happy-cli\dist\index.mjs", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or
+                ($cmd.IndexOf("packages\happy-cli\bin\happy.mjs", [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
+            )
+        )
+        if ($isDetachedTaskRoot) { [void]$activeTaskRoots.Add($pidInt) }
     }
 
     # Descendants of verified Hosted Dot producers (codex app-server, stdio MCP gateways, conhost)
@@ -491,6 +504,26 @@ function Inspect-HappyInstanceProcesses([string]$TargetInstallDir) {
         if ($byParent.ContainsKey($cur)) {
             foreach ($childPid in $byParent[$cur]) {
                 if ($hostedDotTreePids.Add($childPid)) { $queue.Enqueue($childPid) }
+            }
+        }
+    }
+
+    # Descendants of detached Happy coding tasks (index.mjs -> codex app-server -> happy-mcp.mjs)
+    # MUST always be protected as ActiveTaskProcesses and never misclassified as HostedDotProcesses.
+    $activeTaskTreePids = New-Object 'System.Collections.Generic.HashSet[int]'
+    $taskQueue = New-Object 'System.Collections.Generic.Queue[int]'
+    foreach ($rootPid in $activeTaskRoots) {
+        if (-not $hostedDotTreePids.Contains($rootPid) -and $activeTaskTreePids.Add($rootPid)) {
+            $taskQueue.Enqueue($rootPid)
+        }
+    }
+    while ($taskQueue.Count -gt 0) {
+        $cur = $taskQueue.Dequeue()
+        if ($byParent.ContainsKey($cur)) {
+            foreach ($childPid in $byParent[$cur]) {
+                if (-not $hostedDotTreePids.Contains($childPid) -and $activeTaskTreePids.Add($childPid)) {
+                    $taskQueue.Enqueue($childPid)
+                }
             }
         }
     }
@@ -525,23 +558,24 @@ function Inspect-HappyInstanceProcesses([string]$TargetInstallDir) {
         $isRecordedLauncher = ($null -ne $recordedLauncherPid -and $pidInt -eq $recordedLauncherPid -and ($exeUnderDir -or $cmdTargetsLauncher))
         $isRecordedWorker = ($null -ne $recordedWorkerPid -and $pidInt -eq $recordedWorkerPid -and ($exeUnderDir -or $cmdTargetsWorker))
         $isOrphanHostedGateway = (
+            -not $activeTaskTreePids.Contains($pidInt) -and
             ($cmd.IndexOf("assistant-hosted-", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -and
             ($cmd.IndexOf($dotsPrefix, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
         )
+        $parentAlive = $byPid.ContainsKey([int]$proc.ParentProcessId)
         $isOrphanHostedCodex = (
+            -not $activeTaskTreePids.Contains($pidInt) -and
             ($proc.Name -ieq "codex.exe" -or $proc.Name -ieq "codex-code-mode-host.exe") -and
             $exeUnderDir -and
             (
-                ($cmd.IndexOf("app-server", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or
                 ($cmd.IndexOf($codexDotsPrefix, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or
-                ($cmd.IndexOf($dotsPrefix, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
+                ($cmd.IndexOf($dotsPrefix, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or
+                ((-not $parentAlive) -and ($cmd.IndexOf("app-server", [System.StringComparison]::OrdinalIgnoreCase) -ge 0))
             )
         )
         $isDetachedHappyTask = (
-            $exeUnderDir -and -not $hostedDotTreePids.Contains($pidInt) -and (
-                ($cmd.IndexOf("packages\happy-cli\dist\index.mjs", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or
-                ($cmd.IndexOf("packages\happy-cli\bin\happy.mjs", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or
-                ($proc.Name -ieq "codex.exe")
+            $activeTaskTreePids.Contains($pidInt) -or (
+                $exeUnderDir -and -not $hostedDotTreePids.Contains($pidInt) -and ($proc.Name -ieq "codex.exe")
             )
         )
 
