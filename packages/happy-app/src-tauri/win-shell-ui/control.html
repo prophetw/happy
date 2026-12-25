@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Happy 本机状态与设置</title>
+  <link rel="stylesheet" href="control.css" />
+</head>
+<body>
+  <div class="container">
+    <header class="header">
+      <div>
+        <h1 id="headerTitle">Happy 本机状态与设置</h1>
+        <p id="headerMeta" class="muted">正在加载本机实例信息…</p>
+      </div>
+      <div class="header-actions">
+        <button id="btnOpenMain" class="btn primary" type="button">打开 Happy</button>
+        <button id="btnHideTray" class="btn secondary" type="button">隐藏到托盘</button>
+      </div>
+    </header>
+
+    <div id="confirmBanner" class="confirm-banner hidden" role="alertdialog" aria-live="assertive">
+      <div class="confirm-title">检测到进行中的活动任务</div>
+      <p id="confirmMessage" class="confirm-text"></p>
+      <div class="row">
+        <button id="btnConfirmCancel" class="btn secondary" type="button">取消（保留在途任务）</button>
+        <button id="btnConfirmProceed" class="btn danger" type="button">我已确认，继续执行</button>
+      </div>
+    </div>
+
+    <div id="feedbackBar" class="feedback hidden" aria-live="polite"></div>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>服务状态与恢复入口</h2>
+        <span id="diagBadge" class="badge">检测中</span>
+      </div>
+      <p id="diagDetail" class="desc">正在探测本机启动器、Worker 与正式站点连通性…</p>
+
+      <div class="grid-status">
+        <div class="stat-item">
+          <span class="stat-label">本机启动器</span>
+          <strong id="stLauncher">-</strong>
+        </div>
+        <div class="stat-item">
+          <span class="stat-label">本机 Worker</span>
+          <strong id="stWorker">-</strong>
+        </div>
+        <div class="stat-item">
+          <span class="stat-label">正式站点</span>
+          <strong id="stRemote">-</strong>
+        </div>
+        <div class="stat-item">
+          <span class="stat-label">活动任务</span>
+          <strong id="stTasks">-</strong>
+        </div>
+        <div class="stat-item">
+          <span class="stat-label">私有目录 ACL</span>
+          <strong id="stAcl">-</strong>
+        </div>
+        <div class="stat-item">
+          <span class="stat-label">本机 Dot 宿主</span>
+          <strong id="stDot">-</strong>
+        </div>
+      </div>
+
+      <div class="row actions-row">
+        <button id="btnStartService" class="btn primary" type="button">启动本机服务</button>
+        <button id="btnStartWorker" class="btn secondary" type="button">启动 Worker</button>
+        <button id="btnRestartService" class="btn secondary" type="button">重启服务</button>
+        <button id="btnStopService" class="btn danger" type="button">停止本机服务</button>
+        <button id="btnRepairAcl" class="btn secondary" type="button">原地修复权限</button>
+        <button id="btnRefresh" class="btn secondary" type="button">刷新探测</button>
+      </div>
+
+      <div class="row sub-actions">
+        <button id="btnOpenSetup" class="btn ghost" type="button">打开首次配置 (/setup)</button>
+        <button id="btnOpenConsole" class="btn ghost" type="button">打开本机控制台 (/client-setup)</button>
+        <button id="btnOpenFormalBrowser" class="btn ghost" type="button">在默认浏览器打开正式站点</button>
+        <button id="btnOpenLogs" class="btn ghost" type="button">打开日志目录</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>本地授权目录与开机自启</h2>
+      </div>
+      <div class="field">
+        <label for="projectDirDisplay">当前授权工作目录（不改写已有配对与数据）</label>
+        <div class="dir-row">
+          <input id="projectDirDisplay" type="text" readonly placeholder="尚未配置本地目录" />
+          <button id="btnPickDir" class="btn primary" type="button">选择本地目录…</button>
+        </div>
+      </div>
+
+      <div class="toggle-row">
+        <div>
+          <strong>开机自动启动（后台驻留系统托盘）</strong>
+          <div id="autostartDetail" class="muted small">当前用户级启动项（无需管理员权限，按实例隔离）</div>
+        </div>
+        <label class="switch">
+          <input id="chkAutostart" type="checkbox" />
+          <span class="slider"></span>
+        </label>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>受信任版本检查与升级提示</h2>
+        <span id="updateBadge" class="badge">未检查</span>
+      </div>
+      <div class="version-lines">
+        <div>已安装运行时版本：<code id="verPackage">-</code></div>
+        <div>桌面壳版本：<code id="verDesktop">-</code></div>
+        <div>受信任清单来源：<code id="verManifestUrl">-</code></div>
+      </div>
+      <p id="updateMessage" class="desc">仅校验与正式站点同源的 HTTPS 版本清单与 SHA-256，不自动静默覆盖运行中的服务。</p>
+      <div id="updateNotes" class="notes-box hidden"></div>
+      <div class="row">
+        <button id="btnCheckUpdate" class="btn secondary" type="button">检查版本更新</button>
+        <button id="btnDownloadUpdate" class="btn primary hidden" type="button">打开受信下载链接</button>
+        <button id="btnPrepUpgradeStop" class="btn danger hidden" type="button">升级前安全停服</button>
+      </div>
+    </section>
+
+    <footer class="footer-card">
+      <div class="lifecycle-note">
+        <strong>关闭与退出说明：</strong>
+        关闭窗口仅隐藏到托盘；「仅退出桌面窗口」会保留本机 Worker 与在途任务继续在后台运行；「停止本机服务 / 退出并停止」会先检查活动任务再优雅停服。
+      </div>
+      <div class="row">
+        <button id="btnQuitShellOnly" class="btn secondary" type="button">仅退出桌面窗口（保留服务）</button>
+        <button id="btnQuitAndStop" class="btn danger" type="button">退出并停止本机服务</button>
+      </div>
+    </footer>
+  </div>
+
+  <script src="control.js"></script>
+</body>
+</html>
