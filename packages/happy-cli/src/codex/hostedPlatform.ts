@@ -16,6 +16,7 @@ import { isAbsolute, join, parse, resolve } from 'node:path';
 import {
     collectWin32Descendants,
     deriveWin32BootID,
+    hasWin32ProcessTestProviderForTests,
     queryWin32ProcessSnapshotAsync,
     queryWin32ProcessSnapshotSync,
 } from 'happy-agent/automation';
@@ -23,6 +24,9 @@ import { z } from 'zod';
 
 const IS_WIN = process.platform === 'win32';
 const nativeRequire = createRequire(import.meta.url);
+const WIN32_IDENTITY_CACHE_TTL_MS = 2_000;
+const WIN32_IDENTITY_CACHE_MAX = 64;
+const win32IdentityCache = new Map<number, { identity: HostedProcessIdentity; verifiedAt: number }>();
 
 export type HostedProcessIdentity = { pid: number; start: string; boot: string };
 
@@ -187,7 +191,11 @@ export function acquireHostedFileLock(
 }
 
 /** Read OS-verified process identity (PID + start time + boot UUID). Returns null if exited. */
-export function readHostedProcessIdentity(pid: number, unsupportedError = 'hosted_lifecycle_platform_unsupported'): HostedProcessIdentity | null {
+export function readHostedProcessIdentity(
+    pid: number,
+    unsupportedError = 'hosted_lifecycle_platform_unsupported',
+    options?: { fresh?: boolean },
+): HostedProcessIdentity | null {
     if (process.platform === 'linux') {
         try {
             const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
@@ -209,35 +217,59 @@ export function readHostedProcessIdentity(pid: number, unsupportedError = 'hoste
             try { process.kill(pid, 0); }
             catch (error) {
                 const code = (error as NodeJS.ErrnoException).code;
-                if (code === 'ESRCH' || code === 'ENOENT') return null;
+                if (code === 'ESRCH' || code === 'ENOENT') {
+                    win32IdentityCache.delete(pid);
+                    return null;
+                }
                 if (code !== 'EPERM') throw error;
             }
         }
-        const snapshot = queryWin32ProcessSnapshotSync({ targetPids: [pid], includeAllProcesses: false });
+        const allowCache = !options?.fresh && !hasWin32ProcessTestProviderForTests();
+        if (allowCache) {
+            const cached = win32IdentityCache.get(pid);
+            if (cached && Date.now() - cached.verifiedAt < WIN32_IDENTITY_CACHE_TTL_MS) {
+                return cached.identity;
+            }
+        }
+        const snapshot = queryWin32ProcessSnapshotSync({ targetPids: [pid], includeAllProcesses: false, skipOwnerSid: true });
         if (!snapshot) throw new Error('hosted_process_snapshot_unavailable');
         const entry = snapshot.processes.get(pid);
-        if (!entry) return null;
+        if (!entry) {
+            win32IdentityCache.delete(pid);
+            return null;
+        }
         const startDigits = String(entry.creationTicks).replace(/[^0-9]/g, '');
         if (!startDigits) throw new Error('hosted_process_identity_invalid');
-        return hostedProcessIdentitySchema.parse({
+        const verified = hostedProcessIdentitySchema.parse({
             pid,
             start: startDigits,
             boot: deriveWin32BootID(snapshot.bootTimeMs),
         });
+        if (!hasWin32ProcessTestProviderForTests()) {
+            if (win32IdentityCache.size >= WIN32_IDENTITY_CACHE_MAX) {
+                const oldest = win32IdentityCache.keys().next().value;
+                if (oldest !== undefined) win32IdentityCache.delete(oldest);
+            }
+            win32IdentityCache.set(pid, { identity: verified, verifiedAt: Date.now() });
+        }
+        return verified;
     }
     throw new Error(unsupportedError);
 }
 
-export function isHostedProcessAlive(owner: HostedProcessIdentity | null): boolean {
+export function isHostedProcessAlive(owner: HostedProcessIdentity | null, options?: { fresh?: boolean }): boolean {
     if (!owner) return false;
     if (IS_WIN) {
         try { process.kill(owner.pid, 0); }
         catch (error) {
             const code = (error as NodeJS.ErrnoException).code;
-            if (code === 'ESRCH' || code === 'ENOENT') return false;
+            if (code === 'ESRCH' || code === 'ENOENT') {
+                win32IdentityCache.delete(owner.pid);
+                return false;
+            }
         }
     }
-    const current = readHostedProcessIdentity(owner.pid);
+    const current = readHostedProcessIdentity(owner.pid, 'hosted_lifecycle_platform_unsupported', options);
     return current !== null && current.pid === owner.pid && current.start === owner.start && current.boot === owner.boot;
 }
 

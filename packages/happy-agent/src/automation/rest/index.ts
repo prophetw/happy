@@ -54,6 +54,7 @@ export {
     getCurrentWin32OwnerSidSync,
     getCurrentWin32OwnerUidSync,
     getWin32BootIDSync,
+    hasWin32ProcessTestProviderForTests,
     isWin32BundledConhost,
     isWin32HostOrTest,
     isWin32ProcessTreeExitedAsync,

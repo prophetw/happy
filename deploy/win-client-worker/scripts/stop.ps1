@@ -69,6 +69,26 @@ if ($stopWorker -and (Test-Path -LiteralPath $configPath -PathType Leaf)) {
         } else {
             Write-Host "Windows Native Worker: runtime missing, nothing to stop"
         }
+
+        # Verify zero instance-owned Worker or Hosted Dot residue remains; preserve detached coding tasks.
+        $remaining = Inspect-HappyInstanceProcesses $InstallDir
+        if ($remaining.HostedDotRoots.Count -gt 0) {
+            foreach ($hd in $remaining.HostedDotRoots) {
+                try { & taskkill.exe /PID $hd.ProcessId /T /F 2>&1 | Out-Null } catch {}
+            }
+            Start-Sleep -Milliseconds 400
+            $remaining = Inspect-HappyInstanceProcesses $InstallDir
+        }
+        if ($remaining.HostedDotProcesses.Count -gt 0) {
+            foreach ($hp in $remaining.HostedDotProcesses) {
+                try { Stop-Process -Id $hp.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
+            }
+            Start-Sleep -Milliseconds 300
+            $remaining = Inspect-HappyInstanceProcesses $InstallDir
+        }
+        if ($remaining.ActiveTaskProcesses.Count -gt 0) {
+            Write-Host "Preserved $($remaining.ActiveTaskProcesses.Count) active detached task process(es) (PID: $(($remaining.ActiveTaskProcesses | ForEach-Object { $_.ProcessId }) -join ', '))"
+        }
     } elseif ($cfg.wslDistro -and $cfg.wslStateDir) {
         $wslOpsPath = Join-Path $InstallDir "scripts\wsl-ops.sh"
         $wslOpsSh = "/mnt/" + $wslOpsPath.Substring(0,1).ToLowerInvariant() + "/" + $wslOpsPath.Substring(3).Replace('\', '/')

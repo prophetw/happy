@@ -1032,30 +1032,76 @@ async function probeExecutors(stateDir, cfg = {}) {
   };
 }
 
-function isWorkerRunning(stateDir) {
+function findRunningWin32InstanceWorkers(stateDir, excludePid = process.pid) {
+  if (!IS_WIN) return [];
+  const normState = resolve(stateDir).replace(/[\\/]+$/, '');
+  const parentDir = dirname(normState);
+  const ps = [
+    "$ErrorActionPreference='SilentlyContinue'",
+    "$installPrefix = ([System.IO.Path]::GetFullPath($env:HAPPY_INSPECT_INSTALL_DIR).TrimEnd('\\') + '\\')",
+    "$bootScript = [System.IO.Path]::GetFullPath((Join-Path $installPrefix 'worker-win\\worker-bootstrap.mjs'))",
+    "$cfgPath = [System.IO.Path]::GetFullPath((Join-Path $installPrefix 'config.json'))",
+    "$exPid = [int]$env:HAPPY_INSPECT_EXCLUDE_PID",
+    "$out = @()",
+    "foreach ($p in @(Get-CimInstance Win32_Process -Filter \"Name='node.exe'\")) {",
+    "  $pidInt = [int]$p.ProcessId",
+    "  if ($pidInt -eq $exPid -or $pidInt -eq $PID) { continue }",
+    "  $cmd = if ($p.CommandLine) { [string]$p.CommandLine } else { '' }",
+    "  $matchesBoot = ($cmd.IndexOf($bootScript, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or (($cmd.IndexOf('worker-bootstrap.mjs', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -and ($cmd.IndexOf($cfgPath, [System.StringComparison]::OrdinalIgnoreCase) -ge 0))",
+    "  if ($matchesBoot -and ($cmd -match '(?i)\\brun\\b')) { $out += $pidInt }",
+    "}",
+    "ConvertTo-Json -InputObject $out -Compress",
+  ].join('\n');
+  try {
+    const encoded = Buffer.from(ps, 'utf16le').toString('base64');
+    const stdout = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 8000,
+      windowsHide: true,
+      env: { ...process.env, HAPPY_INSPECT_INSTALL_DIR: parentDir, HAPPY_INSPECT_EXCLUDE_PID: String(excludePid) },
+    }).trim();
+    if (!stdout) return [];
+    const parsed = JSON.parse(stdout);
+    const arr = Array.isArray(parsed) ? parsed : (typeof parsed === 'number' ? [parsed] : []);
+    return arr.filter((n) => Number.isInteger(n) && n > 0 && n !== excludePid);
+  } catch {
+    return [];
+  }
+}
+
+function isWorkerRunning(stateDir, { checkLiveScan = false } = {}) {
   const pidFile = join(stateDir, 'worker.pid');
-  if (!existsSync(pidFile)) return { running: false, pid: null };
-  const raw = readFileSync(pidFile, 'utf8').trim();
-  const pid = Number(raw);
-  if (!Number.isInteger(pid) || pid <= 0) return { running: false, pid: null };
-  if (IS_WIN) {
-    const procFile = join(stateDir, 'worker.proc.json');
-    if (existsSync(procFile)) {
-      try {
-        const meta = JSON.parse(readFileSync(procFile, 'utf8'));
-        const bootTimeMs = Date.now() - os.uptime() * 1000;
-        if (typeof meta.startedAt === 'number' && meta.startedAt < bootTimeMs - 10_000) {
-          return { running: false, pid: null };
+  if (existsSync(pidFile)) {
+    const raw = readFileSync(pidFile, 'utf8').trim();
+    const pid = Number(raw);
+    if (Number.isInteger(pid) && pid > 0) {
+      let staleBeforeBoot = false;
+      if (IS_WIN) {
+        const procFile = join(stateDir, 'worker.proc.json');
+        if (existsSync(procFile)) {
+          try {
+            const meta = JSON.parse(readFileSync(procFile, 'utf8'));
+            const bootTimeMs = Date.now() - os.uptime() * 1000;
+            if (typeof meta.startedAt === 'number' && meta.startedAt < bootTimeMs - 10_000) {
+              staleBeforeBoot = true;
+            }
+          } catch {}
         }
-      } catch {}
+      }
+      if (!staleBeforeBoot) {
+        try {
+          process.kill(pid, 0);
+          return { running: true, pid };
+        } catch {}
+      }
     }
   }
-  try {
-    process.kill(pid, 0);
-    return { running: true, pid };
-  } catch {
-    return { running: false, pid: null };
+  if (IS_WIN && checkLiveScan) {
+    const live = findRunningWin32InstanceWorkers(stateDir, process.pid);
+    if (live.length > 0) return { running: true, pid: live[0] };
   }
+  return { running: false, pid: null };
 }
 
 async function buildRegistration(cfg, identity, projectInfo, stateDir) {
@@ -1473,6 +1519,106 @@ async function fetchRelayAccountId(relayURL, token) {
  * Reuses existing Happy terminal Web pairing (/v1/auth/request + /terminal/connect#key=...)
  * and automationMetadataMain (--preflight) to automatically fetch userID & machineID.
  */
+function normalizePairedRelayUrl(raw, expectedOrigin = '') {
+  const address = String(raw || '').trim();
+  if (!address || address.length > 4096 || /[\\\u0000-\u0020\u007f]/.test(address)) {
+    throw new Error('RELAY_BINDING_INVALID');
+  }
+  let url;
+  try {
+    url = new URL(address);
+  } catch {
+    throw new Error('RELAY_BINDING_INVALID');
+  }
+  const isLoopback = url.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname);
+  if (url.username || url.password || url.search || url.hash || /[?#]/.test(address) || (url.protocol !== 'https:' && !isLoopback)) {
+    throw new Error('RELAY_BINDING_INVALID');
+  }
+  if (expectedOrigin) {
+    let originUrl;
+    try {
+      originUrl = new URL(expectedOrigin);
+    } catch {
+      throw new Error('RELAY_BINDING_INVALID');
+    }
+    if (url.origin !== originUrl.origin) {
+      throw new Error('RELAY_BINDING_MISMATCH');
+    }
+  }
+  return `${url.origin}${url.pathname.replace(/\/+$/, '')}`;
+}
+
+function resolveConfiguredRelayUrl(cfg) {
+  const raw = cfg.relayURL || (cfg.remoteOrigin ? `${cfg.remoteOrigin}${cfg.relayPath || '/home-relay'}` : '');
+  return normalizePairedRelayUrl(raw, cfg.remoteOrigin || '');
+}
+
+/**
+ * Fail-closed verification & one-time legacy backfill of paired Relay binding across
+ * access.key, settings.json, and owner.json so env-stripped MCP subprocesses never
+ * drift or leak credentials to an unintended endpoint.
+ */
+async function ensurePairedRelayBinding(cfg, stateDir, happyHome, expectedUserID = '', { allowBackfill = false } = {}) {
+  const relayURL = resolveConfiguredRelayUrl(cfg);
+  const accessPath = join(happyHome, 'access.key');
+  const settingsPath = join(happyHome, 'settings.json');
+  const ownerPath = join(stateDir, 'owner.json');
+
+  const access = await readPrivateJson(accessPath);
+  if (!access || typeof access.token !== 'string' || !access.token) {
+    throw new Error('WORKER_NOT_PAIRED_ACCESS_KEY_MISSING');
+  }
+  const settings = existsSync(settingsPath) ? await readPrivateJson(settingsPath) : {};
+  if (settings === null || typeof settings !== 'object' || Array.isArray(settings)) {
+    throw new Error('RELAY_BINDING_SETTINGS_INVALID');
+  }
+  const owner = existsSync(ownerPath) ? await readPrivateJson(ownerPath) : null;
+
+  const checkStoredUrl = (raw) => {
+    if (raw === undefined || raw === null || raw === '') return false;
+    if (typeof raw !== 'string') throw new Error('RELAY_BINDING_MISMATCH');
+    if (normalizePairedRelayUrl(raw) !== relayURL) throw new Error('RELAY_BINDING_MISMATCH');
+    return true;
+  };
+
+  const hasAccessUrl = checkStoredUrl(access.serverUrl);
+  const hasSettingsUrl = checkStoredUrl(settings.serverUrl);
+  const hasOwnerUrl = owner ? checkStoredUrl(owner.relayURL) : true;
+
+  if (hasAccessUrl && hasSettingsUrl && hasOwnerUrl) {
+    return relayURL;
+  }
+  if (!allowBackfill) {
+    throw new Error('RELAY_BINDING_MISSING');
+  }
+  const targetUserID = String(expectedUserID || owner?.userID || '').trim();
+  if (!targetUserID) {
+    throw new Error('RELAY_BINDING_OWNER_MISSING');
+  }
+  // Never backfill a missing serverUrl without proving the token belongs to the
+  // expected paired account on this exact Relay endpoint.
+  let verifiedUserID = '';
+  try {
+    verifiedUserID = await fetchRelayAccountId(relayURL, access.token);
+  } catch (err) {
+    throw new Error(`RELAY_BINDING_VERIFY_FAILED:${err?.message || 'UNREACHABLE'}`);
+  }
+  if (verifiedUserID !== targetUserID) {
+    throw new Error('RELAY_BINDING_ACCOUNT_MISMATCH');
+  }
+  if (!hasAccessUrl) {
+    await writePrivate(accessPath, JSON.stringify({ ...access, serverUrl: relayURL }, null, 2) + '\n');
+  }
+  if (!hasSettingsUrl) {
+    await writePrivate(settingsPath, JSON.stringify({ ...settings, serverUrl: relayURL }, null, 2) + '\n');
+  }
+  if (owner && !hasOwnerUrl) {
+    await writePrivate(ownerPath, JSON.stringify({ ...owner, relayURL }, null, 2) + '\n');
+  }
+  logEvent('RELAY_BINDING_BACKFILLED', { relayOrigin: new URL(relayURL).origin });
+  return relayURL;
+}
+
 async function cmdWebPair(cfg, timeoutMs = 180000, { forceRebind = false } = {}) {
   const stateDir = ensurePrivateStateDir(cfg);
   await configureCustomCa(cfg, stateDir);
@@ -1590,7 +1736,7 @@ async function cmdWebPair(cfg, timeoutMs = 180000, { forceRebind = false } = {})
       join('happy', 'settings.json'),
     ]);
     if (backup) {
-      for (const rel of [join('happy', 'testloop-dot-intents'), 'codex', 'claude-api']) {
+      for (const rel of [join('happy', 'testloop-dot-intents'), 'codex', 'codex-dots', 'claude-api']) {
         if (existsSync(join(stateDir, rel))) renameSync(join(stateDir, rel), join(backup, rel));
       }
       for (const rel of accountFiles) rmSync(join(stateDir, rel), { force: true });
@@ -1653,7 +1799,8 @@ async function cmdWebPair(cfg, timeoutMs = 180000, { forceRebind = false } = {})
   // Verify and auto-discover userID & machineID via existing automationMetadataMain!
   const meta = await automationMetadataMain(['--expected-relay', relayURL]);
   const { userID, machineID } = meta.data;
-  await writePrivate(join(stateDir, 'owner.json'), JSON.stringify({ userID, machineID, pairedAt: new Date().toISOString(), method: 'web-terminal-pair' }, null, 2) + '\n');
+  await writePrivate(join(stateDir, 'owner.json'), JSON.stringify({ userID, machineID, relayURL, pairedAt: new Date().toISOString(), method: 'web-terminal-pair' }, null, 2) + '\n');
+  await ensurePairedRelayBinding(cfg, stateDir, canonicalHappyHome, userID, { allowBackfill: false });
 
   const { registration, statusObj } = await buildStatusSummary({ ...cfg, userID }, stateDir, identity, projectInfo, 'paired');
   await writePrivate(join(stateDir, 'registration.json'), JSON.stringify(registration, null, 2) + '\n');
@@ -2164,7 +2311,7 @@ async function cmdPair(cfg, accountFile) {
   const happyHomeDirectory = join(stateDir, 'happy');
   await mkdir(happyHomeDirectory, { recursive: true, mode: 0o700 });
   const canonicalHappyHome = realpathSync(happyHomeDirectory);
-  const relayURL = (cfg.relayURL || `${cfg.remoteOrigin}${cfg.relayPath || '/home-relay'}`).replace(/\/+$/, '');
+  const relayURL = resolveConfiguredRelayUrl(cfg);
   process.env.HAPPY_HOME_DIR = canonicalHappyHome;
   process.env.HAPPY_SERVER_URL = relayURL;
 
@@ -2180,7 +2327,8 @@ async function cmdPair(cfg, accountFile) {
     machineKey: Buffer.from(identity.machineKey, 'base64'),
   });
 
-  await writePrivate(join(stateDir, 'owner.json'), JSON.stringify({ userID: account.userID, machineID: identity.machineID, pairedAt: new Date().toISOString() }, null, 2) + '\n');
+  await writePrivate(join(stateDir, 'owner.json'), JSON.stringify({ userID: account.userID, machineID: identity.machineID, relayURL, pairedAt: new Date().toISOString() }, null, 2) + '\n');
+  await ensurePairedRelayBinding(cfg, stateDir, canonicalHappyHome, account.userID, { allowBackfill: false });
 
   if (account.apiKey) {
     await configureModelRuntime(stateDir, cfg, {
@@ -2211,7 +2359,9 @@ async function cmdRun(cfg) {
   if (!existsSync(join(happyHomeDirectory, 'access.key'))) {
     throw new Error('WORKER_NOT_PAIRED_ACCESS_KEY_MISSING');
   }
-  const relayURL = (cfg.relayURL || `${cfg.remoteOrigin}${cfg.relayPath || '/home-relay'}`).replace(/\/+$/, '');
+  // Fail closed on conflicting Relay binding; safely verify & backfill legacy
+  // installations whose access.key/settings.json lacked serverUrl.
+  const relayURL = await ensurePairedRelayBinding(cfg, stateDir, happyHomeDirectory, userID, { allowBackfill: true });
   const endpoint = cfg.controlEndpoint || `${cfg.remoteOrigin}/happy-control/v1`;
   const providersState = await loadProvidersState(stateDir, cfg);
   const runtimeEnv = await applyProviderRuntimeToState(stateDir, cfg, providersState);
@@ -2231,7 +2381,7 @@ async function cmdRun(cfg) {
   }
 
   if (IS_WIN) {
-    const existing = isWorkerRunning(stateDir);
+    const existing = isWorkerRunning(stateDir, { checkLiveScan: true });
     if (existing.running && existing.pid && existing.pid !== process.pid) {
       throw new Error(`WORKER_ALREADY_RUNNING:${existing.pid}`);
     }
@@ -2532,6 +2682,9 @@ async function watchLocalDot(cfg, stateDir, registration, happyHome, signal) {
         const enrollment = await readPrivateJson(join(stateDir, 'enrollment.json'));
         const machine = { enrollmentID: enrollment?.id, methods: enrollment?.registration?.methods, workerID: registration.id, machineID: registration.machineID, directory: registration.projects[0].directory };
         const syncModels = (dotRoot) => syncLocalDotModelCatalog(stateDir, dotRoot);
+        // Fail closed: access.key and settings.json must already carry the verified paired
+        // Relay URL so env-stripped stdio MCP gateways stay bound to the same Relay.
+        await ensurePairedRelayBinding(cfg, stateDir, happyHome, registration.userID, { allowBackfill: false });
         const runtimeEnv = JSON.parse(readFileSync(runtimeEnvFilePath(stateDir), 'utf8')).byAgent?.codex;
         if (runtimeEnv) {
           for (const key of runtimeEnv.unset || []) delete process.env[key];
@@ -2572,11 +2725,98 @@ async function cmdWorkerStatus(cfg) {
   }
 }
 
+function listOwnedDotRoots(stateDir) {
+  const dotsBase = join(stateDir, 'dots');
+  if (!existsSync(dotsBase)) return [];
+  const roots = [];
+  for (const entry of readdirSync(dotsBase, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const candidate = join(dotsBase, entry.name);
+    if (existsSync(join(candidate, 'hosted-dots')) || existsSync(join(candidate, 'assistant.sqlite')) || existsSync(join(candidate, 'workspace.json'))) {
+      roots.push(candidate);
+    }
+  }
+  return roots;
+}
+
+function findStuckWin32OwnedHostedDotPids(stateDir) {
+  if (!IS_WIN) return [];
+  const dotsDir = join(stateDir, 'dots');
+  if (!existsSync(dotsDir)) return [];
+  const ps = [
+    "$ErrorActionPreference='SilentlyContinue'",
+    "$dotsPrefix = ([System.IO.Path]::GetFullPath($env:HAPPY_INSPECT_DOTS_DIR).TrimEnd('\\') + '\\')",
+    "$out = @()",
+    "foreach ($p in @(Get-CimInstance Win32_Process)) {",
+    "  $cmd = if ($p.CommandLine) { [string]$p.CommandLine } else { '' }",
+    "  if (-not $cmd) { continue }",
+    "  $isHostedDot = ($cmd.IndexOf('happy-hosted-dot.mjs', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -and ($cmd.IndexOf($dotsPrefix, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)",
+    "  if ($isHostedDot) { $out += [int]$p.ProcessId }",
+    "}",
+    "ConvertTo-Json -InputObject $out -Compress",
+  ].join('\n');
+  try {
+    const encoded = Buffer.from(ps, 'utf16le').toString('base64');
+    const stdout = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 8000,
+      windowsHide: true,
+      env: { ...process.env, HAPPY_INSPECT_DOTS_DIR: dotsDir },
+    }).trim();
+    if (!stdout) return [];
+    const parsed = JSON.parse(stdout);
+    const arr = Array.isArray(parsed) ? parsed : (typeof parsed === 'number' ? [parsed] : []);
+    return arr.filter((n) => Number.isInteger(n) && n > 0 && n !== process.pid);
+  } catch {
+    return [];
+  }
+}
+
+async function stopOwnedHostedDotsSafely(stateDir) {
+  const roots = listOwnedDotRoots(stateDir);
+  let stoppedAny = false;
+  if (roots.length > 0 && existsSync(join(runtimeRoot, 'testloop.mjs'))) {
+    try {
+      const { stopHostedDots } = await importLocalModule(join(runtimeRoot, 'testloop.mjs'));
+      if (typeof stopHostedDots === 'function') {
+        for (const root of roots) {
+          try {
+            await stopHostedDots(root);
+            stoppedAny = true;
+          } catch {}
+        }
+      }
+    } catch {}
+  }
+  if (!IS_WIN) return stoppedAny;
+  // Verify no owned happy-hosted-dot.mjs producer for THIS instance's stateDir/dots remains stuck.
+  // Killing a verified Hosted Dot tree only stops its codex app-server & stdio MCP gateways,
+  // never detached user coding tasks (which belong to the Worker daemon, not Hosted Dot).
+  const stuckPids = findStuckWin32OwnedHostedDotPids(stateDir);
+  for (const pid of stuckPids) {
+    stoppedAny = true;
+    try {
+      execFileSync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
+        stdio: 'ignore',
+        timeout: 8000,
+        windowsHide: true,
+      });
+    } catch {}
+  }
+  return stoppedAny;
+}
+
 async function cmdStopWorker(cfg) {
   const stateDir = ensurePrivateStateDir(cfg);
-  const proc = isWorkerRunning(stateDir);
+  const proc = isWorkerRunning(stateDir, { checkLiveScan: true });
   const pidsToStop = new Set();
   if (proc.running && proc.pid) pidsToStop.add(proc.pid);
+  if (IS_WIN) {
+    for (const extraPid of findRunningWin32InstanceWorkers(stateDir, process.pid)) {
+      pidsToStop.add(extraPid);
+    }
+  }
 
   // Also check daemon.state.json for graceful HTTP /stop and daemon PID
   let daemonPort = null;
@@ -2594,9 +2834,10 @@ async function cmdStopWorker(cfg) {
   }
 
   if (pidsToStop.size === 0) {
+    const cleanedOrphanDots = await stopOwnedHostedDotsSafely(stateDir);
     rmSync(join(stateDir, 'worker.pid'), { force: true });
     rmSync(join(stateDir, 'worker.proc.json'), { force: true });
-    process.stdout.write('ALREADY_STOPPED\n');
+    process.stdout.write(cleanedOrphanDots ? 'STOPPED\n' : 'ALREADY_STOPPED\n');
     return;
   }
 
@@ -2622,8 +2863,9 @@ async function cmdStopWorker(cfg) {
     return false;
   };
 
-  // Wait generously for graceful HTTP /stop so detached child task runners stay alive for safe handoff.
-  if (!(await waitDead(12000))) {
+  // Wait generously (25s) for graceful HTTP /stop so watchLocalDot can finish
+  // stopHostedDots (up to 15s/Dot) while detached child coding tasks stay alive.
+  if (!(await waitDead(25000))) {
     for (const pid of pidsToStop) {
       if (!isPidAlive(pid)) continue;
       if (IS_WIN) {
@@ -2649,6 +2891,10 @@ async function cmdStopWorker(cfg) {
     }
   }
 
+  // Ensure any owned Hosted Dot processes belonging strictly to this instance's stateDir
+  // are cleanly shut down even if the Worker exited abruptly or timed out.
+  await stopOwnedHostedDotsSafely(stateDir);
+
   rmSync(join(stateDir, 'worker.pid'), { force: true });
   rmSync(join(stateDir, 'worker.proc.json'), { force: true });
   try {
@@ -2664,6 +2910,7 @@ const FACTORY_RESET_STATE_ENTRIES = [
   'happy',
   'credentials',
   'codex',
+  'codex-dots',
   'claude-api',
   'dots',
   'backups',

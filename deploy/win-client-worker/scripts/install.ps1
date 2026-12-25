@@ -159,65 +159,7 @@ function Get-NormalizedDirPrefix([string]$DirPath) {
 }
 
 function Inspect-TargetInstallProcesses([string]$TargetInstallDir) {
-    $dirPrefix = Get-NormalizedDirPrefix $TargetInstallDir
-    $serverScript = [System.IO.Path]::GetFullPath((Join-Path $TargetInstallDir "launcher\server.mjs"))
-    $workerScript = [System.IO.Path]::GetFullPath((Join-Path $TargetInstallDir "worker-win\worker-bootstrap.mjs"))
-    $configFile = [System.IO.Path]::GetFullPath((Join-Path $TargetInstallDir "config.json"))
-    $pidFile = Join-Path $TargetInstallDir "launcher.pid"
-    $recordedPid = $null
-    if (Test-Path $pidFile) {
-        $rawPid = (Get-Content -Raw -ErrorAction SilentlyContinue $pidFile)
-        if ($rawPid -and ($rawPid.Trim() -match '^\d+$')) {
-            $recordedPid = [int]$rawPid.Trim()
-        }
-    }
-
-    $launcherProcs = @()
-    $workerProcs = @()
-    $otherDirProcs = @()
-    $allProcs = @()
-    try {
-        $allProcs = @(Get-CimInstance Win32_Process -ErrorAction Stop)
-    } catch {
-        $allProcs = @()
-    }
-
-    foreach ($proc in $allProcs) {
-        if ([int]$proc.ProcessId -eq $PID) { continue }
-        $exe = if ($proc.ExecutablePath) { [string]$proc.ExecutablePath } else { "" }
-        $cmd = if ($proc.CommandLine) { [string]$proc.CommandLine } else { "" }
-        $exeUnderDir = ($exe.Length -gt 0 -and $exe.StartsWith($dirPrefix, [System.StringComparison]::OrdinalIgnoreCase))
-        $cmdTargetsLauncher = (
-            ($cmd.IndexOf($serverScript, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or
-            (($cmd.IndexOf("server.mjs", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -and ($cmd.IndexOf($configFile, [System.StringComparison]::OrdinalIgnoreCase) -ge 0))
-        )
-        $cmdTargetsWorker = (
-            ($cmd.IndexOf($workerScript, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or
-            (($cmd.IndexOf("worker-bootstrap.mjs", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -and ($cmd.IndexOf($configFile, [System.StringComparison]::OrdinalIgnoreCase) -ge 0))
-        )
-        $isRecordedLauncher = ($null -ne $recordedPid -and [int]$proc.ProcessId -eq $recordedPid -and ($exeUnderDir -or $cmdTargetsLauncher))
-
-        $entry = [PSCustomObject]@{
-            ProcessId      = [int]$proc.ProcessId
-            Name           = [string]$proc.Name
-            ExecutablePath = $exe
-            CommandLine    = $cmd
-        }
-        if ($isRecordedLauncher -or ($cmdTargetsLauncher -and ($exeUnderDir -or ($proc.Name -ieq "node.exe")))) {
-            $launcherProcs += $entry
-        } elseif ($cmdTargetsWorker -and ($exeUnderDir -or ($proc.Name -ieq "node.exe"))) {
-            $workerProcs += $entry
-        } elseif ($exeUnderDir) {
-            $otherDirProcs += $entry
-        }
-    }
-
-    return [PSCustomObject]@{
-        LauncherProcesses = @($launcherProcs)
-        WorkerProcesses   = @($workerProcs)
-        OtherDirProcesses = @($otherDirProcs)
-        RecordedPid       = $recordedPid
-    }
+    return Inspect-HappyInstanceProcesses $TargetInstallDir
 }
 
 function Test-FileUnlockedForWrite([string]$FilePath) {
@@ -840,6 +782,14 @@ $wasWorkerRunning = $false
 $installDirExists = Test-Path -LiteralPath $InstallDir -PathType Container
 if ($installDirExists) {
     $procInfo = Inspect-TargetInstallProcesses $InstallDir
+    if ($procInfo.ActiveTaskProcesses.Count -gt 0) {
+        [Console]::Error.WriteLine("[INSTALL_BLOCKED_ACTIVE_TASK]")
+        [Console]::Error.WriteLine("Refusing to overwrite '$InstallDir' while active detached coding task(s) are running from this directory:")
+        foreach ($tp in $procInfo.ActiveTaskProcesses) {
+            [Console]::Error.WriteLine("  PID=$($tp.ProcessId) Name=$($tp.Name) Exe=$($tp.ExecutablePath)")
+        }
+        exit 3
+    }
     if ($procInfo.OtherDirProcesses.Count -gt 0) {
         [Console]::Error.WriteLine("[INSTALL_BLOCKED_PROCESS_IN_USE]")
         [Console]::Error.WriteLine("Refusing to overwrite '$InstallDir' because unrelated process(es) are running from this directory:")
@@ -849,31 +799,19 @@ if ($installDirExists) {
         exit 3
     }
 
-    # Stop existing worker in whichever mode was previously active so two modes never run together
-    if ($existingMode -eq "wsl2" -and $existingConfig.wslDistro -and $existingConfig.wslStateDir) {
-        $prevWslOps = Convert-ToWslPath (Join-Path $PackageRoot "scripts\wsl-ops.sh")
-        $prevWStatus = (& wsl.exe -d ([string]$existingConfig.wslDistro) --exec /bin/bash $prevWslOps worker-status ([string]$existingConfig.wslStateDir) 2>$null | Out-String).Trim()
-        if ($prevWStatus -like "RUNNING:*") {
-            $wasWorkerRunning = ($existingMode -eq $resolvedRuntimeMode)
-            & wsl.exe -d ([string]$existingConfig.wslDistro) --exec /bin/bash $prevWslOps stop-worker ([string]$existingConfig.wslStateDir) 2>&1 | Out-Null
-            Write-Host "  - Stopped existing WSL2 Worker for '$SafeInstance'"
-        }
-    } elseif ($procInfo.WorkerProcesses.Count -gt 0 -or (Test-Path (Join-Path $InstallDir "state\worker.pid"))) {
-        $existingNode = Join-Path $InstallDir "runtime-win\node.exe"
-        $existingBoot = Join-Path $InstallDir "worker-win\worker-bootstrap.mjs"
-        if ((Test-Path $existingNode) -and (Test-Path $existingBoot) -and (Test-Path $configPath)) {
-            $stRes = Run-NodeWithOptionalCa $existingNode @($existingBoot, "worker-status", "--config", $configPath) ""
-            if ($stRes.Output -like "RUNNING:*") {
-                $wasWorkerRunning = ($existingMode -eq $resolvedRuntimeMode)
-                Run-NodeWithOptionalCa $existingNode @($existingBoot, "stop-worker", "--config", $configPath) "" | Out-Null
-                Write-Host "  - Stopped existing Native Windows Worker for '$SafeInstance'"
+    # 1. Gracefully close HappyDesktop.exe for this instance if running (never kills background tasks)
+    if ($procInfo.DesktopProcesses.Count -gt 0) {
+        $desktopStopped = Stop-HappyInstanceDesktopGracefully $InstallDir 8
+        if (-not $desktopStopped) {
+            foreach ($dp in @((Inspect-TargetInstallProcesses $InstallDir).DesktopProcesses)) {
+                try { Stop-Process -Id $dp.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
             }
+            Start-Sleep -Milliseconds 400
         }
-        foreach ($wp in $procInfo.WorkerProcesses) {
-            try { & taskkill.exe /PID $wp.ProcessId /T /F 2>&1 | Out-Null } catch {}
-        }
+        Write-Host "  - Closed existing Happy Desktop window for '$SafeInstance'"
     }
 
+    # 2. Stop Launcher first so it cannot auto-respawn Worker while upgrading
     if ($procInfo.LauncherProcesses.Count -gt 0) {
         foreach ($lp in $procInfo.LauncherProcesses) {
             try { Stop-Process -Id $lp.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
@@ -886,6 +824,75 @@ if ($installDirExists) {
         }
         Remove-Item -Force (Join-Path $InstallDir "launcher.pid") -ErrorAction SilentlyContinue
         Write-Host "  - Stopped existing Happy Web Launcher for '$SafeInstance'"
+    }
+
+    # 3. Stop existing worker + instance-owned Hosted Dots cleanly
+    if ($existingMode -eq "wsl2" -and $existingConfig.wslDistro -and $existingConfig.wslStateDir) {
+        $prevWslOps = Convert-ToWslPath (Join-Path $PackageRoot "scripts\wsl-ops.sh")
+        $prevWStatus = (& wsl.exe -d ([string]$existingConfig.wslDistro) --exec /bin/bash $prevWslOps worker-status ([string]$existingConfig.wslStateDir) 2>$null | Out-String).Trim()
+        if ($prevWStatus -like "RUNNING:*") {
+            $wasWorkerRunning = ($existingMode -eq $resolvedRuntimeMode)
+            & wsl.exe -d ([string]$existingConfig.wslDistro) --exec /bin/bash $prevWslOps stop-worker ([string]$existingConfig.wslStateDir) 2>&1 | Out-Null
+            Write-Host "  - Stopped existing WSL2 Worker for '$SafeInstance'"
+        }
+    } elseif ($procInfo.WorkerProcesses.Count -gt 0 -or $procInfo.HostedDotProcesses.Count -gt 0 -or (Test-Path (Join-Path $InstallDir "state\worker.pid"))) {
+        $existingNode = Join-Path $InstallDir "runtime-win\node.exe"
+        $existingBoot = Join-Path $InstallDir "worker-win\worker-bootstrap.mjs"
+        if ($procInfo.WorkerProcesses.Count -gt 0 -and $existingMode -eq $resolvedRuntimeMode) {
+            $wasWorkerRunning = $true
+        }
+        if ((Test-Path $existingNode) -and (Test-Path $existingBoot) -and (Test-Path $configPath)) {
+            $stRes = Run-NodeWithOptionalCa $existingNode @($existingBoot, "worker-status", "--config", $configPath) ""
+            if ($stRes.Output -like "RUNNING:*") {
+                $wasWorkerRunning = ($existingMode -eq $resolvedRuntimeMode)
+            }
+            Run-NodeWithOptionalCa $existingNode @($existingBoot, "stop-worker", "--config", $configPath) "" | Out-Null
+            Write-Host "  - Stopped existing Native Windows Worker for '$SafeInstance'"
+        }
+
+        # Wait up to 8s for graceful Hosted Dot & Worker exit, then clean up ONLY verified
+        # instance-owned Worker PIDs (without /T) and verified Hosted Dot producer trees
+        # (handles upgrading from older packages whose stop-worker left Hosted Dot processes alive).
+        $stopDeadline = (Get-Date).AddSeconds(8)
+        while ((Get-Date) -lt $stopDeadline) {
+            $post = Inspect-TargetInstallProcesses $InstallDir
+            if ($post.WorkerProcesses.Count -eq 0 -and $post.HostedDotProcesses.Count -eq 0) { break }
+            Start-Sleep -Milliseconds 300
+        }
+        $post = Inspect-TargetInstallProcesses $InstallDir
+        foreach ($wp in $post.WorkerProcesses) {
+            try { & taskkill.exe /PID $wp.ProcessId /F 2>&1 | Out-Null } catch {}
+        }
+        foreach ($hd in $post.HostedDotRoots) {
+            try { & taskkill.exe /PID $hd.ProcessId /T /F 2>&1 | Out-Null } catch {}
+        }
+        Start-Sleep -Milliseconds 400
+        $postAfterRoots = Inspect-TargetInstallProcesses $InstallDir
+        foreach ($hp in $postAfterRoots.HostedDotProcesses) {
+            try { Stop-Process -Id $hp.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
+        }
+        $cleanupDeadline = (Get-Date).AddSeconds(5)
+        while ((Get-Date) -lt $cleanupDeadline) {
+            $rem = Inspect-TargetInstallProcesses $InstallDir
+            if ($rem.WorkerProcesses.Count -eq 0 -and $rem.HostedDotProcesses.Count -eq 0) { break }
+            Start-Sleep -Milliseconds 250
+        }
+    }
+
+    $afterStop = Inspect-TargetInstallProcesses $InstallDir
+    if ($afterStop.ActiveTaskProcesses.Count -gt 0) {
+        [Console]::Error.WriteLine("[INSTALL_BLOCKED_ACTIVE_TASK]")
+        foreach ($tp in $afterStop.ActiveTaskProcesses) {
+            [Console]::Error.WriteLine("  ACTIVE_TASK PID=$($tp.ProcessId) Name=$($tp.Name) Exe=$($tp.ExecutablePath)")
+        }
+        exit 3
+    }
+    if ($afterStop.OtherDirProcesses.Count -gt 0 -or $afterStop.WorkerProcesses.Count -gt 0 -or $afterStop.HostedDotProcesses.Count -gt 0 -or $afterStop.LauncherProcesses.Count -gt 0) {
+        [Console]::Error.WriteLine("[INSTALL_BLOCKED_PROCESS_IN_USE]")
+        foreach ($p in @($afterStop.LauncherProcesses + $afterStop.WorkerProcesses + $afterStop.HostedDotProcesses + $afterStop.OtherDirProcesses)) {
+            [Console]::Error.WriteLine("  STILL_RUNNING PID=$($p.ProcessId) Name=$($p.Name) Exe=$($p.ExecutablePath)")
+        }
+        exit 3
     }
 
     $lockedFiles = @()

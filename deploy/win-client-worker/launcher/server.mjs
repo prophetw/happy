@@ -658,6 +658,8 @@ let pairState = {
   updatedAt: '',
 };
 let pairChild = null;
+let activateDotInFlight = null;
+let dotStartInFlight = null;
 
 function extractBootstrapErrorCode(rawMessage) {
   const text = String(rawMessage || '');
@@ -1343,10 +1345,16 @@ function renderOnboardingHtml(cfg, localOrigin) {
       <button class="secondary" onclick="toggleKeyForm()">改用 API Key（高级）</button>
     </div>
     <div id="keyForm" class="box" style="display:none;">
+      <label>供应商预设（选择后自动填充地址与默认模型）</label>
+      <select id="apiPreset" onchange="applySetupApiPreset()">
+        <option value="deepseek-codex">DeepSeek (Codex / OpenAI Responses · 开箱即用)</option>
+        <option value="openai">OpenAI (Codex / OpenAI Responses)</option>
+        <option value="custom">自定义 OpenAI Responses 兼容网关</option>
+      </select>
       <label>Base URL</label>
       <input id="apiBase" type="text" value="https://api.deepseek.com" placeholder="https://api.deepseek.com" />
-      <label>模型 ID</label>
-      <input id="apiModel" type="text" value="deepseek-flash" placeholder="deepseek-flash" />
+      <label>模型 ID（多个可用逗号分隔）</label>
+      <input id="apiModel" type="text" value="deepseek-flash,deepseek-v4-pro" placeholder="deepseek-flash" />
       <label>API Key（仅保存在本机私有目录）</label>
       <input id="apiKey" type="password" placeholder="sk-..." />
       <div class="row"><button onclick="saveApiKey()">保存并绑定到 Codex</button></div>
@@ -1363,6 +1371,7 @@ function renderOnboardingHtml(cfg, localOrigin) {
       <li id="stepEnter">· 进入正式 Happy Web：完成后自动进入</li>
     </ul>
     <div class="row">
+      <button id="btnRetryActivate" class="secondary" onclick="retryActivateDot()" style="display:none;">重试授权</button>
       <button id="btnEnableDot" class="secondary" onclick="maybeAutoEnter(true)" style="display:none;">立即进入正式站点</button>
       <button class="secondary" onclick="finishWorkerOnly()">仅用普通 Worker，直接进入正式站点</button>
     </div>
@@ -1427,6 +1436,17 @@ function pairErrorText(s) {
   if (code === 'WORKER_RUNNING_BEFORE_REBIND') return 'Worker 正在运行，请先在设置控制台停止后再重新配对。';
   return '配对失败：' + (s.error || code || '未知错误');
 }
+function setStatusSpinner(el, text, note) {
+  el.replaceChildren();
+  const sp = document.createElement('span');
+  sp.className = 'spinner';
+  el.appendChild(sp);
+  el.appendChild(document.createTextNode(text));
+  if (note) {
+    el.appendChild(document.createElement('br'));
+    el.appendChild(document.createTextNode(note));
+  }
+}
 function renderPairState(s) {
   const btn = document.getElementById('btnPair');
   const link = document.getElementById('pairLink');
@@ -1461,12 +1481,15 @@ function renderPairState(s) {
     link.style.display = 'none';
   }
   if (s.status === 'starting' || pairStarting) {
-    status.innerHTML = '<span class="spinner"></span>正在创建配对请求…';
+    setStatusSpinner(status, '正在创建配对请求…', '');
   } else if (s.status === 'waiting') {
-    status.innerHTML = '<span class="spinner"></span>等待你在正式 Happy Web 确认（点击上方按钮打开，本页会自动检测）…'
-      + (s.transientWarning ? '<br>网络波动，已自动重试：' + s.transientWarning : '');
+    setStatusSpinner(
+      status,
+      '等待你在正式 Happy Web 确认（点击上方按钮打开，本页会自动检测）…',
+      s.transientWarning ? ('网络波动，已自动重试：' + s.transientWarning) : ''
+    );
   } else if (s.status === 'syncing') {
-    status.innerHTML = '<span class="spinner"></span>已在正式站点确认，正在同步本机账号与身份…' + (s.transientWarning ? '<br>' + s.transientWarning : '');
+    setStatusSpinner(status, '已在正式站点确认，正在同步本机账号与身份…', s.transientWarning || '');
   } else if (s.status === 'paired' || (st && st.paired && s.status !== 'error')) {
     const latency = s.pairedAt && s.requestedAt ? '（用时 ' + Math.max(0, Math.round((s.pairedAt - s.requestedAt) / 100) / 10) + ' 秒）' : '';
     status.textContent = '配对成功' + latency;
@@ -1518,6 +1541,11 @@ function renderSteps(data) {
       stepEnter.textContent = '· 进入正式 Happy Web：启动后自动进入';
       setBadge('bStep4', entering ? '启动中' : '已授权', entering ? 'warn' : 'ok');
     }
+  }
+  const btnRetryActivate = document.getElementById('btnRetryActivate');
+  if (btnRetryActivate) {
+    const isRevoked = lastActivationFailed === 'DOT_APPROVAL_REVOKED' || (enr && (enr.state === 'revoked' || enr.state === 'rejected'));
+    btnRetryActivate.style.display = pairOk && !approved && !activating && Boolean(lastActivationFailed) && !isRevoked ? 'inline-block' : 'none';
   }
   const btnEnable = document.getElementById('btnEnableDot');
   btnEnable.style.display = pairOk && approved && ready ? 'inline-block' : 'none';
@@ -1692,18 +1720,36 @@ async function startCodexLogin() {
     pollExecutorLogin();
   } catch (e) { setMsg('msg3', '启动登录失败：' + (e && e.message || e), true); }
 }
+const SETUP_API_PRESETS = {
+  'deepseek-codex': { id: 'deepseek-codex', preset: 'deepseek-codex', name: 'DeepSeek (Codex)', baseUrl: 'https://api.deepseek.com', models: 'deepseek-flash,deepseek-v4-pro', disableServerWebSearch: true },
+  'openai': { id: 'openai-codex', preset: 'openai', name: 'OpenAI (Codex)', baseUrl: 'https://api.openai.com/v1', models: 'gpt-5.4,gpt-5.3-codex', disableServerWebSearch: false },
+  'custom': { id: 'custom-codex', preset: 'custom', name: 'Custom Codex Provider', baseUrl: '', models: '', disableServerWebSearch: false },
+};
+function applySetupApiPreset() {
+  const sel = document.getElementById('apiPreset');
+  const p = SETUP_API_PRESETS[sel && sel.value] || SETUP_API_PRESETS.custom;
+  if (p.baseUrl) document.getElementById('apiBase').value = p.baseUrl;
+  if (p.models) document.getElementById('apiModel').value = p.models;
+}
 async function saveApiKey() {
   const keyInput = document.getElementById('apiKey');
   if (!keyInput.value.trim()) { setMsg('msg3', '请填写 API Key。', true); return; }
-  setMsg('msg3', '正在保存并验证模型配置…');
+  const sel = document.getElementById('apiPreset');
+  const presetKey = (sel && sel.value) || 'deepseek-codex';
+  const presetInfo = SETUP_API_PRESETS[presetKey] || SETUP_API_PRESETS.custom;
+  const baseUrl = document.getElementById('apiBase').value.trim();
   const models = document.getElementById('apiModel').value.split(',').map(s => s.trim()).filter(Boolean);
+  if (!baseUrl) { setMsg('msg3', '请填写 Base URL。', true); return; }
+  if (!models.length) { setMsg('msg3', '请填写至少一个模型 ID。', true); return; }
+  setMsg('msg3', '正在保存并验证模型配置…');
   try {
     const res = await fetch('/api/local/providers', {
       method: 'POST', headers: LOCAL_HDR,
       body: JSON.stringify({
-        id: 'deepseek-codex', preset: 'custom', name: 'Setup Codex Provider',
-        protocol: 'openai-responses', baseUrl: document.getElementById('apiBase').value.trim(),
+        id: presetInfo.id, preset: presetInfo.preset, name: presetInfo.name,
+        protocol: 'openai-responses', baseUrl,
         defaultModel: models[0] || '', models, headerStyle: 'bearer',
+        disableServerWebSearch: Boolean(presetInfo.disableServerWebSearch),
         apiKey: keyInput.value.trim(), bindToHarness: 'codex',
       }),
     });
@@ -1713,6 +1759,13 @@ async function saveApiKey() {
     setMsg('msg3', '模型配置已保存。');
     await refresh(true);
   } catch (e) { setMsg('msg3', '保存失败：' + (e && e.message || e), true); }
+}
+function retryActivateDot() {
+  if (activating) return;
+  if (lastActivationFailed === 'DOT_APPROVAL_REVOKED') return;
+  lastActivationKey = '';
+  lastActivationFailed = '';
+  void activateDot({ pairingConfirmed: false });
 }
 async function activateDot({ pairingConfirmed }) {
   if (activating) return;
@@ -1790,9 +1843,10 @@ async function maybeAutoEnter(force) {
     }
     setMsg('msg4', 'Worker 已启动，正在初始化本机 Dot 工作台…');
     const target = (out.formalWebUrl || latestFormal || '').replace(/\\/+$/, '/');
-    const deadline = Date.now() + 45000;
+    const deadline = Date.now() + 60000;
     let readySession = '';
     let lastErr = '';
+    let sawEmptyWorkspace = false;
     while (Date.now() < deadline) {
       await new Promise(r => setTimeout(r, 1000));
       try {
@@ -1810,12 +1864,13 @@ async function maybeAutoEnter(force) {
           continue;
         }
         if (lh.workspaceId && lh.sessionId && lh.error !== 'local_connecting') {
-          if (typeof lh.count === 'number' && lh.count === 0) {
-            setMsg('msg4', '工作台已就绪，正在创建并启动默认本机 Dot…');
-            if (Date.now() < deadline - 15000) continue;
+          if (typeof lh.count === 'number' && lh.count > 0) {
+            readySession = lh.sessionId;
+            break;
           }
-          readySession = lh.sessionId;
-          break;
+          sawEmptyWorkspace = true;
+          setMsg('msg4', '工作台已就绪，正在创建并启动默认本机 Dot…');
+          continue;
         }
         setMsg('msg4', lh.workspaceId ? '正在连接本机 Dot 工作台到 Relay…' : '正在创建本机 Dot 工作台…');
       } catch {}
@@ -1824,8 +1879,10 @@ async function maybeAutoEnter(force) {
       entering = false;
       renderSteps(currentData || {});
       setMsg('msg4', lastErr
-        ? '本机 Dot 工作台暂未就绪（' + lastErr + '），可稍候重试或打开本机设置控制台检查。'
-        : '本机 Dot 工作台仍在初始化中，请稍等几秒再点击「立即进入正式站点」。', true);
+        ? '本机 Dot 工作台暂未就绪（' + lastErr + '），可点击「立即进入正式站点」重试或打开本机设置控制台检查。'
+        : (sawEmptyWorkspace
+          ? '默认本机 Dot 仍在创建中（暂未跳转到空工作台），请确认模型配置可用后点击「立即进入正式站点」重试。'
+          : '本机 Dot 工作台仍在初始化中，请稍等几秒再点击「立即进入正式站点」。'), true);
       return;
     }
     autoEntered = true;
@@ -2950,10 +3007,19 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 200, { ok: false, error: 'SETUP_INCOMPLETE', errorCode: 'SETUP_INCOMPLETE' });
         return;
       }
-      const args = ['activate-dot'];
-      if (body?.pairingConfirmed === true) args.push('--pairing-confirmed');
-      const { stdout } = await runWorkerBootstrap(cfg, args, 45000);
-      const parsed = parseBootstrapJsonOutput(stdout, 'DOT_ACTIVATE_INVALID_OUTPUT');
+      const pairingConfirmed = body?.pairingConfirmed === true;
+      const key = pairingConfirmed ? 'confirmed' : 'default';
+      if (!activateDotInFlight || activateDotInFlight.key !== key) {
+        const args = ['activate-dot'];
+        if (pairingConfirmed) args.push('--pairing-confirmed');
+        const promise = runWorkerBootstrap(cfg, args, 45000)
+          .then(({ stdout }) => parseBootstrapJsonOutput(stdout, 'DOT_ACTIVATE_INVALID_OUTPUT'))
+          .finally(() => {
+            if (activateDotInFlight?.promise === promise) activateDotInFlight = null;
+          });
+        activateDotInFlight = { key, promise };
+      }
+      const parsed = await activateDotInFlight.promise;
       sendJson(res, parsed.ok ? 200 : 400, parsed);
     } catch (err) {
       const msg = err?.message || String(err);
@@ -3199,14 +3265,23 @@ const server = http.createServer(async (req, res) => {
           sendJson(res, 200, { ok: true, formalWebUrl: resolveFormalWebUrl(cfg), reused: true });
           return;
         }
-        await runWorkerBootstrap(cfg, ['enable-dot', '--account', account], 50000);
-        const intent = readLauncherIntent();
-        if (expectedIntent && (expectedIntent.workerDesired !== intent.workerDesired || expectedIntent.updatedAt !== intent.updatedAt))
-          throw Error('DOT_INTENT_CHANGED');
-        await startWorkerProcess(cfg);
-        writeLauncherIntent('running', 'local-dot');
-        writeConfig({ setupCompleted: true }, { port: listenPort });
-        sendJson(res, 200, { ok: true, formalWebUrl: resolveFormalWebUrl(cfg) });
+        if (!dotStartInFlight || dotStartInFlight.account !== account) {
+          const promise = (async () => {
+            await runWorkerBootstrap(cfg, ['enable-dot', '--account', account], 50000);
+            const intent = readLauncherIntent();
+            if (expectedIntent && (expectedIntent.workerDesired !== intent.workerDesired || expectedIntent.updatedAt !== intent.updatedAt))
+              throw Error('DOT_INTENT_CHANGED');
+            await startWorkerProcess(cfg);
+            writeLauncherIntent('running', 'local-dot');
+            writeConfig({ setupCompleted: true }, { port: listenPort });
+            return { ok: true, formalWebUrl: resolveFormalWebUrl(cfg) };
+          })().finally(() => {
+            if (dotStartInFlight?.promise === promise) dotStartInFlight = null;
+          });
+          dotStartInFlight = { account, promise };
+        }
+        const result = await dotStartInFlight.promise;
+        sendJson(res, 200, result);
       } else {
         const executor = pathname.endsWith('/codex/login')
           ? 'codex'

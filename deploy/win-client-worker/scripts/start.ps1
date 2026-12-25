@@ -64,9 +64,23 @@ $port = [int]$cfg.port
 $nodeExe = Resolve-NodeExe $InstallDir
 $launcherLog = Join-Path $logsDir "launcher.log"
 
-# 1. Check whether THIS instance's Web Launcher is already running or if port is occupied by another process
+# 1. Check whether THIS instance's Web Launcher is already running or starting
 $healthCheck = Test-HealthyInstanceLauncher $port ([string]$cfg.instanceName) $InstallDir
 $running = [bool]$healthCheck.match
+
+if (-not $running) {
+    $existingLaunchers = @(Find-HappyInstanceLaunchers $InstallDir)
+    if ($existingLaunchers.Count -gt 0) {
+        # Another start invocation for THIS same instance is already booting; wait before spawning a duplicate.
+        $waitExisting = (Get-Date).AddSeconds(10)
+        while ((Get-Date) -lt $waitExisting) {
+            Start-Sleep -Milliseconds 250
+            $hc = Test-HealthyInstanceLauncher $port ([string]$cfg.instanceName) $InstallDir
+            if ($hc.match) { $running = $true; $healthCheck = $hc; break }
+            if (@(Find-HappyInstanceLaunchers $InstallDir).Count -eq 0) { break }
+        }
+    }
+}
 
 if (-not $running) {
     if ($healthCheck.otherHappy) {

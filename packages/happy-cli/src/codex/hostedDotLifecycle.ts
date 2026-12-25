@@ -98,10 +98,10 @@ function lock(file: string, wait = 1000) {
         errorSymlink: 'hosted_lifecycle_symlink',
     });
 }
-function identity(pid: number) {
-    return readHostedProcessIdentity(pid, 'hosted_lifecycle_platform_unsupported');
+function identity(pid: number, options?: { fresh?: boolean }) {
+    return readHostedProcessIdentity(pid, 'hosted_lifecycle_platform_unsupported', options);
 }
-function alive(owner: z.infer<typeof Identity> | null) { return isHostedProcessAlive(owner); }
+function alive(owner: z.infer<typeof Identity> | null, options?: { fresh?: boolean }) { return isHostedProcessAlive(owner, options); }
 function producerSessionExited(owner: z.infer<typeof Identity> | null) {
     return hostedProducerSessionExited(owner);
 }
@@ -137,7 +137,7 @@ export function statusHostedDot(raw: HostedDotBinding) {
     const b = binding(raw), config = configFor(b), state = journalFor(b, config), file = join(b.directory, 'owner.json');
     const owner = present(file) ? Identity.parse(read(file)) : state?.authority?.producer ?? null;
     const running = alive(owner);
-    if (state?.authority && alive(state.authority.producer) && hash(state.authority.producer) !== hash(owner)) throw Error('hosted_lifecycle_owner_changed');
+    if (state?.authority && hash(state.authority.producer) !== hash(owner) && alive(state.authority.producer, { fresh: true })) throw Error('hosted_lifecycle_owner_changed');
     if (running && !config) throw Error('hosted_lifecycle_binding_missing');
     // A new owner cannot inherit its predecessor's running authority.
     const staleProducer = running && state?.authority && hash(state.authority.producer) !== hash(owner);
@@ -186,7 +186,10 @@ export function supportsHostedDotInstruction(raw: HostedDotBinding): boolean {
 }
 /** For configuration switches. Caller holds the shared launch lock until commit. */
 export function assertHostedDotStopped(raw: HostedDotBinding) {
-    const b = binding(raw), status = statusHostedDot(b);
+    const b = binding(raw);
+    const ownerFile = join(b.directory, 'owner.json');
+    if (present(ownerFile) && alive(Identity.parse(read(ownerFile)), { fresh: true })) throw Error('dot_runtime_stop_hosted_first');
+    const status = statusHostedDot(b);
     if (status.running) throw Error('dot_runtime_stop_hosted_first');
     if (status.userStop === 'stopping') throw Error('hosted_lifecycle_stop_unconfirmed');
     if (status.clearPending) throw Error('dot_runtime_clear_pending');
@@ -376,7 +379,7 @@ export function recoverHeldHostedDot(raw: z.infer<typeof HeldRecovery>) {
         return withLockedHostedAdmission({ ...b, epoch: proof.epoch }, ({ desired, status }) => {
             if (desired?.operation.action !== 'pause' || desired.operation.id !== proof.operationId || desired.revision !== proof.revision
                 || status?.phase !== 'stopped' || status.revision !== proof.revision || status.operationId !== proof.operationId
-                || hash(status.owner) !== hash(proof.owner) || alive(proof.owner)) return refuse;
+                || hash(status.owner) !== hash(proof.owner) || alive(proof.owner, { fresh: true })) return refuse;
             const releaseRuntime = lock(join(b.directory, 'runtime.lock'), 0);
             try {
                 const ownerFile = join(b.directory, 'owner.json'), controlFile = join(b.directory, 'control.json');
@@ -468,7 +471,7 @@ export function startHostedDot(raw: { config: HostedDotConfig; entrypoint: strin
         try { child = spawn(process.execPath, [raw.entrypoint, join(b.directory, 'config.json')], { detached: true, stdio: ['ignore', log, log], env: { ...process.env, HAPPY_HOME_DIR: config.happyHome } }); }
         finally { closeSync(log); }
         child.on('error', () => { try { write(join(b.directory, 'launch-error.json'), { error: 'hosted_lifecycle_launch_failed' }); } catch {} }); child.unref();
-        const owner = child.pid ? identity(child.pid) : null;
+        const owner = child.pid ? identity(child.pid, { fresh: true }) : null;
         if (!owner) throw Error('hosted_lifecycle_launch_unconfirmed');
         write(join(b.directory, 'owner.json'), owner);
         return statusHostedDot(b);
@@ -669,7 +672,7 @@ export function clearHostedDot(raw: ClearRequest) {
         const b = { directory: c.directory, dotId: c.dotId, sessionId: c.sessionId }, config = configFor(b);
         assertMatchingClearHome(config, c);
         const ownerFile = join(c.directory, 'owner.json');
-        if (present(ownerFile) && alive(Identity.parse(read(ownerFile)))) throw Error('hosted_lifecycle_stop_unconfirmed');
+        if (present(ownerFile) && alive(Identity.parse(read(ownerFile)), { fresh: true })) throw Error('hosted_lifecycle_stop_unconfirmed');
         const releaseRuntime = lock(join(c.directory, 'runtime.lock'), 0);
         try {
             if (floor(c.directory) > c.epoch) throw Error('hosted_lifecycle_epoch_changed');
@@ -708,7 +711,7 @@ export function migrateHostedDotJournal(raw: HostedDotBinding) {
     try {
         unfenced(b);
         const owner = join(b.directory, 'owner.json');
-        if (present(owner) && alive(Identity.parse(read(owner)))) throw Error('dot_runtime_stop_hosted_first');
+        if (present(owner) && alive(Identity.parse(read(owner)), { fresh: true })) throw Error('dot_runtime_stop_hosted_first');
         const runtime = lock(join(b.directory, 'runtime.lock'), 0);
         try {
             const config = configFor(b);
@@ -718,7 +721,7 @@ export function migrateHostedDotJournal(raw: HostedDotBinding) {
                 const state = HostedDotJournal.parse(rawState);
                 if (!bindings.includes(state.binding) || state.epoch < floor(b.directory))
                     throw Error('hosted_lifecycle_binding_changed');
-                if (state.authority && alive(state.authority.producer)) throw Error('dot_runtime_stop_hosted_first');
+                if (state.authority && alive(state.authority.producer, { fresh: true })) throw Error('dot_runtime_stop_hosted_first');
                 if (state.creating || state.bootstrap?.stage === 'injecting' || state.inputs.some(row => uncertain.has(row.status)))
                     throw Error('hosted_storage_input_unconfirmed');
             });

@@ -418,3 +418,187 @@ function Find-HappyInstanceLaunchers([string]$InstallDir) {
     }
     return @($found)
 }
+
+function Inspect-HappyInstanceProcesses([string]$TargetInstallDir) {
+    $fullDir = [System.IO.Path]::GetFullPath($TargetInstallDir).TrimEnd('\')
+    $dirPrefix = $fullDir + '\'
+    $configFile = [System.IO.Path]::GetFullPath((Join-Path $fullDir "config.json"))
+    $stateDir = Join-Path $fullDir "state"
+    if (Test-Path -LiteralPath $configFile -PathType Leaf) {
+        try {
+            $cfgObj = Get-Content -Raw -Encoding UTF8 $configFile | ConvertFrom-Json
+            if ($cfgObj -and $cfgObj.windowsStateDir) {
+                $stateDir = [System.IO.Path]::GetFullPath([string]$cfgObj.windowsStateDir).TrimEnd('\')
+            }
+        } catch {}
+    }
+    $dotsPrefix = ([System.IO.Path]::GetFullPath((Join-Path $stateDir "dots")).TrimEnd('\') + '\')
+    $codexDotsPrefix = ([System.IO.Path]::GetFullPath((Join-Path $stateDir "codex-dots")).TrimEnd('\') + '\')
+    $serverScript = [System.IO.Path]::GetFullPath((Join-Path $fullDir "launcher\server.mjs"))
+    $workerScript = [System.IO.Path]::GetFullPath((Join-Path $fullDir "worker-win\worker-bootstrap.mjs"))
+    $hostedDotScript = [System.IO.Path]::GetFullPath((Join-Path $fullDir "worker-win\packages\happy-cli\bin\happy-hosted-dot.mjs"))
+    $desktopExeRoot = [System.IO.Path]::GetFullPath((Join-Path $fullDir "HappyDesktop.exe"))
+    $desktopExeSub = [System.IO.Path]::GetFullPath((Join-Path $fullDir "desktop\HappyDesktop.exe"))
+
+    $recordedLauncherPid = $null
+    $launcherPidFile = Join-Path $fullDir "launcher.pid"
+    if (Test-Path -LiteralPath $launcherPidFile -PathType Leaf) {
+        $rawPid = (Get-Content -Raw -ErrorAction SilentlyContinue $launcherPidFile)
+        if ($rawPid -and ($rawPid.Trim() -match '^\d+$')) { $recordedLauncherPid = [int]$rawPid.Trim() }
+    }
+    $recordedWorkerPid = $null
+    $workerPidFile = Join-Path $stateDir "worker.pid"
+    if (Test-Path -LiteralPath $workerPidFile -PathType Leaf) {
+        $rawWPid = (Get-Content -Raw -ErrorAction SilentlyContinue $workerPidFile)
+        if ($rawWPid -and ($rawWPid.Trim() -match '^\d+$')) { $recordedWorkerPid = [int]$rawWPid.Trim() }
+    }
+
+    $allProcs = @()
+    try { $allProcs = @(Get-CimInstance Win32_Process -ErrorAction Stop) } catch { $allProcs = @() }
+
+    $byPid = @{}
+    $byParent = @{}
+    foreach ($proc in $allProcs) {
+        $pidInt = [int]$proc.ProcessId
+        $ppidInt = [int]$proc.ParentProcessId
+        $byPid[$pidInt] = $proc
+        if (-not $byParent.ContainsKey($ppidInt)) {
+            $byParent[$ppidInt] = New-Object System.Collections.Generic.List[int]
+        }
+        $byParent[$ppidInt].Add($pidInt)
+    }
+
+    $hostedDotRoots = New-Object 'System.Collections.Generic.HashSet[int]'
+    foreach ($proc in $allProcs) {
+        $pidInt = [int]$proc.ProcessId
+        if ($pidInt -eq $PID) { continue }
+        $cmd = if ($proc.CommandLine) { [string]$proc.CommandLine } else { "" }
+        $isHostedDot = (
+            ($cmd.IndexOf($hostedDotScript, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or
+            (($cmd.IndexOf("happy-hosted-dot.mjs", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -and ($cmd.IndexOf($dotsPrefix, [System.StringComparison]::OrdinalIgnoreCase) -ge 0))
+        )
+        if ($isHostedDot) { [void]$hostedDotRoots.Add($pidInt) }
+    }
+
+    # Descendants of verified Hosted Dot producers (codex app-server, stdio MCP gateways, conhost)
+    $hostedDotTreePids = New-Object 'System.Collections.Generic.HashSet[int]'
+    $queue = New-Object 'System.Collections.Generic.Queue[int]'
+    foreach ($rootPid in $hostedDotRoots) {
+        if ($hostedDotTreePids.Add($rootPid)) { $queue.Enqueue($rootPid) }
+    }
+    while ($queue.Count -gt 0) {
+        $cur = $queue.Dequeue()
+        if ($byParent.ContainsKey($cur)) {
+            foreach ($childPid in $byParent[$cur]) {
+                if ($hostedDotTreePids.Add($childPid)) { $queue.Enqueue($childPid) }
+            }
+        }
+    }
+
+    $desktopProcs = @()
+    $launcherProcs = @()
+    $workerProcs = @()
+    $hostedDotRootEntries = @()
+    $hostedDotProcs = @()
+    $activeTaskProcs = @()
+    $otherDirProcs = @()
+
+    foreach ($proc in $allProcs) {
+        $pidInt = [int]$proc.ProcessId
+        if ($pidInt -eq $PID) { continue }
+        $exe = if ($proc.ExecutablePath) { [string]$proc.ExecutablePath } else { "" }
+        $cmd = if ($proc.CommandLine) { [string]$proc.CommandLine } else { "" }
+        $exeUnderDir = ($exe.Length -gt 0 -and $exe.StartsWith($dirPrefix, [System.StringComparison]::OrdinalIgnoreCase))
+
+        $isDesktop = (
+            ($exe.Length -gt 0 -and ($exe.Equals($desktopExeRoot, [System.StringComparison]::OrdinalIgnoreCase) -or $exe.Equals($desktopExeSub, [System.StringComparison]::OrdinalIgnoreCase))) -or
+            ($proc.Name -ieq "HappyDesktop.exe" -and $cmd.IndexOf($fullDir, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
+        )
+        $cmdTargetsLauncher = (
+            ($cmd.IndexOf($serverScript, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or
+            (($cmd.IndexOf("server.mjs", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -and ($cmd.IndexOf($configFile, [System.StringComparison]::OrdinalIgnoreCase) -ge 0))
+        )
+        $cmdTargetsWorker = (
+            ($cmd.IndexOf($workerScript, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or
+            (($cmd.IndexOf("worker-bootstrap.mjs", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -and ($cmd.IndexOf($configFile, [System.StringComparison]::OrdinalIgnoreCase) -ge 0))
+        )
+        $isRecordedLauncher = ($null -ne $recordedLauncherPid -and $pidInt -eq $recordedLauncherPid -and ($exeUnderDir -or $cmdTargetsLauncher))
+        $isRecordedWorker = ($null -ne $recordedWorkerPid -and $pidInt -eq $recordedWorkerPid -and ($exeUnderDir -or $cmdTargetsWorker))
+        $isOrphanHostedGateway = (
+            ($cmd.IndexOf("assistant-hosted-", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -and
+            ($cmd.IndexOf($dotsPrefix, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
+        )
+        $isOrphanHostedCodex = (
+            ($proc.Name -ieq "codex.exe" -or $proc.Name -ieq "codex-code-mode-host.exe") -and
+            $exeUnderDir -and
+            (
+                ($cmd.IndexOf("app-server", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or
+                ($cmd.IndexOf($codexDotsPrefix, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or
+                ($cmd.IndexOf($dotsPrefix, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
+            )
+        )
+        $isDetachedHappyTask = (
+            $exeUnderDir -and -not $hostedDotTreePids.Contains($pidInt) -and (
+                ($cmd.IndexOf("packages\happy-cli\dist\index.mjs", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or
+                ($cmd.IndexOf("packages\happy-cli\bin\happy.mjs", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or
+                ($proc.Name -ieq "codex.exe")
+            )
+        )
+
+        $entry = [PSCustomObject]@{
+            ProcessId       = $pidInt
+            ParentProcessId = [int]$proc.ParentProcessId
+            Name            = [string]$proc.Name
+            ExecutablePath  = $exe
+            CommandLine     = $cmd
+        }
+
+        if ($isDesktop) {
+            $desktopProcs += $entry
+        } elseif ($isRecordedLauncher -or ($cmdTargetsLauncher -and ($exeUnderDir -or ($proc.Name -ieq "node.exe")))) {
+            $launcherProcs += $entry
+        } elseif ($isRecordedWorker -or ($cmdTargetsWorker -and ($exeUnderDir -or ($proc.Name -ieq "node.exe")))) {
+            $workerProcs += $entry
+        } elseif ($hostedDotRoots.Contains($pidInt)) {
+            $hostedDotRootEntries += $entry
+            $hostedDotProcs += $entry
+        } elseif ($hostedDotTreePids.Contains($pidInt) -or $isOrphanHostedGateway -or $isOrphanHostedCodex) {
+            $hostedDotProcs += $entry
+        } elseif ($isDetachedHappyTask) {
+            $activeTaskProcs += $entry
+        } elseif ($exeUnderDir) {
+            $otherDirProcs += $entry
+        }
+    }
+
+    return [PSCustomObject]@{
+        DesktopProcesses       = @($desktopProcs)
+        LauncherProcesses      = @($launcherProcs)
+        WorkerProcesses        = @($workerProcs)
+        HostedDotRoots         = @($hostedDotRootEntries)
+        HostedDotProcesses     = @($hostedDotProcs)
+        ActiveTaskProcesses    = @($activeTaskProcs)
+        OtherDirProcesses      = @($otherDirProcs)
+        RecordedLauncherPid    = $recordedLauncherPid
+        RecordedWorkerPid      = $recordedWorkerPid
+    }
+}
+
+function Stop-HappyInstanceDesktopGracefully([string]$TargetInstallDir, [int]$WaitSeconds = 8) {
+    $desktopExe = Join-Path $TargetInstallDir "HappyDesktop.exe"
+    if (-not (Test-Path -LiteralPath $desktopExe -PathType Leaf)) {
+        $desktopExe = Join-Path $TargetInstallDir "desktop\HappyDesktop.exe"
+    }
+    if (Test-Path -LiteralPath $desktopExe -PathType Leaf) {
+        try {
+            & $desktopExe --install-dir $TargetInstallDir --quit-desktop 2>&1 | Out-Null
+        } catch {}
+    }
+    $deadline = (Get-Date).AddSeconds($WaitSeconds)
+    while ((Get-Date) -lt $deadline) {
+        $rem = @((Inspect-HappyInstanceProcesses $TargetInstallDir).DesktopProcesses)
+        if ($rem.Count -eq 0) { return $true }
+        Start-Sleep -Milliseconds 250
+    }
+    return ((@((Inspect-HappyInstanceProcesses $TargetInstallDir).DesktopProcesses)).Count -eq 0)
+}

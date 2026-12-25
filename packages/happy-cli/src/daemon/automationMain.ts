@@ -48,30 +48,46 @@ export async function registerSingleHostWorker(input: {
     relayURL: string; happyHomeDirectory: string; token: string; secret?: Uint8Array; contentPublicKey?: Uint8Array;
     machineId: string; machineKey: Uint8Array;
 }) {
-    const { requireAutomationRelayUrl } = await import('../api/automationIdentity');
-    const relayURL = requireAutomationRelayUrl(input.relayURL);
+    const { normalizeServerUrl } = await import('@slopus/happy-wire/serverUrl');
     const hasSecret = Boolean(input.secret && input.secret.length === 32);
     const hasPublicKey = Boolean(input.contentPublicKey && input.contentPublicKey.length === 32);
     if ((!hasSecret && !hasPublicKey) || input.machineKey.length !== 32) throw new Error('SINGLE_HOST_WORKER_KEY_INVALID');
+    const normalizedRelay = typeof input.relayURL === 'string' ? normalizeServerUrl(input.relayURL) : '';
+    if (!normalizedRelay.startsWith('https://')) throw new Error('AUTOMATION_RELAY_HTTPS_REQUIRED');
     process.env.HAPPY_HOME_DIR = input.happyHomeDirectory;
-    process.env.HAPPY_SERVER_URL = relayURL;
+    process.env.HAPPY_SERVER_URL = normalizedRelay;
+    const { requireAutomationRelayUrl } = await import('../api/automationIdentity');
+    const relayURL = requireAutomationRelayUrl(normalizedRelay);
     const { configuration } = await import('../configuration');
     if (configuration.happyHomeDir !== input.happyHomeDirectory) throw new Error('AUTOMATION_HAPPY_HOME_MISMATCH');
     const { deriveKey } = await import('../utils/deriveKey');
     const { libsodiumPublicKeyFromSecretKey } = await import('../api/encryption');
-    const { readCredentials, updateSettings, writeCredentialsDataKey } = await import('../persistence');
+    const { readCredentialsWithRelay, updateSettings, writeCredentialsDataKey } = await import('../persistence');
     const { ApiClient } = await import('../api/api');
     const { initialMachineMetadata } = await import('./run');
     const publicKey = input.contentPublicKey && input.contentPublicKey.length === 32
         ? new Uint8Array(input.contentPublicKey)
         : libsodiumPublicKeyFromSecretKey(await deriveKey(input.secret!, 'Happy EnCoder', ['content']));
-    const current = await readCredentials();
+    const existing = await readCredentialsWithRelay();
+    const current = existing?.credentials ?? null;
     if (current && (current.token !== input.token || current.encryption.type !== 'dataKey'
+        || !Buffer.from(current.encryption.publicKey).equals(publicKey)
         || !Buffer.from(current.encryption.machineKey).equals(input.machineKey))) throw new Error('SINGLE_HOST_WORKER_ACCOUNT_CHANGED');
-    if (!current) await writeCredentialsDataKey({ token: input.token, publicKey, machineKey: input.machineKey });
+    if (existing && Object.prototype.hasOwnProperty.call(existing, 'serverUrl') && existing.serverUrl !== undefined) {
+        if (typeof existing.serverUrl !== 'string' || !existing.serverUrl.trim() || normalizeServerUrl(existing.serverUrl) !== relayURL) {
+            throw new Error('SINGLE_HOST_WORKER_RELAY_CHANGED');
+        }
+    }
+    // Always bind the paired Relay URL explicitly so env-stripped child MCP gateways
+    // never fall back to the upstream default endpoint.
+    configuration.setRelayServerUrl(relayURL, true);
+    if (!current || existing?.serverUrl === undefined) {
+        await writeCredentialsDataKey({ token: input.token, publicKey, machineKey: input.machineKey });
+    }
     await updateSettings(async settings => {
         if (settings.machineId && settings.machineId !== input.machineId) throw new Error('SINGLE_HOST_WORKER_MACHINE_CHANGED');
-        return { ...settings, machineId: input.machineId };
+        if (settings.serverUrl && normalizeServerUrl(settings.serverUrl) !== relayURL) throw new Error('SINGLE_HOST_WORKER_RELAY_CHANGED');
+        return { ...settings, machineId: input.machineId, serverUrl: relayURL };
     });
     const api = await ApiClient.create({ token: input.token, encryption: { type: 'dataKey', publicKey, machineKey: input.machineKey } }, { serverUrl: relayURL });
     try { await api.getExistingAutomationMachine(input.machineId); }

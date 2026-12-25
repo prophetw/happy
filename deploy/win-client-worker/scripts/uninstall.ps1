@@ -40,22 +40,53 @@ if (-not $KeepState -and -not $purgeState -and -not $NonInteractive -and [Enviro
     }
 }
 
+$aclHelpers = Join-Path $InstallDir "scripts\acl-helpers.ps1"
+if (Test-Path -LiteralPath $aclHelpers -PathType Leaf) {
+    . $aclHelpers
+}
+
+# Gracefully close HappyDesktop.exe and clean its autostart entry for THIS instance if installed
+$desktopExe = Join-Path $InstallDir "HappyDesktop.exe"
+if (-not (Test-Path -LiteralPath $desktopExe -PathType Leaf)) {
+    $desktopExe = Join-Path $InstallDir "desktop\HappyDesktop.exe"
+}
+if (Test-Path -LiteralPath $desktopExe -PathType Leaf) {
+    try { & $desktopExe --install-dir $InstallDir --disable-autostart 2>&1 | Out-Null } catch {}
+    if (Get-Command Stop-HappyInstanceDesktopGracefully -ErrorAction SilentlyContinue) {
+        Stop-HappyInstanceDesktopGracefully $InstallDir 8 | Out-Null
+    } else {
+        try { & $desktopExe --install-dir $InstallDir --quit-desktop 2>&1 | Out-Null } catch {}
+    }
+}
+
 $stopScript = Join-Path $InstallDir "scripts\stop.ps1"
 if (Test-Path $stopScript) {
     & $stopScript -InstallDir $InstallDir
 }
 
-# Terminate any lingering child processes executing out of this install directory (e.g. idle sessions)
-try {
-    $dirPrefix = $InstallDir.TrimEnd('\') + '\'
-    $lingering = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-        [int]$_.ProcessId -ne $PID -and $_.ExecutablePath -and ([string]$_.ExecutablePath).StartsWith($dirPrefix, [System.StringComparison]::OrdinalIgnoreCase)
-    })
-    foreach ($proc in $lingering) {
-        & taskkill.exe /PID $proc.ProcessId /T /F 2>$null | Out-Null
+# Protect active detached coding tasks: never blindly taskkill everything under $InstallDir.
+if (Get-Command Inspect-HappyInstanceProcesses -ErrorAction SilentlyContinue) {
+    $postStop = Inspect-HappyInstanceProcesses $InstallDir
+    if ($postStop.ActiveTaskProcesses.Count -gt 0) {
+        [Console]::Error.WriteLine("[UNINSTALL_BLOCKED_ACTIVE_TASK]")
+        [Console]::Error.WriteLine("Refusing to remove runtime files while active detached coding task(s) are running:")
+        foreach ($tp in $postStop.ActiveTaskProcesses) {
+            [Console]::Error.WriteLine("  PID=$($tp.ProcessId) Name=$($tp.Name) Exe=$($tp.ExecutablePath)")
+        }
+        exit 3
     }
-    if ($lingering.Count -gt 0) { Start-Sleep -Milliseconds 500 }
-} catch {}
+    foreach ($p in @($postStop.DesktopProcesses + $postStop.LauncherProcesses)) {
+        try { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
+    }
+    foreach ($hd in $postStop.HostedDotRoots) {
+        try { & taskkill.exe /PID $hd.ProcessId /T /F 2>$null | Out-Null } catch {}
+    }
+    Start-Sleep -Milliseconds 400
+    $postCleanup = Inspect-HappyInstanceProcesses $InstallDir
+    foreach ($hp in $postCleanup.HostedDotProcesses) {
+        try { Stop-Process -Id $hp.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
+    }
+}
 
 if ($runtimeMode -eq "wsl2" -and $cfg -and $cfg.wslDistro -and $cfg.wslBaseDir) {
     if ($purgeState) {
@@ -75,11 +106,12 @@ if ($cfg -and $desktop) {
     if (Test-Path $consoleLink) { Remove-Item -Force $consoleLink -ErrorAction SilentlyContinue }
 }
 
-foreach ($dirName in @("web", "launcher", "runtime-win", "worker-win", "logs")) {
+foreach ($dirName in @("web", "launcher", "runtime-win", "worker-win", "desktop", "logs")) {
     $p = Join-Path $InstallDir $dirName
     if (Test-Path $p) { Remove-Item -Recurse -Force $p -ErrorAction SilentlyContinue }
 }
 foreach ($fileName in @(
+    "HappyDesktop.exe",
     "Start-Happy.cmd", "Stop-Happy.cmd", "Restart-Happy.cmd", "Status-Happy.cmd",
     "Open-Happy-Web.cmd", "Open-Happy-Console.cmd", "Repair-Happy.cmd", "Uninstall-Happy.cmd", "happy.cmd",
     "VERSION", "defaults.json", "README-WINDOWS.md", "launcher.pid", "launcher-state.json",
@@ -101,6 +133,8 @@ if ($runtimeMode -eq "windows") {
             throw "Refusing to remove unsafe state directory: $resolvedState"
         }
         if (Test-Path $resolvedState) { Remove-Item -Recurse -Force $resolvedState -ErrorAction SilentlyContinue }
+        $desktopWebview = Join-Path $InstallDir "desktop-webview"
+        if (Test-Path $desktopWebview) { Remove-Item -Recurse -Force $desktopWebview -ErrorAction SilentlyContinue }
         if (Test-Path $configPath) { Remove-Item -Force $configPath -ErrorAction SilentlyContinue }
         Write-Host "Removed native Windows state and config: $resolvedState"
     } else {
@@ -108,6 +142,24 @@ if ($runtimeMode -eq "windows") {
     }
 } elseif ($purgeState -and (Test-Path $configPath)) {
     Remove-Item -Force $configPath -ErrorAction SilentlyContinue
+}
+
+# Remove scripts directory and empty $InstallDir (strictly protecting workspace/ or any remaining user files).
+try {
+    $cwd = (Get-Location).Path
+    if ($cwd -and $cwd.StartsWith($InstallDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+        Set-Location ([System.IO.Path]::GetTempPath())
+    }
+} catch {}
+$scriptsDir = Join-Path $InstallDir "scripts"
+if (Test-Path -LiteralPath $scriptsDir) {
+    Remove-Item -Recurse -Force $scriptsDir -ErrorAction SilentlyContinue
+}
+if ($purgeState -and (Test-Path -LiteralPath $InstallDir -PathType Container)) {
+    $remainingItems = @(Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue)
+    if ($remainingItems.Count -eq 0) {
+        Remove-Item -Force $InstallDir -ErrorAction SilentlyContinue
+    }
 }
 
 Write-Host "Uninstall actions finished (mode=$runtimeMode). Remaining directory if any: $InstallDir"

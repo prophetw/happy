@@ -480,6 +480,17 @@ describe('Windows launcher POST /api/local/config normalization & persistence', 
         expect(st4.probeError).toBeNull();
         expect(st4.launcherIntent.workerDesired).toBe('stopped');
         expect(st4.stateDiagnosis.code).toBe('paired_stopped_explicit');
+
+        // 6. GET /setup renders provider preset selector, retry button, zero innerHTML, and syntactically valid inline JS
+        const setupRes = await fetch(`${launcher.origin}/setup`);
+        expect(setupRes.status).toBe(200);
+        const setupHtml = await setupRes.text();
+        expect(setupHtml).toContain('id="apiPreset"');
+        expect(setupHtml).toContain('id="btnRetryActivate"');
+        expect(setupHtml).not.toContain('.innerHTML');
+        const scriptMatch = setupHtml.match(/<script>([\s\S]*?)<\/script>/);
+        expect(scriptMatch).toBeTruthy();
+        expect(() => new Function(scriptMatch[1])).not.toThrow();
       } finally {
         await launcher.stop();
       }
@@ -487,5 +498,17 @@ describe('Windows launcher POST /api/local/config normalization & persistence', 
       await new Promise((r) => mockGateway.close(r));
       rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe('worker-bootstrap fail-closed Relay binding & codex-dots cleanup invariants', () => {
+  it('includes codex-dots in FACTORY_RESET_STATE_ENTRIES and rebind-account, and enforces fail-closed ensurePairedRelayBinding', () => {
+    const src = readFileSync(join(REPO_ROOT, 'deploy/win-client-worker/worker/worker-bootstrap.mjs'), 'utf8');
+    expect(src).toMatch(/FACTORY_RESET_STATE_ENTRIES\s*=\s*\[[\s\S]*?'codex-dots'/);
+    expect(src).toMatch(/'codex',\s*'codex-dots',\s*'claude-api'/);
+    expect(src).toContain('RELAY_BINDING_MISMATCH');
+    expect(src).toContain('ensurePairedRelayBinding(cfg, stateDir, happyHome, registration.userID, { allowBackfill: false })');
+    // Ensure naive silent settings overwrite in watchLocalDot is gone
+    expect(src).not.toContain('if (currentSettings.serverUrl !== relayURL)');
   });
 });

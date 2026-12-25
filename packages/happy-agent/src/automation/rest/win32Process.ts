@@ -27,6 +27,8 @@ export interface Win32SnapshotQueryOptions {
     targetPids?: readonly number[];
     minCreationTicks?: number;
     includeAllProcesses?: boolean;
+    /** Skip WMI GetOwnerSid calls when only PID/start-time/cmdline are needed (target-PID queries only). */
+    skipOwnerSid?: boolean;
 }
 
 export interface Win32ProcessProvider {
@@ -46,6 +48,10 @@ export function setWin32ProcessProviderForTests(provider: Win32ProcessProvider |
     cachedBootID = null;
     cachedBootTimeMs = null;
     cachedOwnerSid = null;
+}
+
+export function hasWin32ProcessTestProviderForTests(): boolean {
+    return testProvider !== null;
 }
 
 export function isWin32HostOrTest(): boolean {
@@ -89,6 +95,7 @@ export function formatWin32Cgroup(ownerSid: string, logonSessionId: number, exec
 function buildSnapshotScript(options: Win32SnapshotQueryOptions = {}): string {
     const targetPids = [...new Set((options.targetPids ?? []).filter(p => Number.isSafeInteger(p) && p > 0))];
     const includeAll = options.includeAllProcesses !== false || targetPids.length === 0;
+    const skipOwnerSid = options.skipOwnerSid === true && !includeAll;
     const minTicks = typeof options.minCreationTicks === 'number' && Number.isSafeInteger(options.minCreationTicks) && options.minCreationTicks > 0
         ? options.minCreationTicks
         : 0;
@@ -109,27 +116,29 @@ function buildSnapshotScript(options: Win32SnapshotQueryOptions = {}): string {
             `$mySid='${cachedOwnerSid}'`,
             `$bootMs=[int64]${cachedBootTimeMs}`,
         ]),
-        `$targetSet=New-Object 'System.Collections.Generic.HashSet[int]'`,
-        `foreach ($tp in ${pidArrayLiteral}) { [void]$targetSet.Add([int]$tp) }`,
         `$minTicks=[int64]${minTicks}`,
         filterExpr
             ? `$raw=@(Get-CimInstance Win32_Process -Filter "${filterExpr}")`
             : '$raw=@(Get-CimInstance Win32_Process)',
-        '$byParent=@{}',
-        'foreach ($p in $raw) {',
-        '  $pp=[int]$p.ParentProcessId',
-        '  if (-not $byParent.ContainsKey($pp)) { $byParent[$pp]=New-Object System.Collections.Generic.List[int] }',
-        '  $byParent[$pp].Add([int]$p.ProcessId)',
-        '}',
-        "$needSid=New-Object 'System.Collections.Generic.HashSet[int]'",
-        '$queue=New-Object System.Collections.Generic.Queue[int]',
-        'foreach ($tp in $targetSet) { if ($needSid.Add($tp)) { $queue.Enqueue($tp) } }',
-        'while ($queue.Count -gt 0) {',
-        '  $cur=$queue.Dequeue()',
-        '  if ($byParent.ContainsKey($cur)) {',
-        '    foreach ($ch in $byParent[$cur]) { if ($needSid.Add($ch)) { $queue.Enqueue($ch) } }',
-        '  }',
-        '}',
+        ...(skipOwnerSid ? [] : [
+            `$targetSet=New-Object 'System.Collections.Generic.HashSet[int]'`,
+            `foreach ($tp in ${pidArrayLiteral}) { [void]$targetSet.Add([int]$tp) }`,
+            '$byParent=@{}',
+            'foreach ($p in $raw) {',
+            '  $pp=[int]$p.ParentProcessId',
+            '  if (-not $byParent.ContainsKey($pp)) { $byParent[$pp]=New-Object System.Collections.Generic.List[int] }',
+            '  $byParent[$pp].Add([int]$p.ProcessId)',
+            '}',
+            "$needSid=New-Object 'System.Collections.Generic.HashSet[int]'",
+            '$queue=New-Object System.Collections.Generic.Queue[int]',
+            'foreach ($tp in $targetSet) { if ($needSid.Add($tp)) { $queue.Enqueue($tp) } }',
+            'while ($queue.Count -gt 0) {',
+            '  $cur=$queue.Dequeue()',
+            '  if ($byParent.ContainsKey($cur)) {',
+            '    foreach ($ch in $byParent[$cur]) { if ($needSid.Add($ch)) { $queue.Enqueue($ch) } }',
+            '  }',
+            '}',
+        ]),
         '$out=New-Object System.Collections.Generic.List[object]',
         'foreach ($p in $raw) {',
         '  if (-not $p.CreationDate) { continue }',
@@ -140,9 +149,11 @@ function buildSnapshotScript(options: Win32SnapshotQueryOptions = {}): string {
         '  $cmd=if ($p.CommandLine) { [string]$p.CommandLine } else { "" }',
         '  if ($cmd.Length -gt 8192) { $cmd=$cmd.Substring(0,8192) }',
         '  $owner=""',
-        '  if ($needSid.Contains($pidInt)) {',
-        '    try { $r=Invoke-CimMethod -InputObject $p -MethodName GetOwnerSid; if ($r -and $r.ReturnValue -eq 0 -and $r.Sid) { $owner=[string]$r.Sid } } catch {}',
-        '  }',
+        ...(skipOwnerSid ? [] : [
+            '  if ($needSid.Contains($pidInt)) {',
+            '    try { $r=Invoke-CimMethod -InputObject $p -MethodName GetOwnerSid; if ($r -and $r.ReturnValue -eq 0 -and $r.Sid) { $owner=[string]$r.Sid } } catch {}',
+            '  }',
+        ]),
         '  $out.Add([PSCustomObject]@{ pid=$pidInt; ppid=[int]$p.ParentProcessId; ct=[string]$ct; sid=$owner; sess=[int]$p.SessionId; exe=$exe; cmd=$cmd })',
         '}',
         '@{ sid=$mySid; bootMs=$bootMs; probePid=[int]$PID; procs=$out } | ConvertTo-Json -Compress -Depth 4',
