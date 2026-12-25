@@ -107,8 +107,10 @@ class GateTest(unittest.TestCase):
                 peer, client = socket.socketpair()
                 with tempfile.TemporaryDirectory() as tmp, peer, client:
                     directory = Path(tmp)
+                    directory.chmod(0o755)
                     previous = directory / '~000033-before.conf'
                     previous.write_text('prior')
+                    previous.chmod(0o644)
                     lock = directory / 'lock'
                     lock.touch()
                     cfg = make_cfg(directory, lock, **profile)
