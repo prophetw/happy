@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
-import { cpSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { gzipSync } from 'node:zlib';
@@ -51,15 +51,20 @@ try {
         ...receipt, component: 'web', artifact: stage, acceptanceScope: 'temporary test'
     }, sandbox);
     assert.equal(result.status, 'deployed_pending_acceptance', result.error);
-    for (const file of JSON.parse(readFileSync(join(artifact, 'manifest.json')))) {
+    const manifestEntries = JSON.parse(readFileSync(join(artifact, 'manifest.json')));
+    for (const file of manifestEntries) {
         assert.equal(hash(readFileSync(join(live, file.path))), file.sha256);
     }
+    const hasWinManifest = manifestEntries.some(f => f.path === 'assets/windows/release.json');
     const plan = await webStage(sandbox, id);
     const accepted = await webStage(sandbox, id, plan.fingerprint);
     assert.equal(accepted.state, 'released');
     assert.equal(accepted.removed, plan.files);
     assert.equal((await runRelease('rollback', id, undefined, sandbox)).status, 'rolled_back');
     assert.equal(readFileSync(join(live, 'index.html'), 'utf8'), html);
+    if (hasWinManifest) {
+        assert.equal(existsSync(join(live, 'assets/windows/release.json')), false, 'rollback must remove newly added release.json');
+    }
     console.log('TestLoop temporary Web publish, acceptance, cleanup and rollback verified (synthetic baseline, no browser)');
 } finally {
     server.close();

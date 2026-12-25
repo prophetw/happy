@@ -186,6 +186,7 @@ def build(args, commit):
                     directory.mkdir()
                     for name in a.windows_downloads():
                         shutil.copyfile(args.windows / name, directory / name)
+                    (directory / 'release.json').write_bytes(a.windows_release_manifest_bytes())
             else:
                 platform = 'android' if target.startswith('android') else 'ios'
                 c = json.loads(output('pnpm', 'exec', 'expo', 'config', '--json', cwd=app, env=env))

@@ -9,7 +9,19 @@ import subprocess
 from tempfile import TemporaryDirectory
 from urllib.request import urlopen
 
-from artifacts import HOME, LEGACY_APK, digest, entry, output, read, require, sha, apk_link, verify_windows_downloads
+from artifacts import (
+    HOME,
+    LEGACY_APK,
+    digest,
+    entry,
+    output,
+    read,
+    require,
+    sha,
+    apk_link,
+    verify_windows_downloads,
+    verify_windows_release_manifest,
+)
 from main import PEER, verify, write, inventory
 
 STATE = HOME / '.local/state/happy-release'
@@ -91,6 +103,8 @@ def web_readback(commit, expected_index, root=None):
         html = fetch('')
         require(digest(html) == expected_index, 'Gateway homepage mismatch ' + url)
         entry(html, fetch, commit, '/happy/')
+        if root and (root / 'assets/windows/release.json').is_file():
+            fetch('assets/windows/release.json')
         if root and url.startswith('https:'):
             fetch(apk_link()['url'].split('/happy/')[1])
         print('verified', url, expected_index)
@@ -126,6 +140,7 @@ def web(args, meta):
     # Incremental Web updates retain previously verified, versioned files.
     if not (root / 'assets/windows').exists():
         verify_windows_downloads(HOME / 'code/happy-local/web/assets/windows')
+        verify_windows_release_manifest(HOME / 'code/happy-local/web/assets/windows/release.json')
     old = evidence['baseline']
     require(evidence['manifestSHA256'] == meta['manifestSHA256'] and
             re.fullmatch('[0-9a-f]{40}', old['sourceSHA']), 'Wrong Web evidence')

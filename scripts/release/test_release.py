@@ -79,6 +79,22 @@ class FailClosed(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Windows download mismatch'):
                 a.verify_windows_downloads(root)
 
+    def test_windows_release_manifest(self):
+        expected = a.windows_release_manifest_bytes()
+        parsed = json.loads(expected.decode('utf-8'))
+        self.assertIn('version', parsed)
+        self.assertEqual(parsed.get('desktopVersion'), '0.1.0')
+        self.assertIn('zip', parsed)
+        with TemporaryDirectory() as tmp:
+            p = Path(tmp) / 'release.json'
+            with self.assertRaisesRegex(ValueError, 'Missing Windows release.json'):
+                a.verify_windows_release_manifest(p)
+            p.write_bytes(expected)
+            a.verify_windows_release_manifest(p)
+            p.write_bytes(expected.replace(b'0.1.0', b'9.9.9'))
+            with self.assertRaisesRegex(ValueError, 'Windows release.json mismatch'):
+                a.verify_windows_release_manifest(p)
+
     def test_symlink(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -1,5 +1,6 @@
 {
     "version": "0.5.0-win-native+ae63214b702f",
+    "desktopVersion": "0.1.0",
     "zip": {
         "url": "https://szsp.suitbim.com.cn:7100/happy/assets/windows/happy-client-worker-0.5.0-win-native+ae63214b702f-win-x64.zip",
         "bytes": 257973001,

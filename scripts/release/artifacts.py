@@ -199,10 +199,14 @@ def flash(bundle):
                     FLASH], input=bundle, check=True)
 
 
-def windows_downloads():
+def windows_release_info():
     info = read(APP / 'sources/sync/windowsRelease.json')
     version = info['version']
     require(re.fullmatch(r'0\.5\.0-win-native\+[a-f0-9]{12}', version), 'Windows download version')
+    desktop_version = info.get('desktopVersion')
+    if desktop_version is not None:
+        require(isinstance(desktop_version, str) and re.fullmatch(r'[A-Za-z0-9._+-]{1,96}', desktop_version),
+                'Invalid Windows desktopVersion')
     base = RELAY.removesuffix('/home-relay') + '/happy/assets/windows/'
     files = {}
     for key, name in [('zip', f'happy-client-worker-{version}-win-x64.zip'),
@@ -211,7 +215,31 @@ def windows_downloads():
         require(pin['url'] == base + name and re.fullmatch('[a-f0-9]{64}', pin['sha256'])
                 and pin['bytes'] > 0, 'Invalid Windows download ' + key)
         files[name] = pin
+    return info, files
+
+
+def windows_downloads():
+    _, files = windows_release_info()
     return files
+
+
+def windows_release_manifest_bytes():
+    info, _ = windows_release_info()
+    payload = {
+        'version': info['version'],
+        **({'desktopVersion': info['desktopVersion']} if info.get('desktopVersion') else {}),
+        'zip': info['zip'],
+        'wsl': info['wsl'],
+    }
+    return (json.dumps(payload, indent=2) + '\n').encode('utf-8')
+
+
+def verify_windows_release_manifest(path):
+    file = Path(path)
+    require(file.is_file() and not file.is_symlink(), 'Missing Windows release.json')
+    raw = file.read_bytes()
+    expected = windows_release_manifest_bytes()
+    require(raw == expected, 'Windows release.json mismatch')
 
 
 def verify_windows_downloads(directory):
@@ -219,6 +247,11 @@ def verify_windows_downloads(directory):
         file = directory / name
         require(file.is_file() and not file.is_symlink() and file.stat().st_size == pin['bytes']
                 and sha(file) == pin['sha256'], 'Windows download mismatch ' + name)
+    version_file = directory / 'VERSION'
+    info, _ = windows_release_info()
+    if version_file.is_file() and not version_file.is_symlink() and info.get('desktopVersion'):
+        fields = dict(line.split(' ', 1) for line in version_file.read_text().splitlines()[1:] if ' ' in line)
+        require(fields.get('BundledWinDesktop') == info['desktopVersion'], 'Windows desktopVersion mismatch')
 
 
 def _matches_prefix(path, prefixes):
@@ -316,8 +349,10 @@ def web(root, commit, live=False):
     require(all(pin['url'].encode() in bundle for pin in downloads.values()), 'Web Windows links')
     directory = root / 'assets/windows'
     if directory.exists():
-        require(live or {p.name for p in directory.iterdir()} == set(downloads), 'Unexpected Windows assets')
+        expected = set(downloads) | {'release.json'}
+        require(live or {p.name for p in directory.iterdir()} == expected, 'Unexpected Windows assets')
         verify_windows_downloads(directory)
+        verify_windows_release_manifest(directory / 'release.json')
     file = root / link['url'].split('/happy/')[1]
     require(sha(file) == link['sha256'] and file.stat().st_size == link['bytes'], 'Web APK digest/size')
     # The already distributed vc3 predates the JS stamp. Never exempt another file.
