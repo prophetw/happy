@@ -27,18 +27,6 @@ Happy 保存最后确认的权限，续接同一个原生 session 时先重新�
 结束，并用相应参数重新加载同一原生 session。退出后，ACP 客户端恢复接收审批。
 Happy 的会话级同意在 ACP 中按本次工具请求回复，避免新增原生持久规则。
 
-## 历史 stream-json
-
-持久子进程使用 `--dangerously-skip-permissions`，工具事件到达后
-Happy 才更新 `agentState.requests`。在此协议下，旧
-`read-only` 和 `safe-yolo` 使用同一个基于工具名称的提示规则，
-审批卡片无法阻止原生执行。实际使用同一子进程配置时，测试 shell
-在没有审批应答的情况下仍写入工作区外的隔离标记。
-在本机普通登录下移除跳过审批参数后，工作区内的隔离标记仍被写入。
-新 stream-json 会话仅接受明确的 `bypassPermissions` 或 `yolo`。
-历史会话保留原有协议和权限行为。要求严格模式或切换到该协议
-无法执行的新审批档时，Happy 拒绝投递模型输入。
-
 ## 6. 异常路径与容错
 - **用户中止（Abort）**：调用 `handler.abortAll()`，将未决审批标记为取消，并以 `{ decision: 'abort' }` 释放等待。
 - **CLI 重启 / 会话重置**：调用 `handler.reset()`，清除历史残留的待审批状态，避免界面出现假死或孤立审批卡片。

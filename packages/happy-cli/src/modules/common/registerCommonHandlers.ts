@@ -145,7 +145,6 @@ export interface SpawnSessionOptions {
      * If set, the daemon spawns agy with `--resume <id>` so a fresh Happy
      * session attaches to a previous agy conversation ID.
      */
-    resumeAgyConversationId?: string;
     /** Happy session id this fork was branched from (lineage). */
     parentSessionId?: string;
     /** Happy message id used as the rewind point (only set for "duplicate"). */

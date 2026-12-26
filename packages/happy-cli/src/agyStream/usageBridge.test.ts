@@ -26,15 +26,6 @@ describe('resolveAgyModelContextWindow', () => {
 });
 
 describe('buildAgyUsageEnvelope', () => {
-  it('does not expose cumulative session totals as current context usage', () => {
-    const summary = { agy_usage_scope: 'session', input_tokens: 2100, output_tokens: 200 };
-    expect(buildAgyUsageEnvelope(summary)).toBeNull();
-    const previous = buildAgyUsageEnvelope({ input_tokens: 1100, output_tokens: 100 })!;
-    const envelope = buildAgyUsageEnvelope(summary, undefined, previous.usage);
-    expect(envelope?.usage).toEqual(previous.usage);
-    expect(envelope?.usage?.input_tokens).toBe(1100);
-  });
-
   it('returns null if no token information is present', () => {
     expect(buildAgyUsageEnvelope({})).toBeNull();
     expect(buildAgyUsageEnvelope({ irrelevant: 'value' })).toBeNull();
@@ -77,7 +68,7 @@ describe('buildAgyUsageEnvelope', () => {
     expect(envelope?.usage?.context_window).toBe(500_000);
   });
 
-  it('handles camelCase and alternative token names from stream-json', () => {
+  it('handles camelCase and alternative token names', () => {
     const envelope = buildAgyUsageEnvelope(
       {
         inputTokens: 1200,

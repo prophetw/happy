@@ -1,5 +1,5 @@
 /**
- * Session title extraction for the agy stream-json engine.
+ * Session title extraction for AGY sessions.
  *
  * The implementation lives in the shared `utils/extractSessionTitle.ts` (the
  * generic ACP runner titles its sessions the same way); this module keeps the

@@ -1,5 +1,5 @@
 import { savedAgyAcpPermissionMode } from '@/agyStream/permissionModes';
-import { savedAgyEngine } from '@/agyStream/engine';
+import { isRetiredAgySession } from '@/agyStream/engine';
 import { existsSync } from 'node:fs';
 
 import type { Metadata } from '@/api/types';
@@ -117,22 +117,20 @@ export function buildResumeLaunch(session: ResumableHappySession, options: Resum
         if (options.startedBy) {
             args.push('--started-by', options.startedBy);
         }
-        const engine = savedAgyEngine(metadata);
-        const id = engine === 'acp' ? metadata.agyAcpSessionId : metadata.agyConversationId;
+        if (isRetiredAgySession(metadata)) {
+            throw Object.assign(new Error('This AGY session predates ACP. Start a new AGY session.'), { code: 'AGY_ACP_REQUIRED' });
+        }
+        const id = metadata.agyAcpSessionId;
         if (!id && !allowFresh) throw new Error(`Happy session ${session.id} is missing its native AGY session ID.`);
         if (id && !forceFresh) {
             args.push('--resume', id);
         }
-        if (engine !== 'stream-json') args.push('--engine', engine);
-        if (engine === 'acp') {
-            const mode = savedAgyAcpPermissionMode(metadata);
-            if (!mode && !allowFresh) throw new Error(`Happy session ${session.id} has no confirmed AGY ACP permission mode.`);
-            if (mode) args.push('--permission-mode', mode);
-            if (metadata.currentThoughtLevelCode && metadata.thoughtLevels?.length !== 0) {
-                args.push('--effort', metadata.currentThoughtLevelCode);
-            }
-        } else if (engine === 'stream-json' && metadata.dangerouslySkipPermissions) {
-            args.push('--permission-mode', 'bypassPermissions');
+        args.push('--engine', 'acp');
+        const mode = savedAgyAcpPermissionMode(metadata);
+        if (!mode && !allowFresh) throw new Error(`Happy session ${session.id} has no confirmed AGY ACP permission mode.`);
+        if (mode) args.push('--permission-mode', mode);
+        if (metadata.currentThoughtLevelCode && metadata.thoughtLevels?.length !== 0) {
+            args.push('--effort', metadata.currentThoughtLevelCode);
         }
         if (metadata.currentModelCode && metadata.currentModelCode !== 'default') {
             args.push('--model', metadata.currentModelCode);

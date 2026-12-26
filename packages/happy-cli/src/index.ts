@@ -464,9 +464,7 @@ Conversation history is preserved on the server, but in-flight tool calls are in
       let model: string | undefined = undefined;
       let effort: string | undefined;
       let permissionMode: import('@/api/types').PermissionMode | undefined;
-      let dangerouslySkipPermissions = false;
       let resumeConversationId: string | undefined = undefined;
-      let engine: string | undefined = undefined;
       for (let i = 1; i < args.length; i++) {
         if (args[i] === '--started-by') {
           startedBy = args[++i] as 'daemon' | 'terminal';
@@ -484,10 +482,11 @@ Conversation history is preserved on the server, but in-flight tool calls are in
           permissionMode = value;
         } else if (args[i] === '--resume') {
           resumeConversationId = args[++i];
-        } else if (args[i] === '--engine') {
-          engine = args[++i];
+          if (!resumeConversationId || resumeConversationId.startsWith('--')) throw new Error('Pass an AGY ACP session ID to --resume.');
+        } else if (args[i] === '--engine' || args[i].startsWith('--engine=')) {
+          const value = args[i] === '--engine' ? args[++i] : args[i].slice('--engine='.length);
+          if (value !== 'acp') throw new Error('Happy only supports AGY ACP. Remove --engine or specify --engine acp.');
         } else if (args[i] === '--dangerously-skip-permissions' || args[i] === '--yolo' || args[i] === '-y') {
-          dangerouslySkipPermissions = true;
           permissionMode = 'bypassPermissions';
         }
       }
@@ -503,9 +502,7 @@ Conversation history is preserved on the server, but in-flight tool calls are in
         model,
         effort,
         permissionMode,
-        dangerouslySkipPermissions,
         resumeConversationId,
-        engine,
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Unknown error';

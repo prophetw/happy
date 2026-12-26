@@ -51,8 +51,6 @@ interface Settings {
   sandboxConfig?: SandboxConfig
   serverUrl?: string
   webappUrl?: string
-  /** Which agy backend engine sessions spawn with (see src/agy/engine.ts). */
-  agyEngine?: 'legacy' | 'stream-json' | 'sdk' | 'acp'
   /** Idle auto-sleep delay in minutes (0 disables auto-sleep; undefined uses default 30 min). */
   idleSleepMinutes?: number
 }

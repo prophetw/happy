@@ -68,7 +68,7 @@ const CLAUDE_PERMISSION_MODES: AutomationOption[] = [
 const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
 export function buildAutomationCatalog(
-    metadata: (MachineMetadata & { agyRequiresBypass?: boolean }) | null | undefined,
+    metadata: MachineMetadata | null | undefined,
     codexDefaultModel?: string,
     providerOverrides?: ProviderCatalogOverrides,
 ): AutomationAgentCatalog[] {
@@ -136,8 +136,7 @@ export function buildAutomationCatalog(
         models: [{ key: 'default', name: currentLabel ?? 'Default model' },
             ...metadata.agyModels.options.filter(m => m.code !== 'default')
                 .map(m => ({ key: m.code, name: m.value, description: m.description ?? null }))],
-        // Stream JSON cannot enforce approvals. Never promote its ambient mode to bypass.
-        permissionModes: [...(metadata.agyRequiresBypass ? [] : [{ key: 'default', name: 'Default' }]),
+        permissionModes: [{ key: 'default', name: 'Default' },
             { key: 'bypassPermissions', name: 'Yolo' }],
         efforts: [...new Set([...AGY_EFFORTS, ...Object.values(modelEfforts).flat()])], defaultModel: 'default', defaultPermissionMode: 'default', defaultEffort: '',
         });

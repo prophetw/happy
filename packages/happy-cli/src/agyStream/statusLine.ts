@@ -1,19 +1,4 @@
-/**
- * Antigravity (agy) StatusLine Hook Parser & Quota Store
- *
- * Agy resident processes stream standard agent dialogue over `stream-json`, while
- * publishing real-time quota data via the `statusLine` hook mechanism:
- *
- * Agy Resident Process
- *     ├── stream-json   --> Agent Conversation (turns, tool calls, thinking, deltas)
- *     └── statusLine    --> Quota JSON
- *                           ├── Gemini (5h %, Weekly %)
- *                           └── Claude/GPT (5h %, Weekly %)
- *
- * This module parses statusLine payloads and maintains a hot in-memory `AgyQuotaStore`
- * so Happy Agy Adapter prioritizes real-time `statusLine.quota` over guessing or injecting
- * usage into stream-json.
- */
+/** Parse AGY's statusLine snapshots and cache per-model quotas independently of ACP turns. */
 
 import fs from 'node:fs';
 import path from 'node:path';

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Runtime capability probe for a Happy worker package: verifies that its own built
-// buildResumeLaunch replays every live AGY ACP / stream-json record (original ID,
-// engine, permission, model, thought-tier, bypass) without modifying the package.
+// buildResumeLaunch preserves ACP identity, permission, model and effort. A retired
+// record must be rejected explicitly or remain resumable by a rollback package.
 // Usage: resume-compat-probe.mjs <packageRoot> <sessionsJson> <outJson> [--processes-dir <dir>] [--require-agy]
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -103,6 +103,7 @@ async function probe() {
         total: 0,
         acp: 0,
         streamJson: 0,
+        retiredRejected: 0,
         pass: 0,
         fail: 0,
         checks: { id: 0, engine: 0, permission: 0, model: 0, tier: 0, bypass: 0 },
@@ -120,7 +121,12 @@ async function probe() {
         let args;
         try {
             args = buildResumeLaunch({ id: sid, active: true, metadata: md }).args;
-        } catch {
+        } catch (error) {
+            if (engine !== 'acp' && error?.code === 'AGY_ACP_REQUIRED') {
+                res.retiredRejected += 1;
+                res.pass += 1;
+                continue;
+            }
             res.fail += 1;
             res.failures.push({ engine, why: 'throw' });
             continue;
@@ -175,6 +181,7 @@ async function probe() {
         total: res.total,
         acp: res.acp,
         streamJson: res.streamJson,
+        retiredRejected: res.retiredRejected,
         pass: res.pass,
         fail: res.fail,
         checks: res.checks,

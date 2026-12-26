@@ -13,7 +13,7 @@
  */
 
 import { execFile } from 'node:child_process';
-import { AGY_GEMINI_3_8_FLASH_MODEL, AGY_MODELS, isRetiredAgyModel, normalizeAgyEffort, resolveAgyBin } from './constants';
+import { AGY_MODELS, isRetiredAgyModel, resolveAgyBin } from './constants';
 
 export { isRetiredAgyModel } from './constants';
 
@@ -135,16 +135,6 @@ export function slugifyModelName(name: string): string {
 }
 
 /**
- * Normalize a model name or slug for fuzzy matching by stripping all punctuation and whitespace.
- * e.g. "Gemini 3.8 Flash (High)" -> "gemini38flashhigh"
- *      "gemini-3.8-flash-high"   -> "gemini38flashhigh"
- *      "gemini-3-8-flash-high"   -> "gemini38flashhigh"
- */
-export function normalizeModelKey(str: string): string {
-  return str.toLowerCase().replace(/[^a-z0-9]/g, '');
-}
-
-/**
  * Returns the fallback static model list formatted as DiscoveredModel items.
  */
 export function getStaticAgyModels(): DiscoveredModel[] {
@@ -215,68 +205,4 @@ export async function discoverAgyModels(
       resolve(fallback());
     }
   });
-}
-
-/**
- * Resolve a model string (slug or display name) to the canonical display name
- * accepted by `agy --model`.
- */
-export function resolveAgyModelName(
-  model: string | undefined,
-  models?: DiscoveredModel[],
-): string | undefined {
-  if (!model) return undefined;
-  const list = models && models.length > 0 ? models : getStaticAgyModels();
-
-  const trimmed = model.trim();
-  const lower = trimmed.toLowerCase();
-  const normalized = normalizeModelKey(trimmed);
-
-  // Exact code or value match
-  const exact = list.find((m) => m.code === trimmed || m.value === trimmed);
-  if (exact) return exact.code;
-
-  // Slug match (e.g. 'gemini-3.8-flash-high' -> 'Gemini 3.8 Flash (High)')
-  const slugMatch = list.find((m) => m.slug && m.slug.toLowerCase() === lower);
-  if (slugMatch) return slugMatch.code;
-
-  // Case-insensitive match on code or value
-  const ciMatch = list.find(
-    (m) => m.code.toLowerCase() === lower || m.value.toLowerCase() === lower,
-  );
-  if (ciMatch) return ciMatch.code;
-
-  // Normalized key match (strips punctuation/spaces: 'gemini-3.8-flash-high' <-> 'Gemini 3.8 Flash (High)')
-  const normMatch = list.find(
-    (m) =>
-      normalizeModelKey(m.code) === normalized ||
-      normalizeModelKey(m.value) === normalized ||
-      (m.slug && normalizeModelKey(m.slug) === normalized),
-  );
-  if (normMatch) return normMatch.code;
-
-  return trimmed;
-}
-
-/**
- * Resolve Happy's model + effort selection to the display name accepted by
- * `agy --model`. The Gemini 3.8 Flash family is sent by the app as the base
- * name plus an independent effort level; combine them into the suffixed
- * variant agy expects. Names that already carry a variant (including saved
- * legacy display names) and non-Gemini models pass through unchanged, so a
- * suffix always wins over a conflicting effort level.
- */
-export function resolveAgyModelSelection(
-  model: string | undefined,
-  effort: string | null | undefined,
-  models?: DiscoveredModel[],
-): string | undefined {
-  if (!model) return undefined;
-  const resolved = resolveAgyModelName(model, models);
-  if (!resolved || resolved !== AGY_GEMINI_3_8_FLASH_MODEL) {
-    return resolved;
-  }
-  const normalizedEffort = normalizeAgyEffort(effort);
-  const effortLabel = normalizedEffort[0].toUpperCase() + normalizedEffort.slice(1);
-  return `${AGY_GEMINI_3_8_FLASH_MODEL} (${effortLabel})`;
 }

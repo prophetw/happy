@@ -12,7 +12,7 @@ import { z } from 'zod';
 import { logger } from '@/ui/logger';
 import { configuration } from '@/configuration';
 import { AsyncLock } from '@/utils/lock';
-import { readSettings, updateSettings, type Credentials } from '@/persistence';
+import { updateSettings, type Credentials } from '@/persistence';
 import { normalizeIdleSleepMinutes } from '@/daemon/sessionSleepPolicy';
 import { RelaySwitchController, type RelayTarget } from '@/relay/relaySwitch';
 import { relayRequest, probeRelay, prepareRelayPersistence, waitRelaySocket, wrapRelayKey, publishRelaySnapshot, withRelayLock } from '@/relay/relayConnection';
@@ -28,8 +28,6 @@ import { detectResumeSupport, type ResumeSupport } from '@/resume/localHappyAgen
 import { discoverClaudeModels } from '@/claude/utils/discoverModels';
 import { discoverCodexModels } from '@/codex/discoverModels';
 import { discoverAgyModels } from '@/agyStream/discoverModels';
-import { defaultAgyStreamModel, DEFAULT_AGY_MODEL } from '@/agyStream/constants';
-import { defaultAgyLaunchEngine, parseAgyEngine } from '@/agyStream/engine';
 import {
     releaseReconnectCapabilityMonitor,
     retainReconnectCapabilityMonitor,
@@ -185,9 +183,7 @@ async function withCodexAppServerClient<T>(handler: (client: CodexAppServerClien
     }
 }
 
-// The selected engine is local evidence, never a field trusted from Relay.
 type AutomationMetadata = MachineMetadata & {
-    agyRequiresBypass?: boolean;
     unavailable?: { agent: string; reason: 'not_installed' | 'authentication' | 'refresh' }[];
 };
 
@@ -971,7 +967,7 @@ export class ApiMachineClient {
         }
         if (this.shutdownRequested) return null;
         const ready = { ...available, claude: false, codex: false, agy: false, codebuddy: false };
-        const metadata: AutomationMetadata = { ...this.machine.metadata, cliAvailability: ready, agyRequiresBypass: undefined,
+        const metadata: AutomationMetadata = { ...this.machine.metadata, cliAvailability: ready,
             claudeModels: undefined, codexModels: undefined, agyModels: undefined, codebuddyOptions: undefined };
         for (const [agent, probe] of this.dispatchProbes) {
             if (!available[agent] || probe.binary !== binaries[agent] || !probe.catalog) continue;
@@ -1012,7 +1008,7 @@ export class ApiMachineClient {
                 // Ordinary app pickers retain their previous catalog on a
                 // transient failure. CodeBuddy already clears failed ACP data.
                 if (!this.socket || (!catalog && agent !== 'codebuddy')) return;
-                const { agyRequiresBypass: _local, ...patch } = catalog ?? { codebuddyOptions: undefined };
+                const patch = catalog ?? { codebuddyOptions: undefined };
                 const key = Object.keys(patch)[0] as keyof MachineMetadata;
                 const compare = (value: unknown) => JSON.stringify(value, (k, v) => k === 'detectedAt' ? undefined : v);
                 if (compare(this.machine.metadata?.[key]) === compare(patch[key])) return;
@@ -1087,13 +1083,7 @@ export class ApiMachineClient {
                 });
                 if (!models.length) return undefined;
                 const options = models.map(m => ({ code: m.slug ?? m.code, value: m.value, description: m.description ?? null }));
-                const engine = await readSettings().then(settings => defaultAgyLaunchEngine(process.cwd(),
-                    parseAgyEngine(process.env.HAPPY_AGY_ENGINE) ?? parseAgyEngine(settings.agyEngine), 'default', true)).catch(() => null);
-                const sdkDefault = options.find(option => option.code === DEFAULT_AGY_MODEL || option.value === DEFAULT_AGY_MODEL)?.code ?? null;
-                const currentCode = engine === 'stream-json' ? defaultAgyStreamModel(options) ?? null
-                    : engine === 'sdk' ? sdkDefault : null;
-                if (!engine) return undefined;
-                return { agyModels: { options, currentCode, detectedAt: Date.now() }, agyRequiresBypass: engine === 'stream-json' };
+                return { agyModels: { options, currentCode: null, detectedAt: Date.now() } };
             }),
             refresh('codebuddy', async () => {
                 const { discoverCodeBuddyOptions } = await import('@/codebuddy/runCodeBuddy');

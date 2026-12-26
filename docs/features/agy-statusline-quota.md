@@ -5,7 +5,7 @@ Feature document for Antigravity (`agy`) StatusLine Hook integration and real-ti
 ## 功能目标
 
 将 Happy Agy Adapter 升级为**解耦双通道架构**：
-1. **`stream-json` 对话通道**：处理 Agent 对话生命周期，并将原生 `token-count` 事件转换为标准会话用量信封。
+1. **`ACP` 对话通道**：处理 Agent 对话生命周期，并将原生 `token-count` 事件转换为标准会话用量信封。
 2. **`statusLine hook` 快照通道**：接收 Agy 进程下发的 `statusLine` JSON 数据，提供：
    - 上下文窗口与当前会话身份（`conversation_id` / `session_id`）。
    - 作为回退的 **Gemini / Claude / GPT** 5 小时与每周额度快照。该 `quota` 是 agy 的缓存，可能长时间不更新，即使文件 mtime 刷新也不代表数值新鲜。
@@ -18,7 +18,7 @@ Feature document for Antigravity (`agy`) StatusLine Hook integration and real-ti
 | StatusLine 解析与配额缓存 | `packages/happy-cli/src/agyStream/statusLine.ts` | 解析 `statusLine.quota` JSON，维护 `AgyQuotaStore` 单例与订阅通知 |
 | 手动额度查询 | `packages/happy-cli/src/agyStream/usage.ts` | 运行 `agy usage --json`，处理查询结果与失败回退 |
 | 用量协议桥接 | `packages/happy-cli/src/agyStream/usageBridge.ts` | 生成会话用量信封和 `agentState.usageLimits`，校验上下文快照的会话身份 |
-| 会话运行与交互 | `packages/happy-cli/src/agyStream/runStreamJsonAgy.ts` | 订阅配额更新、轮询已有 statusline 文件，拦截 `/usage` 并下发报表 |
+| 会话运行与交互 | `packages/happy-cli/src/agyStream/runAgy.ts` | 订阅配额更新、轮询已有 statusline 文件，拦截 `/usage` 并下发报表 |
 | 单元测试 | `packages/happy-cli/src/agyStream/statusLine.test.ts` | 验证多级窗口解析、分组格式、`AgyQuotaStore` 状态机 |
 
 ## 架构关系与数据流
@@ -26,7 +26,7 @@ Feature document for Antigravity (`agy`) StatusLine Hook integration and real-ti
 ```
 Agy 常驻进程
     │
-    ├── [Channel 1] stream-json (Stdout)
+    ├── [Channel 1] ACP (Stdout)
     │     │
     │     └── 正常 Agent 对话
     │           ├── init

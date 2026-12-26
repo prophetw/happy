@@ -238,7 +238,7 @@ describe('task idle handoff', () => {
         vi.spyOn(Date, 'now').mockImplementation(() => wall);
         const advance = (ms: number) => { now += ms; wall += ms; };
 
-        let metadata = { flavor: 'agy', agyConversationId: 'conv-1', lifecycleState: 'running', hostPid: process.pid } as Metadata;
+        let metadata = { flavor: 'agy', agyAcpSessionId: 'conv-1', lifecycleState: 'running', hostPid: process.pid } as Metadata;
         const client = {
             getMetadata: () => metadata,
             getAgentState: vi.fn(() => ({})),
@@ -327,7 +327,7 @@ describe('task idle handoff', () => {
         vi.spyOn(Date, 'now').mockImplementation(() => wall);
         const advance = (ms: number) => { now += ms; wall += ms; };
 
-        let metadata = { flavor: 'agy', agyConversationId: 'conv-1', lifecycleState: 'running', hostPid: process.pid } as Metadata;
+        let metadata = { flavor: 'agy', agyAcpSessionId: 'conv-1', lifecycleState: 'running', hostPid: process.pid } as Metadata;
         let requests: Record<string, unknown> = {};
         const client = {
             getMetadata: () => metadata,
@@ -386,7 +386,7 @@ describe('task idle handoff', () => {
         const childPid = runnerPid + 51;
         const baseProcs: Win32ProcessRecord[] = [
             { pid: runnerPid, parentPid: 1, creationTicks: '1000', bootID, ownerSid, logonSessionId: 1, executablePath: 'C:\\Happy\\node.exe', commandLine: 'node.exe happy.mjs agy' },
-            { pid: backendPid, parentPid: runnerPid, creationTicks: '1010', bootID, ownerSid, logonSessionId: 1, executablePath: 'C:\\Happy\\agy.exe', commandLine: 'agy.exe --output-format stream-json' },
+            { pid: backendPid, parentPid: runnerPid, creationTicks: '1010', bootID, ownerSid, logonSessionId: 1, executablePath: 'C:\\Happy\\agy.exe', commandLine: 'agy.exe acp' },
         ];
         const busyProcs: Win32ProcessRecord[] = [
             ...baseProcs,
@@ -400,7 +400,7 @@ describe('task idle handoff', () => {
         });
 
         try {
-            let metadata = { flavor: 'agy', agyConversationId: 'conv-win', lifecycleState: 'running', hostPid: runnerPid } as Metadata;
+            let metadata = { flavor: 'agy', agyAcpSessionId: 'conv-win', lifecycleState: 'running', hostPid: runnerPid } as Metadata;
             const client = {
                 getMetadata: () => metadata,
                 getAgentState: vi.fn(() => ({})),

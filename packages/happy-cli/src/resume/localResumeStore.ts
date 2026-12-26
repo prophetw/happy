@@ -4,7 +4,6 @@ import { decodeBase64, decrypt } from '@/api/encryption';
 import type { Metadata } from '@/api/types';
 import { configuration } from '@/configuration';
 import { readCodexSleepPage } from '@/daemon/codexSleep';
-import { savedAgyEngine } from '@/agyStream/engine';
 import { readCredentials, readPersistedSessions, type PersistedSession } from '@/persistence';
 
 import {
@@ -32,7 +31,7 @@ function needsFreshMetadata(metadata: Metadata): boolean {
         return !metadata.codexThreadId;
     }
     if (metadata.flavor === 'agy') {
-        return savedAgyEngine(metadata) === 'acp' ? !metadata.agyAcpSessionId : !metadata.agyConversationId;
+        return !metadata.agyAcpSessionId;
     }
     if (metadata.flavor === 'codebuddy') {
         return !metadata.codebuddySessionId;

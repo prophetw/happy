@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentMessage } from '@/agent/core/AgentBackend';
 import { mergeAcpSessionConfigIntoMetadata } from '@/agent/acp/sessionConfigMetadata';
-import { AgyAcpBackend, supportsDefaultAgyAcp } from './AgyAcpBackend';
+import { AgyAcpBackend } from './AgyAcpBackend';
 import { AgyTurnCancelledError, AgyTurnUnconfirmedError } from './types';
 
 describe.runIf(process.platform !== 'win32')('AGY ACP over stdio', () => {
@@ -38,17 +38,18 @@ describe.runIf(process.platform !== 'win32')('AGY ACP over stdio', () => {
     rmSync(cwd, { recursive: true, force: true });
   });
 
-  it.each([
-    ['1.5.27', true, true, false],
-    ['1.6.4', false, true, true],
-    ['1.6.5', false, false, false],
-  ] as const)('gates launch and handoff independently on %s', async (version, ordinary, task, handoff) => {
+  it.each([['1.5.27', false], ['1.6.4', true]] as const)('uses ACP on %s and checks prompt handoff separately', async (version, handoff) => {
     vi.stubEnv('AGY_TEST_VERSION', version);
-    expect(await supportsDefaultAgyAcp(cwd)).toBe(ordinary);
-    expect(await supportsDefaultAgyAcp(cwd, true)).toBe(task);
     const { backend } = create();
     await backend.startSession();
     expect(backend.supportsSteering).toBe(handoff);
+  });
+
+  it('rejects incompatible AGY before creating a native session', async () => {
+    vi.stubEnv('AGY_TEST_VERSION', '1.6.5');
+    const { backend } = create();
+    await expect(backend.startSession()).rejects.toThrow(/Unsupported AGY ACP server.*1.6.5/);
+    expect(journal()).toEqual([{ method: 'initialize' }]);
   });
 
   it('keeps the original pending on rejection and fences the turn on transport loss', async () => {
@@ -181,8 +182,8 @@ describe.runIf(process.platform !== 'win32')('AGY ACP over stdio', () => {
     await resumed.backend.startSession();
     await resumed.backend.sendTurn('after loading', [], vi.fn());
     expect(journal().map(event => [event.method, event.value])).toEqual([
-      ['session/new', undefined], ['session/set_config_option', 'plan'],
-      ['session/load', undefined], ['session/set_config_option', 'plan'], ['session/prompt', undefined],
+      ['initialize', undefined], ['session/new', undefined], ['session/set_config_option', 'plan'],
+      ['initialize', undefined], ['session/load', undefined], ['session/set_config_option', 'plan'], ['session/prompt', undefined],
     ]);
   });
 

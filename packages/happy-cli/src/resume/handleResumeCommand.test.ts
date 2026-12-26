@@ -112,12 +112,15 @@ it.each(['sleeping', 'registry_unavailable'] as const)('does not bypass %s throu
     expect(spawnHappyCLI).not.toHaveBeenCalled();
 });
 
-it('uses the original AGY protocol and refuses an ACP session without its native ID', () => {
+it('requires an ACP identity and confirmed permissions for AGY resume', () => {
     const session = createReconnectableSession();
     const { codexThreadId: _, ...metadata } = session.metadata;
     const agy = { ...session, metadata: { ...metadata, flavor: 'agy' } };
-    expect(buildResumeLaunch({ ...agy, metadata: { ...agy.metadata, agyConversationId: 'old-native' } }).args)
-        .toEqual(['agy', '--resume', 'old-native']);
+    for (const agyEngine of [undefined, 'stream-json', 'sdk'] as const) {
+        const retired = { ...agy, metadata: { ...agy.metadata, agyEngine, agyConversationId: 'old-native', dangerouslySkipPermissions: true } };
+        expect(() => buildResumeLaunch(retired)).toThrow(expect.objectContaining({ code: 'AGY_ACP_REQUIRED' }));
+        expect(() => buildResumeLaunch(retired, { allowFreshContext: true })).toThrow('predates ACP');
+    }
     const acp = { ...agy, metadata: { ...agy.metadata, agyEngine: 'acp' as const, agyAcpSessionId: 'acp-native' } };
     expect(buildResumeLaunch({ ...acp, metadata: { ...acp.metadata, currentOperatingModeCode: 'plan' } }).args)
         .toEqual(['agy', '--resume', 'acp-native', '--engine', 'acp', '--permission-mode', 'plan']);
@@ -127,9 +130,6 @@ it('uses the original AGY protocol and refuses an ACP session without its native
         currentModelCode: 'gemini-4-hydrogen', currentThoughtLevelCode: 'high' } }).args)
         .toEqual(['agy', '--resume', 'acp-native', '--engine', 'acp', '--permission-mode', 'default',
             '--effort', 'high', '--model', 'gemini-4-hydrogen']);
-    expect(buildResumeLaunch({ ...agy, metadata: { ...agy.metadata, agyConversationId: 'old-native',
-        currentModelCode: 'Gemini 4 Hydrogen (High)', dangerouslySkipPermissions: true } }).args)
-        .toEqual(['agy', '--resume', 'old-native', '--permission-mode', 'bypassPermissions', '--model', 'Gemini 4 Hydrogen (High)']);
     expect(() => buildResumeLaunch(acp)).toThrow('no confirmed AGY ACP permission mode');
     expect(() => buildResumeLaunch({ ...acp, metadata: { ...acp.metadata, agyAcpPermissionMode: 'read-only',
         currentOperatingModeCode: 'default' } })).toThrow('no confirmed AGY ACP permission mode');
@@ -228,10 +228,10 @@ describe('buildResumeLaunch', () => {
         expect(buildResumeLaunch({
             id: 'agy-no-checkpoint',
             active: false,
-            metadata: { ...baseMeta, flavor: 'agy', agyEngine: 'stream-json', dangerouslySkipPermissions: true },
+            metadata: { ...baseMeta, flavor: 'agy', agyEngine: 'acp', agyAcpPermissionMode: 'bypassPermissions' },
         }, { startedBy: 'daemon', allowFreshContext: true })).toEqual({
             cwd: '/tmp/repo',
-            args: ['agy', '--started-by', 'daemon', '--permission-mode', 'bypassPermissions'],
+            args: ['agy', '--started-by', 'daemon', '--engine', 'acp', '--permission-mode', 'bypassPermissions'],
         });
         expect(buildResumeLaunch({
             id: 'codex-fresh-wake',

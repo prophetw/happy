@@ -4,12 +4,12 @@ Feature document for `/usage` slash command and Antigravity (`agy`) quota & rate
 
 ## 查询入口
 
-Happy 在 AGY 的 stream-json 和 SDK 会话中处理 `/usage`，并把 Markdown 报表发回当前会话。两种模式都查询本机 AGY CLI 登录的账号。独立命令 `happy usage [--markdown | --json]` 使用同一采集入口。Legacy 模式沿用原有输入路径。
+Happy 在 AGY 的 ACP 会话中处理 `/usage`，查询本机 AGY CLI 登录账号并把 Markdown 报表发回当前会话。独立命令 `happy usage [--markdown | --json]` 使用同一采集入口。
 
 | 组件 | 文件 | 用途 |
 |---|---|---|
 | 指令解析 | `packages/happy-cli/src/parsers/specialCommands.ts` | 识别 `/usage` |
-| 会话运行 | `packages/happy-cli/src/agyStream/runStreamJsonAgy.ts` | 单独排队执行查询并回传结果 |
+| 会话运行 | `packages/happy-cli/src/agyStream/runAgy.ts` | 单独排队执行查询并回传结果 |
 | 额度采集 | `packages/happy-cli/src/agyStream/usage.ts` | 调用原生额度命令、隔离账号回退和整理报表 |
 | 快照与用量 | `packages/happy-cli/src/agyStream/statusLine.ts`、`usageBridge.ts` | 解析额度和上下文、同步会话状态 |
 
@@ -44,7 +44,7 @@ AGY 的 `five_hour` 窗口在界面上标为“5 小时”，而不是其他套�
 ## 定向验证
 
 - `usage.test.ts` 用隔离账号、可控时间和命令计数验证连续查询、同账号并发、切换账号、失败回退、限流、查询状态和旧版兼容。
-- `runStreamJsonAgy.test.ts` 验证会话的 `/usage` 路由、指令排队行为，以及 `agy-usage-refresh` 不启动回合、成功和失败时都会发布刷新状态。
+- `runAgy.test.ts` 验证会话的 `/usage` 路由、指令排队行为，以及 `agy-usage-refresh` 不启动回合、成功和失败时都会发布刷新状态。
 - `statusLine.test.ts` 和 `usageBridge.test.ts` 验证快照解析、1970 重置哨兵、额度池映射和会话状态同步。
 - App 侧 `agyUsageRefresh.test.ts` 验证同会话并发的 RPC 合并、旧 runner 识别与失败分类；`sessionStatusBar.test.ts` 验证查询中、失败、限流、离线和快照更新的显示选择。
 

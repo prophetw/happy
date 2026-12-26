@@ -3,11 +3,11 @@ import { join } from 'node:path';
 import os from 'os';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { findAgyBin } from '@/agy/constants';
+import { findAgyBin } from '@/agyStream/constants';
 import { findDshBin } from '@/dsh/constants';
 import { detectCLIAvailability, findWindowsExecutable } from './detectCLI';
 
-vi.mock('@/agy/constants', () => ({ findAgyBin: vi.fn() }));
+vi.mock('@/agyStream/constants', () => ({ findAgyBin: vi.fn() }));
 vi.mock('@/dsh/constants', () => ({ findDshBin: vi.fn() }));
 
 const mockedFindAgyBin = vi.mocked(findAgyBin);

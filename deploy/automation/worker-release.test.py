@@ -205,6 +205,23 @@ def write_sessions(profile: Path):
 
 
 class WorkerReleaseHardeningTest(unittest.TestCase):
+    def test_probe_accepts_only_explicit_retirement_of_non_acp_records(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / 'packages/happy-cli/dist/bundle.mjs'
+            source.parent.mkdir(parents=True)
+            sessions = root / 'sessions.json'
+            for metadata, code, accepted in [
+                ({'agyConversationId': 'old'}, 'AGY_ACP_REQUIRED', True),
+                ({'agyConversationId': 'old'}, 'UNEXPECTED', False),
+                ({'agyAcpSessionId': 'native'}, 'AGY_ACP_REQUIRED', False),
+            ]:
+                sessions.write_text(json.dumps({'sessions': {'s': {'metadata': metadata}}}))
+                source.write_text("function buildResumeLaunch() { throw Object.assign(Error(), { code: '" + code + "' }); }")
+                result = wr.run_resume_probe(NODE, AUTOMATION_DIR / 'resume-compat-probe.mjs', root, sessions)
+                self.assertEqual(result['ok'], accepted)
+                self.assertEqual(result['retiredRejected'], int(accepted))
+
     def test_probe_preserves_report_but_releases_copies_on_all_exit_paths(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

@@ -7,6 +7,7 @@ import { flattenConfigSelectOptions } from '../agent/acp/sessionConfigMetadata';
 import { AgyHostedLaunch, hash, hostedDotEffortSchema, type AgyHostedDotConfig } from '../codex/hostedDotState';
 import { CodexSessionTextStream } from '../codex/utils/sessionTextStream';
 import type { HostedDotBackend, HostedDotBackendHost, HostedDotInputRow, HostedDotSettings, HostedModelOption } from '../codex/hostedDotBackend';
+import { requireAgyAcp } from './engine';
 import { openHostedAgyTransport } from './hostedAgyTransport';
 
 type Transport = Awaited<ReturnType<typeof openHostedAgyTransport>>;
@@ -46,9 +47,9 @@ class AgySession {
         const c = this.connection;
         const info = await rpc(c.initialize({ protocolVersion: 1, clientInfo: { name: 'happy-hosted-dot', version: '1' },
             clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } }), c.signal, 15_000);
-        if (info.protocolVersion !== 1 || info.agentInfo?.version !== '1.5.27' || !info.agentCapabilities?.loadSession)
-            throw Error('agy_hosted_acp_unverified');
-        this.images = info.agentCapabilities.promptCapabilities?.image === true;
+        if (info.protocolVersion !== 1) throw Error('agy_hosted_acp_unverified');
+        requireAgyAcp(info.agentInfo?.version, info.agentCapabilities?.loadSession === true);
+        this.images = info.agentCapabilities?.promptCapabilities?.image === true;
         const params = { cwd: '/project', mcpServers: this.transport.mcpServers };
         if (!prior) beforeNew?.();
         const result = prior ? await rpc(c.loadSession({ ...params, sessionId: prior }), c.signal, 30_000)

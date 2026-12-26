@@ -39,7 +39,7 @@ function setup() {
         } });
         const writable = new WritableStream({ write(msg) {
             const reply = (result: object) => emit({ id: msg.id, result });
-            if (msg.method === 'initialize') reply({ protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server', version: '1.5.27' },
+            if (msg.method === 'initialize') reply({ protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server', version: '1.6.4' },
                 agentCapabilities: { loadSession: true, promptCapabilities: { image: true } } });
             if (msg.method === 'session/new') reply({ sessionId: originalId, configOptions: options() });
             if (msg.method === 'session/load') {

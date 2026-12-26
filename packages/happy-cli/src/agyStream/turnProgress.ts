@@ -1,6 +1,6 @@
 import type { AgentMessage } from '@/agent/core/AgentBackend';
 
-/** One instance per stream-json turn. Only protocol progress resets the clock. */
+/** One instance per AGY turn. Only protocol progress resets the clock. */
 export class AgyTurnProgress {
   private last = performance.now();
   private warned = false;

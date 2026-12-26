@@ -1,6 +1,6 @@
 import { relayTransportUrl } from '@/relay/localTransport';
 import axios from 'axios';
-import { savedAgyEngine } from '@/agyStream/engine';
+import { isRetiredAgySession } from '@/agyStream/engine';
 import { timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
@@ -82,7 +82,7 @@ export function nativeSleepSessionId(metadata: Metadata): string | undefined {
     switch (metadata.flavor) {
         case 'codex': return metadata.codexThreadId;
         case 'claude': return metadata.claudeSessionId;
-        case 'agy': return savedAgyEngine(metadata) === 'acp' ? metadata.agyAcpSessionId : metadata.agyConversationId;
+        case 'agy': return isRetiredAgySession(metadata) ? undefined : metadata.agyAcpSessionId;
         case 'codebuddy': return metadata.codebuddySessionId;
         default: return undefined;
     }
@@ -135,7 +135,7 @@ export function matchesSleepOwner(
     candidate: Metadata, expected: Metadata, machineId: string, pid: number, threadId: string, workspaceID?: string,
 ): boolean {
     return sessionSleepOwner(candidate, machineId, pid, workspaceID) && candidate.flavor === expected.flavor
-        && (expected.flavor !== 'agy' || savedAgyEngine(candidate) === savedAgyEngine(expected))
+        && (expected.flavor !== 'agy' || !isRetiredAgySession(expected))
         && nativeSleepSessionId(candidate) === threadId && sameHostPath(resolve(candidate.path), resolve(expected.path))
         && candidate.happyTaskRestriction === expected.happyTaskRestriction
         && candidate.happyTask?.taskId === expected.happyTask?.taskId

@@ -83,7 +83,6 @@ vi.mock('@/codebuddy/runCodeBuddy', () => ({ discoverCodeBuddyOptions: mockDisco
 vi.mock('@/agyStream/discoverModels', () => ({ discoverAgyModels: mockDiscoverAgyModels }));
 vi.mock('@/persistence', async importOriginal => ({
     ...await importOriginal<typeof import('@/persistence')>(),
-    readSettings: async () => ({ agyEngine: 'stream-json' }),
 }));
 
 vi.mock('@/resume/localHappyAgentAuth', () => ({
@@ -409,9 +408,7 @@ describe('ApiMachineClient keepalive availability republish', () => {
         client.connect(); emitSocketEvent('connect'); await vi.advanceTimersByTimeAsync(0);
         expect(mockDiscoverAgyModels).toHaveBeenCalledWith({ fallback: 'none', log: expect.any(Function) });
         expect(machine.metadata.agyModels?.options.map(m => m.code)).toEqual(['Gemini Future (High)']);
-        expect(machine.metadata.agyModels?.currentCode).toBe('Gemini Future (High)');
-        expect(await client.getAutomationMetadata()).toMatchObject({ agyRequiresBypass: true });
-        expect(machine.metadata).not.toHaveProperty('agyRequiresBypass');
+        expect(machine.metadata.agyModels?.currentCode).toBeNull();
         mockDiscoverAgyModels.mockResolvedValue([{ code: 'Fresh model', value: 'Fresh model' }]);
         await vi.advanceTimersByTimeAsync(300_000);
         expect(machine.metadata.agyModels?.options.map(m => m.code)).toEqual(['Fresh model']);
@@ -435,7 +432,7 @@ describe('ApiMachineClient keepalive availability republish', () => {
         expect(machine.metadata.agyModels?.options).toEqual([
             { code: 'gemini-4-neon-high', value: 'Gemini Neon (High)', description: null },
         ]);
-        expect(machine.metadata.agyModels?.currentCode).toBe('gemini-4-neon-high');
+        expect(machine.metadata.agyModels?.currentCode).toBeNull();
         client.shutdown();
     });
 

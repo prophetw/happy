@@ -1,24 +1,6 @@
-import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, writeFile } from 'node:fs/promises';
-import { isAbsolute, join, relative, resolve } from 'node:path';
-
-import { configuration } from '@/configuration';
-import { logger } from '@/ui/logger';
-import type { PendingAttachment } from '@/utils/MessageQueue2';
-
 export type SupportedImageType = {
   mimeType: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp';
   extension: 'png' | 'jpg' | 'gif' | 'webp';
-};
-
-export type SavedAgyImageFile = {
-  path: string;
-  name: string;
-};
-
-export type PreparedAgyImageAttachments = {
-  savedFiles: SavedAgyImageFile[];
-  skipped: number;
 };
 
 export function detectSupportedImageType(data: Uint8Array): SupportedImageType | null {
@@ -62,94 +44,4 @@ export function detectSupportedImageType(data: Uint8Array): SupportedImageType |
   }
 
   return null;
-}
-
-export function sanitizeCachePathSegment(value: string): string {
-  const sanitized = value
-    .trim()
-    .replace(/[\\/]+/g, '_')
-    .replace(/\.+/g, '_')
-    .replace(/[^a-zA-Z0-9._-]/g, '_')
-    .replace(/_+/g, '_')
-    .replace(/^_+|_+$/g, '');
-  return sanitized.length > 0 ? sanitized : 'unknown-session';
-}
-
-export function resolveAgyImageCacheDir(opts: {
-  sessionId: string;
-  cacheRootDir?: string;
-}): string {
-  const cacheRoot = resolve(opts.cacheRootDir ?? join(configuration.happyHomeDir, 'agy-image-cache'));
-  const sessionKey = sanitizeCachePathSegment(opts.sessionId);
-  const cacheDir = resolve(cacheRoot, sessionKey);
-  const relativePath = relative(cacheRoot, cacheDir);
-  if (relativePath.startsWith('..') || isAbsolute(relativePath)) {
-    return join(cacheRoot, 'invalid-session');
-  }
-  return cacheDir;
-}
-
-export async function prepareAgyImageAttachments(
-  attachments: PendingAttachment[] | undefined,
-  opts: {
-    sessionId: string;
-    cacheRootDir?: string;
-  },
-): Promise<PreparedAgyImageAttachments> {
-  if (!attachments || attachments.length === 0) {
-    return { savedFiles: [], skipped: 0 };
-  }
-
-  const cacheDir = resolveAgyImageCacheDir(opts);
-  const savedFiles: SavedAgyImageFile[] = [];
-  let skipped = 0;
-
-  for (const attachment of attachments) {
-    const detected = detectSupportedImageType(attachment.data);
-    if (!detected) {
-      logger.debug('[agy] Skipping unsupported image attachment (no magic bytes match)', {
-        mimeType: attachment.mimeType,
-        size: attachment.data.length,
-      });
-      skipped += 1;
-      continue;
-    }
-
-    try {
-      await mkdir(cacheDir, { recursive: true, mode: 0o700 });
-      await chmod(cacheDir, 0o700);
-      const filePath = join(cacheDir, `${randomUUID()}.${detected.extension}`);
-      await writeFile(filePath, Buffer.from(attachment.data), { mode: 0o600 });
-      savedFiles.push({ path: filePath, name: attachment.name });
-    } catch (error) {
-      logger.debug('[agy] Failed to cache image attachment for view_file inspection', {
-        mimeType: detected.mimeType,
-        size: attachment.data.length,
-        errorName: error instanceof Error ? error.name : typeof error,
-      });
-      skipped += 1;
-    }
-  }
-
-  return { savedFiles, skipped };
-}
-
-export function formatAgyPromptWithAttachments(
-  text: string,
-  savedFiles: SavedAgyImageFile[],
-): string {
-  if (savedFiles.length === 0) {
-    return text;
-  }
-
-  const fileList = savedFiles
-    .map((file) => `- ${file.path} (original name: ${file.name})`)
-    .join('\n');
-
-  const trimmedText = text.trim();
-  if (trimmedText.length === 0) {
-    return `[Attached image(s):\n${fileList}\nPlease use the view_file tool to inspect the image(s) and assist the user.]`;
-  }
-
-  return `${trimmedText}\n\n[Attached image(s):\n${fileList}\nPlease use the view_file tool to inspect the image(s) if relevant.]`;
 }

@@ -1,7 +1,7 @@
 import os from 'os';
 import { accessSync, constants, existsSync, statSync } from 'fs';
 import { join } from 'path';
-import { findAgyBin } from '@/agy/constants';
+import { findAgyBin } from '@/agyStream/constants';
 import { findDshBin } from '@/dsh/constants';
 import { findWindowsExecutable } from './findWindowsExecutable';
 

@@ -1,10 +1,7 @@
 /**
  * Antigravity (agy) Skills Discovery and Execution
  *
- * agy does not support `/skills` in persistent `--input-format stream-json` mode:
- * the CLI answers `/skills` directly and rejects it when sent over stdin:
- *   "⚠️ /skills is answered by the CLI itself and is unavailable with --input-format stream-json;
- *    run it as its own --print /skills invocation"
+ * The CLI answers /skills locally. Discovery must not start an ACP model turn.
  *
  * This module provides:
  * 1. CLI-based skills retrieval: executes `agy --add-dir <cwd> --output-format json --print /skills`

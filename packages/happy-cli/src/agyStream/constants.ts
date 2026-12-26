@@ -1,11 +1,4 @@
-/**
- * Agy (Antigravity CLI) Constants
- *
- * Centralized constants for the agy integration: the binary name, the available
- * model display names (from `agy models`), the default model, and the print-mode
- * timeout. agy is a plain-text streaming CLI, so there are no env-var-based API
- * keys or MCP wiring like the Gemini ACP integration.
- */
+/** AGY binary discovery and model catalog defaults. */
 
 import os from 'node:os';
 import { join } from 'node:path';
@@ -52,7 +45,7 @@ export function findAgyBin(): string | undefined {
 
   // Already on PATH? Then the bare name is enough (and respects PATH ordering).
   try {
-    execSync(`command -v ${AGY_BIN}`, { stdio: 'ignore', windowsHide: true });
+    execSync(`command -v ${AGY_BIN}`, { stdio: 'ignore', windowsHide: true, timeout: 5000 });
     return AGY_BIN;
   } catch {
     // not on PATH — fall through to the known install location
@@ -112,48 +105,4 @@ export function isRetiredAgyModel(name: string): boolean {
   return /gemini\s*3\.[156]/i.test(name) || /gemini-3\.[156]/i.test(name);
 }
 
-/**
- * Base name of the Gemini 3.8 Flash family in `agy models`. agy's catalog only
- * lists the effort-suffixed variants; Happy's app picker sends this base name
- * together with an effort level, which resolveAgyModelSelection combines.
- */
-export const AGY_GEMINI_3_8_FLASH_MODEL = 'Gemini 3.8 Flash';
-
 export const AGY_EFFORTS = ['low', 'medium', 'high'] as const;
-export type AgyEffort = typeof AGY_EFFORTS[number];
-
-/**
- * Default agy model. A Gemini model on purpose: this backend exists as a fallback
- * for when Claude Code is rate-limited, so we should not default onto a Claude model.
- */
-export const DEFAULT_AGY_MODEL = 'Gemini 3.8 Flash (High)';
-export function defaultAgyStreamModel(options: readonly { code: string; value?: string }[]): string | undefined {
-  return options.find(model => model.code === DEFAULT_AGY_MODEL || model.value === DEFAULT_AGY_MODEL)?.code ?? options[0]?.code;
-}
-export const DEFAULT_AGY_EFFORT: AgyEffort = 'high';
-
-/**
- * Validate an effort level coming off the wire (message meta). Unknown values
- * and null/undefined (reset) fall back to the default effort.
- */
-export function normalizeAgyEffort(effort: string | null | undefined): AgyEffort {
-  return AGY_EFFORTS.includes(effort as AgyEffort)
-    ? effort as AgyEffort
-    : DEFAULT_AGY_EFFORT;
-}
-
-/** Agy's `--print-timeout` value for waiting until the turn completes. */
-export const AGY_PRINT_TIMEOUT = '0s';
-
-/**
- * Path to agy's per-workspace conversation cache. agy records the most recent
- * conversation id for each cwd here; print mode does not echo the id, so this is
- * how we recover it for `--conversation`-based resume.
- */
-export const AGY_CONVERSATIONS_CACHE = join(
-  os.homedir(),
-  '.gemini',
-  'antigravity-cli',
-  'cache',
-  'last_conversations.json',
-);

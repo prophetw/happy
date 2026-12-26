@@ -3,8 +3,6 @@ import {
   discoverAgyModels,
   getStaticAgyModels,
   parseAgyModelsOutput,
-  resolveAgyModelName,
-  resolveAgyModelSelection,
   type ExecFileFn,
 } from './discoverModels';
 import { AGY_MODELS } from './constants';
@@ -166,73 +164,5 @@ gemini-3.7-flash-high\tGemini 3.7 Flash (High)
     expect(await discoverAgyModels({ execFileFn: failed, fallback: 'none' })).toEqual([]);
     const empty = ((_bin: string, _args: string[], _opts: any, callback: any) => callback(null, '', '')) as unknown as ExecFileFn;
     expect(await discoverAgyModels({ execFileFn: empty, fallback: 'none' })).toEqual([]);
-  });
-
-  describe('resolveAgyModelName', () => {
-    const customModels = [
-      { code: 'Gemini 3.8 Flash (High)', value: 'Gemini 3.8 Flash (High)', slug: 'gemini-3.8-flash-high' },
-      { code: 'Gemini 3.7 Flash (High)', value: 'Gemini 3.7 Flash (High)', slug: 'gemini-3.7-flash-high' },
-      { code: 'Claude Opus 4.6 (Thinking)', value: 'Claude Opus 4.6 (Thinking)', slug: 'claude-opus-4-6-thinking' },
-    ];
-
-    it('resolves slug to canonical display name', () => {
-      expect(resolveAgyModelName('gemini-3.8-flash-high', customModels)).toBe('Gemini 3.8 Flash (High)');
-      expect(resolveAgyModelName('gemini-3.7-flash-high', customModels)).toBe('Gemini 3.7 Flash (High)');
-      expect(resolveAgyModelName('claude-opus-4-6-thinking', customModels)).toBe('Claude Opus 4.6 (Thinking)');
-    });
-
-    it('preserves exact display name', () => {
-      expect(resolveAgyModelName('Gemini 3.8 Flash (High)', customModels)).toBe('Gemini 3.8 Flash (High)');
-      expect(resolveAgyModelName('Gemini 3.7 Flash (High)', customModels)).toBe('Gemini 3.7 Flash (High)');
-    });
-
-    it('handles case-insensitive display name match', () => {
-      expect(resolveAgyModelName('gemini 3.8 flash (high)', customModels)).toBe('Gemini 3.8 Flash (High)');
-    });
-
-    it('returns unknown model as-is', () => {
-      expect(resolveAgyModelName('custom-model-9', customModels)).toBe('custom-model-9');
-      expect(resolveAgyModelName(undefined, customModels)).toBeUndefined();
-    });
-  });
-
-  describe('resolveAgyModelSelection', () => {
-    const customModels = [
-      { code: 'Gemini 3.8 Flash (High)', value: 'Gemini 3.8 Flash (High)', slug: 'gemini-3.8-flash-high' },
-      { code: 'Gemini 3.8 Flash (Medium)', value: 'Gemini 3.8 Flash (Medium)', slug: 'gemini-3.8-flash-medium' },
-      { code: 'Gemini 3.8 Flash (Low)', value: 'Gemini 3.8 Flash (Low)', slug: 'gemini-3.8-flash-low' },
-      { code: 'Claude Opus 4.6 (Thinking)', value: 'Claude Opus 4.6 (Thinking)', slug: 'claude-opus-4-6-thinking' },
-    ];
-
-    it('combines the Gemini 3.8 Flash base name with the effort level', () => {
-      expect(resolveAgyModelSelection('Gemini 3.8 Flash', 'high', customModels)).toBe('Gemini 3.8 Flash (High)');
-      expect(resolveAgyModelSelection('Gemini 3.8 Flash', 'medium', customModels)).toBe('Gemini 3.8 Flash (Medium)');
-      expect(resolveAgyModelSelection('Gemini 3.8 Flash', 'low', customModels)).toBe('Gemini 3.8 Flash (Low)');
-    });
-
-    it('falls back to the default effort for missing, null, or unknown effort', () => {
-      expect(resolveAgyModelSelection('Gemini 3.8 Flash', undefined, customModels)).toBe('Gemini 3.8 Flash (High)');
-      expect(resolveAgyModelSelection('Gemini 3.8 Flash', null, customModels)).toBe('Gemini 3.8 Flash (High)');
-      expect(resolveAgyModelSelection('Gemini 3.8 Flash', 'ultra', customModels)).toBe('Gemini 3.8 Flash (High)');
-    });
-
-    it('resolves slugs against the discovered list before applying the suffix rule', () => {
-      expect(resolveAgyModelSelection('gemini-3.8-flash-low', 'high', customModels)).toBe('Gemini 3.8 Flash (Low)');
-    });
-
-    it('lets an existing variant suffix win over the effort level', () => {
-      expect(resolveAgyModelSelection('Gemini 3.8 Flash (Low)', 'high', customModels)).toBe('Gemini 3.8 Flash (Low)');
-      expect(resolveAgyModelSelection('Gemini 3.8 Flash (Low)', null, customModels)).toBe('Gemini 3.8 Flash (Low)');
-    });
-
-    it('passes non-Gemini models and unknown names through unchanged', () => {
-      expect(resolveAgyModelSelection('Claude Opus 4.6 (Thinking)', 'low', customModels)).toBe('Claude Opus 4.6 (Thinking)');
-      expect(resolveAgyModelSelection('future-model-x', 'high', customModels)).toBe('future-model-x');
-      expect(resolveAgyModelSelection(undefined, 'high', customModels)).toBeUndefined();
-    });
-
-    it('combines the base name against the static fallback list', () => {
-      expect(resolveAgyModelSelection('Gemini 3.8 Flash', 'medium')).toBe('Gemini 3.8 Flash (Medium)');
-    });
   });
 });

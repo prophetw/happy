@@ -712,6 +712,7 @@ git diff --name-only <live_happy_sha>..<candidate_happy_sha>
 - **清单绑定（`schemaVersion: 1`）**：在发布清单 JSON 中显式绑定 `requestId`、`machineID`、`allowedReleaseRoot`、`git`（`repo` / `remote` / `branch` / `expectedRemoteUrl`）及 1 或 2 个 `stages`（每段含 `stageId`、`unitBase`、`role`、`baseline` 与 `target` 的 `release` / `sourceSHA` / `manifestSHA256`）。
   - 两阶段切换时，`stage[0]`（`role: "establish-compat-baseline"`）的 `target` 必须与 `stage[1]`（`role: "final-target"`）的 `baseline`（含 `release`、`sourceSHA`、`globalCliRelease`、`globalCliSourceSHA`）完全一致。
   - 若在服基线已有 AGY 会话且缺少回放能力（例如历史 `b9da6e064`），`role` 为 `final-target` 或 `direct` 时会要求回退目标自身通过 `deploy/automation/resume-compat-probe.mjs`，避免切入后无法安全回退。
+  - AGY 探针只在临时副本调用构建包的参数生成器，不启动会话。ACP 必须匹配原 ID、权限、模型和思考档位。新版对旧引擎记录必须返回 `AGY_ACP_REQUIRED`，旧回退包仍按原协议核验参数。其他异常均阻止切换。
 - **最少真实预检（无需 root，不写生产）**：
 
 ```bash
@@ -719,7 +720,7 @@ git diff --name-only <live_happy_sha>..<candidate_happy_sha>
 python3 -I -B deploy/automation/site-99-55/worker-release-switch.test.py -v
 python3 -I -B deploy/automation/worker-release.test.py -v
 
-# 2) 对实际发布清单执行只读全量验证（核对全部文件 SHA-256、git merge-base --is-ancestor、AGY ACP/stream-json 回放与 drop-in 名称）
+# 2) 对实际发布清单执行只读全量验证（核对全部文件 SHA-256、git merge-base --is-ancestor、AGY 恢复策略与 drop-in 名称）
 python3 -I -B deploy/automation/worker-release.py \
   --verify-manifest /absolute/worker-release-manifest.json \
   --sessions /home/dev/.happy/sessions.json \

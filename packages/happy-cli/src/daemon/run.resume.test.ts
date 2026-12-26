@@ -373,9 +373,9 @@ describe('daemon resume fallback', () => {
       expectedEnv: 'HAPPY_TASK_IDLE_SLEEP',
     },
     {
-      label: 'agy legacy with idleSleep',
+      label: 'agy ACP with idleSleep',
       flavor: 'agy',
-      native: { agyConversationId: 'native-agy' },
+      native: { agyAcpPermissionMode: 'default', agyAcpSessionId: 'native-agy' },
       options: { agent: 'agy', permissionMode: 'default' },
       workspace: { id: 'a'.repeat(64), temporaryDirectory: '/tmp/fixture', port: 28901, idleSleep: true },
       expectedEnv: 'HAPPY_TASK_IDLE_SLEEP',
@@ -633,7 +633,7 @@ describe('daemon resume fallback', () => {
 
   it.each(['codex', 'claude', 'agy', 'codebuddy'])('restores managed idle checks on manual %s resume', async flavor => {
     const happyTask = { schemaVersion: 1, taskId: 'a'.repeat(64), origin: { path: '/project' }, displayTitle: 'test' };
-    const saved = { ...metadata, flavor, happyTask: flavor === 'agy' ? undefined : happyTask, codexThreadId: 'thread', codebuddySessionId: 'cb', agyConversationId: 'agy',
+    const saved = { ...metadata, flavor, happyTask: flavor === 'agy' ? undefined : happyTask, codexThreadId: 'thread', codebuddySessionId: 'cb', agyAcpPermissionMode: 'default', agyAcpSessionId: 'agy',
       sleep: { applicable: true, reason: 'managed-task', idleMs: 1800000 } };
     mocks.persisted = { 'old-session': { ...fallback, metadata: saved } };
     mocks.startAutomation.mockResolvedValueOnce({ stop: vi.fn(), confirmTaskIdle: vi.fn(), manualSleepWorkspaceID: () => happyTask.taskId });
@@ -648,6 +648,15 @@ describe('daemon resume fallback', () => {
     expect(mocks.spawn.mock.calls[0][1].env).toMatchObject({
       HAPPY_TASK_ID: happyTask.taskId, [flavor === 'codex' ? 'HAPPY_CODEX_TASK_SLEEP' : 'HAPPY_TASK_IDLE_SLEEP']: '1',
     });
+  });
+
+  it('refuses a retired AGY session before any native launch', async () => {
+    const saved = { path: '/project', machineId: 'machine-1', flavor: 'agy', agyConversationId: 'old-id' };
+    mocks.persisted = { 'old-session': { ...fallback, metadata: saved } };
+    await boot();
+    expect(await mocks.handlers.resumeSession('old-session', { fallback: { ...fallback, metadata: saved } }))
+      .toMatchObject({ type: 'error', errorMessage: expect.stringContaining('predates ACP') });
+    expect(mocks.spawn).not.toHaveBeenCalled();
   });
 
   it.each([undefined, 1])('preserves the AGY execution steering capability on resume (%s)', async dotSteerVersion => {
@@ -821,7 +830,7 @@ describe('daemon resume fallback', () => {
   it.skipIf(process.platform !== 'linux').each([
     ['codex', { codexThreadId: 'thread-old' }],
     ['claude', { claudeSessionId: 'thread-old' }],
-    ['agy', { agyConversationId: 'thread-old' }],
+    ['agy', { agyAcpPermissionMode: 'default', agyAcpSessionId: 'thread-old' }],
     ['codebuddy', { codebuddySessionId: 'thread-old' }],
   ] as const)('accepts a proved previous %s task owner only for its sleep handoff', async (flavor, native) => {
     const { identity, task, confirmTaskIdle, restart, sleeping } = await bootWithPreviousTaskOwner(flavor, native);
@@ -866,7 +875,7 @@ describe('daemon resume fallback', () => {
   );
 
   it.skipIf(process.platform !== 'linux')('requires the Relay tail to match the proved manual AGY turn before persisting handoff', async () => {
-    const { task, confirmTaskIdle, sleeping } = await bootWithPreviousTaskOwner('agy', { agyConversationId: 'thread-old' });
+    const { task, confirmTaskIdle, sleeping } = await bootWithPreviousTaskOwner('agy', { agyAcpPermissionMode: 'default', agyAcpSessionId: 'thread-old' });
     const verified = { grantID: task.grantID, manualThrough: 15, stillIdle: () => true };
     confirmTaskIdle.mockResolvedValue(verified);
     const page = ownerPage(sleeping, [completedUserLine]);
@@ -1065,7 +1074,7 @@ describe('daemon resume fallback', () => {
   it.each([
     ['codex', { codexThreadId: 'thread-old', happyTaskRestriction: 'inspect' }],
     ['claude', { claudeSessionId: 'thread-old' }],
-    ['agy', { agyConversationId: 'thread-old' }],
+    ['agy', { agyAcpPermissionMode: 'default', agyAcpSessionId: 'thread-old' }],
     ['codebuddy', { codebuddySessionId: 'thread-old' }],
   ])('preserves a parked %s task fence across restart, raw wake and stop requests', async (flavor, native) => {
     const savedAt = Date.now();
@@ -1480,7 +1489,7 @@ describe('daemon resume fallback', () => {
   it.skipIf(process.platform !== 'linux').each([
     ['codex', { codexThreadId: 'thread-old' }],
     ['claude', { claudeSessionId: 'thread-old' }],
-    ['agy', { agyConversationId: 'thread-old' }],
+    ['agy', { agyAcpPermissionMode: 'default', agyAcpSessionId: 'thread-old' }],
     ['codebuddy', { codebuddySessionId: 'thread-old' }],
   ] as const)('wakes a parked %s managed task on authorized manual UI input, rejects unauthorized or automation-only wakes, and deduplicates concurrent hints', async (flavor, native) => {
     const savedAt = Date.now();
@@ -1569,7 +1578,7 @@ describe('daemon resume fallback', () => {
         path: '/project',
         machineId: 'machine-1',
         flavor: 'agy',
-        agyEngine: 'stream-json',
+        agyEngine: 'acp', agyAcpPermissionMode: 'bypassPermissions',
         dangerouslySkipPermissions: true,
         lifecycleState: 'sleeping',
         sleep: {
@@ -1587,11 +1596,12 @@ describe('daemon resume fallback', () => {
       queueMicrotask(() => mocks.webhook(options.env.HAPPY_RECONNECT_SESSION_ID, { ...manualFallback.metadata, hostPid: pid, lifecycleState: 'running' }, { ...manualFallback, encryptionKey: dataKey }));
       return Object.assign(new EventEmitter(), { pid });
     });
+    mocks.get.mockResolvedValue({ data: { sessions: [{ id: 'manual-agy-session', metadata: encodeBase64(encrypt(dataKey, 'dataKey', manualFallback.metadata)) }] } });
     const res = await mocks.handlers.resumeSession('manual-agy-session', { fallback: manualFallback });
     expect(res).toMatchObject({ type: 'success', sessionId: 'manual-agy-session' });
     expect(mocks.spawn).toHaveBeenCalledTimes(1);
     const [args, spawnOpts] = mocks.spawn.mock.calls[0];
-    expect(args).toEqual(['agy', '--started-by', 'daemon', '--permission-mode', 'bypassPermissions']);
+    expect(args).toEqual(['agy', '--started-by', 'daemon', '--engine', 'acp', '--permission-mode', 'bypassPermissions']);
     expect(spawnOpts.env).toMatchObject({
       HAPPY_RECONNECT_SESSION_ID: 'manual-agy-session',
       HAPPY_RECONNECT_AFTER_SEQ: '37',

@@ -74,7 +74,7 @@ async function initialize() {
     const initialized = await peer.whileAlive(peer.connection.initialize({ protocolVersion: 1,
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } }));
     observed.version = initialized.agentInfo?.version;
-    if (observed.version !== '1.5.27' || !initialized.agentCapabilities?.loadSession) throw Error();
+    if (initialized.protocolVersion !== 1 || !['1.5.27', '1.6.4'].includes(observed.version) || !initialized.agentCapabilities?.loadSession) throw Error();
 }
 
 try {

@@ -41,7 +41,7 @@ export class AcpSessionManager {
   private pendingType: 'thinking' | 'output' | null = null;
   private outputStream: { id: string; offset: number; messageId?: string } | null = null;
 
-  constructor(private readonly options: { streamOutput?: boolean; nativeToolIds?: boolean | 'stream-json' } = {}) {}
+  constructor(private readonly options: { streamOutput?: boolean; nativeToolIds?: boolean } = {}) {}
 
   private nextTime(): number {
     this.lastTime = Math.max(this.lastTime + 1, Date.now());
@@ -223,7 +223,6 @@ export class AcpSessionManager {
     if (msg.type === 'tool-result') {
       const turn = this.options.nativeToolIds ? this.nativeToolTurns.get(msg.callId) : this.currentTurnId;
       if (this.options.nativeToolIds && !turn) return [];
-      if (this.options.nativeToolIds === 'stream-json') this.nativeToolTurns.delete(msg.callId);
       const belongsToCurrentTurn = turn === this.currentTurnId;
       if (belongsToCurrentTurn) this.outputStream = null;
       const flushed = belongsToCurrentTurn ? this.flush() : [];

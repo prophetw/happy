@@ -222,6 +222,8 @@ export interface AcpBackendOptions {
   /** Transport handler for agent-specific behavior (timeouts, filtering, etc.) */
   transportHandler?: TransportHandler;
 
+  /** Validate provider capabilities before session/new or session/load. */
+  validateAgent?: (version: string | undefined, supportsResume: boolean) => void;
   /** Handle native updates for the active prompt before generic text mapping. */
   onLiveSessionUpdate?: (update: SessionNotification['update']) => boolean | void;
 
@@ -842,6 +844,7 @@ export class AcpBackend implements AgentBackend {
       if (initializeResponse.protocolVersion !== initRequest.protocolVersion) {
         throw new Error(`Unsupported protocol version: ${initializeResponse.protocolVersion}`);
       }
+      this.options.validateAgent?.(initializeResponse.agentInfo?.version, initializeResponse.agentCapabilities?.loadSession === true);
       this.imageInput = initializeResponse.agentCapabilities?.promptCapabilities?.image === true;
       const resumeSessionId = this.options.resumeSessionId;
       if (resumeSessionId && !initializeResponse.agentCapabilities?.loadSession) {

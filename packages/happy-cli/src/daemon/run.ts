@@ -1,6 +1,6 @@
 import { relayTransportUrl } from '@/relay/localTransport';
 import { spawn } from 'node:child_process';
-import { savedAgyEngine } from '@/agyStream/engine';
+import { isRetiredAgySession } from '@/agyStream/engine';
 import { unsupportedAgyPermission } from '@/agyStream/permissionModes';
 import fs from 'fs/promises';
 import { recoverTaskOwner, stopBinding } from './automationHandoff';
@@ -806,9 +806,6 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           if (options.resumeCodexThreadId && agent === 'codex') {
             args.push('--resume', options.resumeCodexThreadId);
           }
-          if (options.resumeAgyConversationId && agent === 'agy') {
-            args.push('--resume', options.resumeAgyConversationId);
-          }
 
           // TODO: In future, sessionId could be used with --resume to continue existing sessions
           // For now, we ignore it - each spawn creates a new session
@@ -1477,7 +1474,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
             throw new Error('Automation session binding changed before resume.');
           }
           if (parkedTask && (nativeSleepSessionId(metadata) !== nativeSleepSessionId(task.metadata)
-              || (metadata.flavor === 'agy' && savedAgyEngine(metadata) !== savedAgyEngine(task.metadata))
+              || (metadata.flavor === 'agy' && (isRetiredAgySession(metadata) || isRetiredAgySession(task.metadata)))
               || metadata.happyTaskRestriction !== task.workspace?.restriction
               || (metadata.happyTaskRestriction && task.options?.permissionMode !== 'read-only'))) {
             throw new Error('The parked native session or restriction changed.');
@@ -1489,6 +1486,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         // client has it. Fill only that gap; keep the tracked path and live IDs.
         const flavor = metadata.flavor ?? 'claude';
         if (flavor === 'agy') {
+          if (isRetiredAgySession(metadata)) throw new Error('This AGY session predates ACP. Start a new AGY session.');
           const permissionError = unsupportedAgyPermission(options?.permissionMode);
           if (permissionError) throw new Error(permissionError);
         }
@@ -1514,7 +1512,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           || (!metadata.codexThreadId && metadata.flavor === 'codex')
           || (!nativeSleepSessionId(metadata) && metadata.flavor === 'agy')
           || (!metadata.codebuddySessionId && metadata.flavor === 'codebuddy');
-        const refreshAgyPermission = flavor === 'agy' && savedAgyEngine(metadata) === 'acp' && !sleeping && !task;
+        const refreshAgyPermission = flavor === 'agy' && !sleeping && !task;
         const refreshCodeBuddy = flavor === 'codebuddy' && !sleeping && !task;
         if (needsFetch || refreshAgyPermission || refreshCodeBuddy) {
           logger.debug(`[DAEMON RUN] Refreshing provider metadata for session ${happySessionId}`);
@@ -1526,9 +1524,10 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
             : undefined;
           const serverMetadata = page?.kind === 'page' ? page.metadata : page?.kind === 'deleted' ? null
             : await fetchServerSessionMetadata(happySessionId, encryption.encryptionKey, encryption.encryptionVariant);
-          if (refreshAgyPermission && (!serverMetadata || serverMetadata.machineId !== metadata.machineId
+          if (flavor === 'agy' && (refreshAgyPermission || serverMetadata)
+            && (!serverMetadata || serverMetadata.machineId !== metadata.machineId
             || serverMetadata.path !== metadata.path || serverMetadata.flavor !== 'agy'
-            || savedAgyEngine(serverMetadata) !== 'acp'
+            || isRetiredAgySession(serverMetadata)
             || (metadata.agyAcpSessionId && serverMetadata.agyAcpSessionId !== metadata.agyAcpSessionId))) {
             throw new Error('The saved AGY ACP session and permissions could not be confirmed on Relay.');
           }
@@ -1538,8 +1537,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
             if (metadata.codebuddyConfirmedEffort || fallback?.metadata.codebuddyConfirmedEffort) {
               throw new Error('The latest CodeBuddy model and reasoning level could not be confirmed on Relay.');
             }
-          } else if (serverMetadata && (flavor !== 'agy' || !metadata.agyEngine
-            || savedAgyEngine(serverMetadata) === savedAgyEngine(metadata))) {
+          } else if (serverMetadata) {
             metadata = serverMetadata;
             if (refreshCodeBuddy && page?.kind === 'page') {
               const { seq, metadataVersion, agentStateVersion } = page.sleepState;
@@ -1558,7 +1556,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         const hasNativeResumeId = Boolean(
           flavor === 'claude' ? metadata.claudeSessionId
             : flavor === 'codex' ? metadata.codexThreadId
-            : flavor === 'agy' ? (savedAgyEngine(metadata) === 'acp' ? metadata.agyAcpSessionId : metadata.agyConversationId)
+            : flavor === 'agy' ? metadata.agyAcpSessionId
             : flavor === 'codebuddy' ? metadata.codebuddySessionId
             : false,
         );
@@ -1580,8 +1578,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
               ? effectiveMetadata : { ...effectiveMetadata, codebuddyConfirmedEffort: undefined } },
             { startedBy: 'daemon', claudeStartingMode: 'remote', allowFreshContext: useFreshContext },
           );
-          const resumeAgyAcp = flavor === 'agy' && savedAgyEngine(metadata) === 'acp';
-          if (sleeping && flavor === 'agy' && !nextLaunch.args.includes('--engine')) nextLaunch.args.push('--engine', 'stream-json');
+          const resumeAgyAcp = flavor === 'agy';
 
           if (task) {
             if (metadata.machineId !== machineId || !sameHostPath(nextLaunch.cwd, task.directory) || !nextLaunch.args.includes('--resume')

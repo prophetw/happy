@@ -11,7 +11,7 @@ import type { PermissionMode } from '@/api/types';
 import type { DotSteerRequest, SteerOutcome } from '@/api/dotSteer';
 import { sanitizeSessionEnvironment } from '@/daemon/sessionEnvironment';
 import type { PendingAttachment } from '@/utils/MessageQueue2';
-import { hasSavedAgyConversation } from './AgyBackend';
+import { requireAgyAcp, steeringVersion } from './engine';
 import { resolveAgyBin } from './constants';
 import { detectSupportedImageType } from './imageInput';
 import { bypassesAgyApprovals, nativeAgyPermissionMode } from './permissionModes';
@@ -43,20 +43,6 @@ type LiveTurn = { output: boolean; warning?: string; prompts?: AgyPromptTurn };
 
 const cancelGraceMs = 3000;
 const bypassFlag = '--dangerously-skip-permissions';
-const steeringVersion = '1.6.4';
-// Only versions with an integrated approval and resume acceptance run are
-// eligible for automatic routing. Explicit ACP still probes the subcommand.
-export async function supportsDefaultAgyAcp(cwd: string, automation = false): Promise<boolean> {
-  try {
-    const { stdout } = await promisify(execFile)(resolveAgyBin(), ['--version'], {
-      cwd, env: sanitizeSessionEnvironment(), timeout: 5000, maxBuffer: 64 * 1024,
-    });
-    return stdout.trim() === '1.5.27' || (automation && stdout.trim() === steeringVersion);
-  } catch {
-    return false;
-  }
-}
-
 function withDeadline<T>(operation: Promise<T>, ms: number, message: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout>;
   const timeout = new Promise<never>((_, reject) => {
@@ -228,6 +214,7 @@ export class AgyAcpBackend {
         resumeSessionId: this.id,
         startupAttempts: 1,
         strictPermissions: true,
+        validateAgent: requireAgyAcp,
         onLiveSessionUpdate: update => this.handleTurnUpdate(update),
         transportHandler: new AgyAcpTransport('Antigravity'),
         permissionHandler: {
@@ -368,7 +355,11 @@ export class AgyAcpBackend {
   hasPendingTools(): boolean { return !this.isIdleWithoutChild() && this.idleProcessPID() === undefined; }
 
   async hasSavedConversation(id: string): Promise<boolean> {
-    return this.id === id && await hasSavedAgyConversation(this.options.cwd, id);
+    if (this.id !== id || !/^[a-f0-9-]{36}$/i.test(id)) return false;
+    const { stdout } = await promisify(execFile)(resolveAgyBin(), ['conversations', 'list', '--limit', '0'], {
+      cwd: this.options.cwd, timeout: 10_000, maxBuffer: 8 * 1024 * 1024,
+    });
+    return stdout.split('\n').some(line => line.trim().split(/\s+/, 1)[0] === id);
   }
 
   async reset(): Promise<void> {

@@ -24,9 +24,6 @@ export function bypassesAgyApprovals(mode: PermissionMode): boolean {
   return mode === 'bypassPermissions' || mode === 'yolo';
 }
 
-export const agyStreamJsonPermissionError =
-  'AGY stream-json cannot enforce approval permissions. Use an ACP session, or explicitly select full tool access.';
-
 export function savedAgyAcpPermissionMode(metadata: Pick<Metadata, 'agyAcpPermissionMode' | 'currentOperatingModeCode'>): PermissionMode | undefined {
   if (metadata.agyAcpPermissionMode !== undefined) {
     return nativeAgyPermissionMode(metadata.agyAcpPermissionMode) ? metadata.agyAcpPermissionMode : undefined;

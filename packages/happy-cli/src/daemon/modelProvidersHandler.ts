@@ -26,7 +26,7 @@ import {
 } from '@slopus/happy-wire/modelProviders';
 import { resolveClaudeCodeExecutable } from '../claude/sdk/claudeExecutable';
 import { findWindowsExecutable } from '../utils/detectCLI';
-import { findAgyBin } from '../agy/constants';
+import { findAgyBin } from '../agyStream/constants';
 import { discoverClaudeModels } from '../claude/utils/discoverModels';
 import { discoverCodexModels } from '../codex/discoverModels';
 import { discoverAgyModels } from '../agyStream/discoverModels';

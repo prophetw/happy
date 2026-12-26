@@ -1,7 +1,7 @@
 /**
  * Agy Usage & Rate Limits Bridge
  *
- * Connects Antigravity (agy) live stream-json token counts and statusLine
+ * Connects Antigravity (agy) ACP token counts and statusLine
  * quota metrics into the standard Happy Session Protocol:
  *
  * 1. Live context token usage -> SessionEnvelope with { t: 'service', text: '' }, { usage: SessionUsage }
@@ -44,19 +44,11 @@ export function pickTokenCount(message: Record<string, unknown>, keys: string[])
   return undefined;
 }
 
-/**
- * Converts request usage into a context snapshot. Session summaries reuse the
- * latest context counts: cumulative consumption is not current context size.
- */
+/** Converts prompt usage into a context snapshot. */
 export function buildAgyUsageEnvelope(
   message: Record<string, unknown>,
   currentModel?: string,
-  currentUsage?: SessionUsage,
 ): SessionEnvelope | null {
-  if (message.agy_usage_scope === 'session') {
-    return currentUsage ? createEnvelope('agent', { t: 'service', text: '' }, { usage: { ...currentUsage } }) : null;
-  }
-
   const input = pickTokenCount(message, [
     'input_tokens',
     'inputTokens',

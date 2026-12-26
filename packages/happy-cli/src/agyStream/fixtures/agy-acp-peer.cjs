@@ -2,10 +2,8 @@ const readline = require('node:readline');
 const { appendFileSync } = require('node:fs');
 
 const args = process.argv.slice(2);
-const streamJson = args.includes('--input-format');
 const acpId = '12345678-1234-1234-1234-123456789abc';
-const streamId = '87654321-4321-4321-4321-fedcba987654';
-const sessionId = streamJson ? streamId : acpId;
+const sessionId = acpId;
 const send = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
 const update = update => send({ method: 'session/update', params: { sessionId, update } });
 const reply = (id, result) => send({ id, result });
@@ -31,7 +29,6 @@ if (process.argv[2] === 'acp' && process.argv[3] === '--help') {
 }
 if (args[0] === 'conversations') {
   console.log(acpId + ' fixture');
-  console.log(streamId + ' fixture');
   process.exit(0);
 }
 if (args[0] === '--version') {
@@ -46,38 +43,14 @@ if (args[0] === 'models') {
 
 const warning = '\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n';
 const frames = readline.createInterface({ input: process.stdin });
-if (streamJson) {
-  const model = args[args.indexOf('--model') + 1];
-  const frame = object => process.stdout.write(JSON.stringify(object) + '\n');
-  const step = (step_type, state, data) => frame({
-    event: 'step_update', step_update: { step_index: step_type === 'tool' ? 1 : 2, step_type, state, ...data },
-  });
-  record({ method: 'stream/start', model, previous: args.includes('--conversation') ? args[args.indexOf('--conversation') + 1] : null });
-  frame({ event: 'init', conversation_id: sessionId, init: { model } });
-  frames.on('line', line => {
-    const text = JSON.parse(line).message.content;
-    record({ method: 'stream/prompt', text });
-    if (text === 'warning then disconnect') process.exit(0);
-    const failure = text === 'native warning' || text === 'partial then warning';
-    const response = text === 'partial then warning' ? 'Partial answer' : text === 'describe 404' ? 'The request returned HTTP 404.' : 'first last';
-    step('tool', 'ACTIVE', { tool_name: 'probe' });
-    step('tool', 'DONE', { tool_name: 'probe', tool_info: { output: 'Observed HTTP 404 in fixture output' } });
-    if (!failure || text === 'partial then warning') {
-      step('agent_response', failure ? 'ACTIVE' : 'DONE', { text_delta: response, usage: { input_tokens: 123, output_tokens: 2 } });
-    }
-    if (text === 'warning then cancel') return;
-    frame({ event: 'result', result: { conversation_id: sessionId, status: failure ? 'ERROR' : 'SUCCESS',
-      ...(failure ? { error: warning.trim() } : { response }), usage: { input_tokens: 123, output_tokens: 2 } } });
-  });
-  return;
-}
+if (args[0] !== 'acp') throw Error('Expected AGY ACP');
 const bypass = args.includes('--dangerously-skip-permissions');
 
 frames.on('line', line => {
   const { id, method, params, result } = JSON.parse(line);
   switch (method) {
     case 'initialize':
-      if (bypass) record({ args });
+      record(bypass ? { args } : { method });
       reply(id, { protocolVersion: 1, agentInfo: { name: 'AGY fixture', version },
         agentCapabilities: { loadSession: true, promptCapabilities: { image: true } } });
       break;
