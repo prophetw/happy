@@ -439,7 +439,7 @@ export function DotAboutPanel({ simple = false, dot, editor, global, workerGloba
             </View>}
         </View>
         ))}
-        {!simple && (workerGlobal || workerEditor || dotWorkerInstruction) && <View testID="dot-about-worker-section" style={{ gap: 12, paddingTop: 16, borderTopWidth: 1, borderTopColor: colors.divider }}>
+        {!simple && (workerGlobal || workerEditor || !!dotWorkerInstruction) && <View testID="dot-about-worker-section" style={{ gap: 12, paddingTop: 16, borderTopWidth: 1, borderTopColor: colors.divider }}>
             <Text accessibilityRole="header" style={heading}>接单指令（发给接单 Agent）</Text>
             <Text style={muted}>仅作执行指导在首次派发时附入接单正文；留空即不附，不改变执行器原生配置、权限、项目或机器边界。</Text>
             {workerGlobal && <View style={{ gap: 8 }}>
@@ -454,7 +454,7 @@ export function DotAboutPanel({ simple = false, dot, editor, global, workerGloba
                         {workerAccountInstructions.value === undefined ? '正在读取…' : accountWorkerText || '尚未设置（留空即不附）。'}
                     </Text>}
             </View>}
-            {(workerEditor || dotWorkerInstruction) && <View style={{ gap: 6, paddingTop: workerGlobal ? 10 : 0, borderTopWidth: workerGlobal ? 1 : 0, borderTopColor: colors.divider }}>
+            {(workerEditor || !!dotWorkerInstruction) && <View style={{ gap: 6, paddingTop: workerGlobal ? 10 : 0, borderTopWidth: workerGlobal ? 1 : 0, borderTopColor: colors.divider }}>
                 <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                     <Text accessibilityRole="header" style={subheading}>
                         本 Dot 接单补充{dotWorkerInstruction ? ` · v${dot.workerInstructionVersion ?? 1}` : ''}
