@@ -1547,12 +1547,12 @@ export class ScopedWorker {
                 return resolved.agent === agent && resolved.model === model;
             } catch { return false; }
         };
-        const steering = () => new TurnSteering(this.queue, this.transport, live, leaseFingerprint(live),
+        const steering = (owned?: TransportSession) => new TurnSteering(this.queue, this.transport, live, leaseFingerprint(live),
             async () => {
                 await check(true);
                 if (job.deadline < this.now()) throw new ApiError('JOB_UNAVAILABLE', 403);
             }, async id => {
-                const session = await this.localSession(id);
+                const session = owned?.id === id ? owned : await this.localSession(id);
                 const path = obj(session.metadata).path;
                 if (!projects.some(p => p.directory === path) && !this.queue.workspaces(live.id).some(w =>
                     w.sessionID === id && w.cwd === path && projects.some(p => p.id === w.projectID && p.directory === w.root)))
@@ -1691,13 +1691,20 @@ export class ScopedWorker {
         // IDs sent to relay/daemon are stable across token/key refresh and isolated per grant.
         const remoteID = (id: string) => hash(`${live.clientID}\n${live.id}\n${id}`);
         const messagesBefore = this.transport.messagesBefore?.bind(this.transport);
+        let checkedTarget: TransportSession | undefined;
         const wrapped: Transport = {
             machines: async () => { await check(); return (await this.transport.machines()).filter(m => m.id === live.machineID); },
             sessions: async (cursor, limit) => {
                 await check(); const page = await this.transport.sessions(cursor, limit, signal);
                 return { ...page, sessions: page.sessions.filter(s => { const m = s.metadata as any; return m?.machineId === live.machineID && permittedDirectory(m?.path); }) };
             },
-            messages: async (s, cursor, limit) => { await check(); assertSession(s); return this.transport.messages(s, cursor, limit, signal); },
+            messages: async (s, cursor, limit) => {
+                await check();
+                assertSession(s);
+                // Keep the owned session from this send's status check for its encrypted RPC.
+                if (command.method === 'sessions.send' && command.sendRequestID && s.id === command.sessionID) checkedTarget = s;
+                return this.transport.messages(s, cursor, limit, signal);
+            },
             messagesBefore: messagesBefore && (async (s, before, limit) => {
                 await check();
                 if (job.deadline < this.now()) throw new ControlError('JOB_UNAVAILABLE');
@@ -2089,12 +2096,18 @@ export class ScopedWorker {
                     return reply({ requestID: parsed.data.requestID, sendRequestID: original.requestID, sessionID,
                         targetTurnID: parsed.data.turnID, deliveryState: 'pending', state: 'unknown', queueReason: 'manual_review_resumed' });
                 }
-                // An executor can start before the next periodic observation.
-                // Bind from the original input instead of trusting the latest session turn.
-                if (original?.state === 'running' && original.sessionID === sessionID
+                // A second observation can exhaust the dispatch deadline behind the first.
+                // Only skip it for an already bound AGY handoff. TurnSteering still checks
+                // the live grant and queue before send, and the CLI checks its active turn.
+                const meta = obj(checkedTarget?.metadata);
+                const handoff = (parsed.data.delivery ?? 'immediate') === 'immediate' && !!parsed.data.turnID
+                    && original?.turnID === parsed.data.turnID && original.state === 'running' && original.dispatched && !!original.seq && !!original.messageID
+                    && checkedTarget?.active && allowed.data?.process === 'running' && meta.flavor === 'agy'
+                    && meta.agyEngine === 'acp' && meta.dotSteerVersion === 1 && !!this.transport.steer;
+                if (!handoff && original?.state === 'running' && original.sessionID === sessionID
                     && original.authorization === leaseFingerprint(live) && !original.legacy)
                     await this.scheduler.refreshForSupplement(original);
-                const data = await steering().send(sessionID, parsed.data, w, async task => {
+                const data = await steering(handoff ? checkedTarget : undefined).send(sessionID, parsed.data, w, async task => {
                     if (allowed.data?.process === 'running') return true;
                     return (await resumeSession(task)).data?.sessionID === sessionID;
                 });

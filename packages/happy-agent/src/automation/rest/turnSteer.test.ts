@@ -10,6 +10,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { encrypt, decrypt, decodeBase64, encodeBase64 } from '../../encryption';
 import { recordMessageTransport, type Transport } from '../relay';
 import { createControlMcp, callControlTool } from './mcp';
+import { TaskScheduler } from './taskScheduler';
 
 const fixturePath = new URL('../../../examples/rest-fixture.ts', import.meta.url).pathname;
 const handlerPath = new URL('../../../../happy-cli/src/api/dotSteer.ts', import.meta.url).pathname;
@@ -94,6 +95,33 @@ it('MCP → signed HTTP → Worker → encrypted session RPC → CLI handler car
     expect(rig.sendCount).toBe(1);
     expect(received).toHaveLength(2);
 }, 12000);
+
+it('delivers bound AGY prompts without waiting on another scheduler observation, including a race with turn end', async () => {
+    const { rig, session, send, submitted } = await active();
+    Object.assign(session.metadata, { flavor: 'agy', agyEngine: 'acp' });
+    const refresh = vi.spyOn(TaskScheduler.prototype, 'refreshForSupplement');
+    const received: string[] = [];
+    const steer: Transport['steer'] = async (_,input,beforeSend) => {
+        await beforeSend();
+        expect(input).toMatchObject({ turnID:'turn1', seq:submitted.seq, messageID:submitted.messageID });
+        if (input.text === 'late') return { ...input, state:'failed', reason:'steer_target_changed' };
+        received.push(String(input.text));
+        return { ...input, state:'delivered' };
+    };
+    rig.transport.steer = steer;
+    try {
+        expect((await send('a',{ delivery:'immediate' })).data.deliveryState).toBe('delivered');
+        expect((await send('b')).data.deliveryState).toBe('delivered');
+        expect((await send('late',{ delivery:'immediate' })).data).toMatchObject({ deliveryState:'failed', deliveryReason:'steer_target_changed' });
+        expect(refresh).not.toHaveBeenCalled();
+        expect(received).toEqual(['a','b']);
+        expect(rig.sendCount).toBe(1);
+        expect(rig.queueTasks()).toHaveLength(1);
+        delete session.metadata.dotSteerVersion;
+        expect((await send('old',{ delivery:'immediate' })).data.deliveryState).toBe('queued');
+        expect(refresh).toHaveBeenCalledOnce();
+    } finally { refresh.mockRestore(); }
+});
 
 it('honors explicit queue and old executors; queue receipts survive restart without taking over the active turn', async () => {
     const { rig, session, send, status, event, grant } = await active();
