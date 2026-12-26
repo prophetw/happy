@@ -340,7 +340,24 @@ export function createTaskIdleSleep(
         cancelManual(message = 'Session exited before completing manual sleep.') {
             settleManual({ success: false, reason: 'unknown', message });
         },
-        requestManualSleep(busyBlock?: () => SessionSleepBlock | undefined, opts?: { command?: boolean }): Promise<SleepSessionResponse> {
+        requestManualSleep(busyBlock?: () => SessionSleepBlock | undefined, opts?: { command?: boolean; unused?: 'probe' | 'hold' }): Promise<SleepSessionResponse> {
+            // A pre-dispatch release may never start a normal sleep, interrupt
+            // work, or manufacture a checkpoint. Reuse each executor's busy check.
+            if (opts?.unused) {
+                const unused = !disposed && !closing && !pendingManual && !checkpoint && !lastInput && wakeAfterSeq === undefined
+                    && !settings?.ordinary && currentDelay() > 0 && session.getMetadata()?.hostPid === process.pid
+                    && !busyBlock?.() && !Object.keys(session.getAgentState()?.requests ?? {}).length
+                    && !session.hasPendingAttachments() && session.hasConfirmedOutbox();
+                if (unused && opts.unused === 'hold') {
+                    // Bound a lost reply or daemon restart. Resume also catches up
+                    // any input that vetoed release during the final Relay read.
+                    session.pauseMessageReception();
+                    setTimeout(() => {
+                        if (!disposed && !closing) session.resumeMessageReception();
+                    }, 15_000).unref();
+                }
+                return Promise.resolve({ success: false, unused, pid: process.pid, message: 'Unused session check.' });
+            }
             if (closing) {
                 return Promise.resolve({
                     success: true,

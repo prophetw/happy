@@ -1118,7 +1118,7 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
             if (currentSession?.thinking || happyServer.busy?.()) return 'native-work';
             if (messageQueue.size() > 0 || session.hasPendingAttachments() || pendingClaudeGoalAction) return 'pending-input';
             return undefined;
-        });
+        }, params);
     });
 
     let idleClose: { close: NonNullable<ReturnType<typeof readWorkspaceIdleClose>>; threadID:string } | undefined;

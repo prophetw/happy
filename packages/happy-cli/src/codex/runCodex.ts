@@ -1228,7 +1228,7 @@ export async function runCodex(opts: {
                 message: sleepPolicyReasonMessage(sleepPolicy.reason),
             };
         }
-        return await taskSleep.requestManualSleep(codexManualBusyBlock);
+        return await taskSleep.requestManualSleep(codexManualBusyBlock, params);
     });
 
     let first = true;

@@ -185,6 +185,7 @@ export async function readCodexSleepPage(
   const metadata = decrypt(encryptionKey, encryptionVariant, decodeBase64(sleepState.metadata)) as Metadata | null;
   if (!metadata) return { kind: 'unavailable' as const };
   let scanSeq = afterSeq;
+  let startupOnly = afterSeq === 0;
   let sleepCommand = false;
   let onlyOutputs = true;
   let blocked = messages.length === 0 && hasMore
@@ -202,6 +203,10 @@ export async function readCodexSleepPage(
       break;
     }
     scanSeq = item.seq;
+    if (startupOnly) {
+      const event = body as { role?: string; content?: { type?: string; data?: { type?: string } } };
+      startupOnly = event.role === 'agent' && event.content?.type === 'event' && event.content.data?.type === 'ready';
+    }
     const role = (body as { role?: string }).role;
     if ((role !== 'agent' && role !== 'session') || FileEventMessageSchema.safeParse(body).success) onlyOutputs = false;
     const user = UserMessageSchema.safeParse(body);
@@ -215,5 +220,6 @@ export async function readCodexSleepPage(
       sleepCommand = true;
     }
   }
-  return { kind: 'page' as const, sleepState, metadata, hasUserInput: false, manualUserInput: false, scanSeq, sleepCommand, blocked, onlyOutputs, hasMore };
+  return { kind: 'page' as const, sleepState, metadata, hasUserInput: false, manualUserInput: false, scanSeq, sleepCommand, blocked, onlyOutputs, hasMore,
+    startupOnly: startupOnly && !blocked && !hasMore && scanSeq === sleepState.seq };
 }

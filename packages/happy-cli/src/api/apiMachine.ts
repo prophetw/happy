@@ -192,6 +192,14 @@ type AutomationMetadata = MachineMetadata & {
 };
 
 export class ApiMachineClient {
+    async probeUnusedSession(serverUrl: string, id: string, key: Uint8Array, hold: boolean) {
+        if (this.serverUrl !== serverUrl || !this.socket?.connected) return;
+        const params = encodeBase64(encrypt(key, 'dataKey', { unused: hold ? 'hold' : 'probe' }));
+        const reply = await this.socket.timeout(5_000).emitWithAck('rpc-call', { method: id + ':sleepSession', params });
+        if (!reply.ok || typeof reply.result !== 'string' || this.serverUrl !== serverUrl) return;
+        return decrypt(key, 'dataKey', decodeBase64(reply.result)) as import('@/daemon/registerSleepSessionHandler').SleepSessionResponse | null;
+    }
+
     async updateSessionMetadata(serverUrl: string, sid: string, metadata: string, expectedVersion: number): Promise<boolean> {
         if (this.serverUrl !== serverUrl || !this.socket?.connected) return false;
         const result = await this.socket.timeout(5_000).emitWithAck('update-metadata', { sid, metadata, expectedVersion });

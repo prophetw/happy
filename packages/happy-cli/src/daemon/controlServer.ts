@@ -12,6 +12,7 @@ import { decodeBase64 } from '@/api/encryption';
 import type { TrackedSession, SessionEncryptionData, CodexSessionSleepRequest, CodexSessionSleepDecision } from './types';
 import { spawnAgents, type SpawnSessionOptions, type SpawnSessionResult } from '@/modules/common/registerCommonHandlers';
 import type { AutomationCreateBinding } from './automationCreate';
+import type { UnusedSessionRequest, UnusedSessionResult } from './unusedFirstSession';
 
 const automationCreateBindingSchema = z.object({
   requestID: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
@@ -26,6 +27,7 @@ export function startDaemonControlServer({
   onHappySessionWebhook,
   onHappySessionStartupFailed,
   onCodexSessionSleep,
+  onReleaseUnusedSession,
   getConnectionStatus,
   isMachineVerified,
 }: {
@@ -36,6 +38,7 @@ export function startDaemonControlServer({
   onHappySessionWebhook: (sessionId: string, metadata: Metadata, encryption?: SessionEncryptionData, automationCreate?: AutomationCreateBinding, wakeAfterSeq?: number) => void | boolean | Promise<void | boolean>;
   onHappySessionStartupFailed?: (pid: number, errorMessage: string) => void;
   onCodexSessionSleep?: (input: CodexSessionSleepRequest) => Promise<CodexSessionSleepDecision>;
+  onReleaseUnusedSession?: (input: UnusedSessionRequest) => Promise<UnusedSessionResult>;
   getConnectionStatus?: () => { machineId: string; cliVersion: string; serverUrl: string; connected: boolean };
   isMachineVerified?: () => boolean;
 }): Promise<{ port: number; stop: () => Promise<void> }> {
@@ -58,6 +61,17 @@ export function startDaemonControlServer({
     }
 
     typed.post('/status', async () => getConnectionStatus?.() ?? { machineId: null, connected: false });
+
+    const id = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
+    typed.post('/session-release-unused', {
+      schema: { body: z.strictObject({
+        sessionId: id, machineID: id, grantID: id, createRequestID: z.string().regex(/^ht_first_[a-f0-9]{64}$/),
+        sendRequestID: z.string().regex(/^ht_[a-f0-9]{64}$/), apply: z.boolean(), at: z.number().int().positive(),
+        proof: z.string().regex(/^[A-Za-z0-9+/]{43}=$/),
+      }) },
+    }, async request => onReleaseUnusedSession
+      ? onReleaseUnusedSession(request.body)
+      : { releaseState: 'skipped', reason: 'unavailable' });
 
     typed.post('/session-hibernate', {
       schema: {

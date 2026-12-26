@@ -16,7 +16,7 @@ vi.mock('./controlClient', () => ({
     requestCodexSessionSleep: vi.fn(),
 }));
 
-function fixture(wakeAfterSeq?: number) {
+function fixture(wakeAfterSeq?: number, empty = false) {
     let metadata = { flavor: 'claude', claudeSessionId: 'original', lifecycleState: 'running', hostPid: process.pid } as Metadata;
     const client = {
         getMetadata: () => metadata,
@@ -33,8 +33,10 @@ function fixture(wakeAfterSeq?: number) {
         id: 'session', seq: 12, encryptionKey: new Uint8Array(32), encryptionVariant: 'dataKey',
         metadataVersion: 1, agentStateVersion: 0,
     } as Session, wakeAfterSeq);
-    sleep.received(12);
-    sleep.completed(12, 'original');
+    if (!empty) {
+        sleep.received(12);
+        sleep.completed(12, 'original');
+    }
     return { client, sleep, attempt: () => sleep.trySleep(() => true, async () => true) };
 }
 
@@ -47,8 +49,39 @@ describe('task idle handoff', () => {
         vi.spyOn(performance, 'now').mockImplementation(() => now);
     });
     afterEach(() => {
+        vi.useRealTimers();
         vi.unstubAllEnvs();
         vi.restoreAllMocks();
+    });
+
+    it('never sets a deadline for empty sessions and refuses a hold on work, approvals, unconfirmed output, input or disabled policy', async () => {
+        vi.useFakeTimers({toFake:['setTimeout','clearTimeout']});
+        const {client,sleep,attempt} = fixture(undefined,true);
+        const probe = () => sleep.requestManualSleep(undefined,{unused:'probe'});
+        now = 60 * 60_000;
+        expect(await attempt()).toBe(false);
+        expect((await sleep.requestManualSleep()).block).toBe('awaiting-completed-turn');
+        expect((await probe()).unused).toBe(true);
+        expect((await sleep.requestManualSleep(()=>'native-work',{unused:'hold'})).unused).toBe(false);
+        client.getAgentState.mockReturnValueOnce({requests:{approval:{}}});
+        expect((await probe()).unused).toBe(false);
+        client.hasPendingAttachments.mockReturnValueOnce(true);
+        expect((await probe()).unused).toBe(false);
+        client.hasConfirmedOutbox.mockReturnValueOnce(false);
+        expect((await probe()).unused).toBe(false);
+        vi.stubEnv('HAPPY_IDLE_SLEEP_MS','0');
+        expect((await probe()).unused).toBe(false);
+        vi.stubEnv('HAPPY_IDLE_SLEEP_MS','1000');
+        expect(client.pauseMessageReception).not.toHaveBeenCalled();
+        expect((await sleep.requestManualSleep(undefined,{unused:'hold'})).unused).toBe(true);
+        expect(client.pauseMessageReception).toHaveBeenCalledOnce();
+        vi.advanceTimersByTime(15000);
+        expect(client.resumeMessageReception).toHaveBeenCalledOnce();
+        sleep.received(1);
+        expect((await probe()).unused).toBe(false);
+        sleep.completed(1,'real-turn');
+        expect((await probe()).unused).toBe(false);
+        expect(requestCodexSessionSleep).not.toHaveBeenCalled();
     });
 
     it('starts the production deadline immediately at turn end and waits for outbox receipts without resetting dueAt', async () => {

@@ -86,10 +86,12 @@ export async function activateManualWakePresence(
 export interface SleepSessionRequest {
     force?: boolean;
     interrupted?: boolean;
+    unused?: 'probe' | 'hold';
 }
 
 export interface SleepSessionResponse {
     success: boolean;
+    unused?: boolean;
     status?: 'sleeping' | 'already-sleeping';
     afterSeq?: number;
     pid?: number;
@@ -183,6 +185,11 @@ export function registerSleepSessionHandler(
     let safeInFlight: Promise<SleepSessionResponse> | null = null;
     let forceInFlight: Promise<SleepSessionResponse> | null = null;
     rpcHandlerManager.registerHandler<SleepSessionRequest | Record<string, never>, SleepSessionResponse>('sleepSession', async (rawParams) => {
+        const unused = (rawParams as SleepSessionRequest | null)?.unused;
+        if (unused === 'probe' || unused === 'hold') {
+            if (forceInFlight || safeInFlight) return { success: false, reason: 'busy', message: 'Sleep in progress.' };
+            return sleepThisHappy({ unused });
+        }
         const params: SleepSessionRequest = rawParams && typeof rawParams === 'object'
             ? {
                 force: (rawParams as SleepSessionRequest).force === true,

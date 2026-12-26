@@ -1250,7 +1250,7 @@ export async function runAcp(opts: {
       if (thinking || pendingTurn || happyServer.busy?.()) return 'native-work';
       if (messageQueue.size() > 0 || session.hasPendingAttachments()) return 'pending-input';
       return undefined;
-    });
+    }, params);
   });
 
   try {

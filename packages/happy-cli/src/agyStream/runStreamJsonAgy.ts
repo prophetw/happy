@@ -796,10 +796,10 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
       };
     }
     return await taskSleep.requestManualSleep(() => {
-      if (thinking || nativeBackend.isBusy()) return 'native-work';
+      if (thinking || nativeBackend.isBusy() || (params?.unused && nativeBackend.hasPendingTools())) return 'native-work';
       if (messageQueue.size() > 0 || session.hasPendingAttachments()) return 'pending-input';
       return undefined;
-    });
+    }, params);
   });
 
   let cancelActiveTitleSync: (() => void) | null = null;

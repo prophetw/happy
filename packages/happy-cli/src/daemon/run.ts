@@ -4,6 +4,7 @@ import { savedAgyEngine } from '@/agyStream/engine';
 import { unsupportedAgyPermission } from '@/agyStream/permissionModes';
 import fs from 'fs/promises';
 import { recoverTaskOwner, stopBinding } from './automationHandoff';
+import { releaseUnusedFirstSession } from './unusedFirstSession';
 import { cleanupAutomationDaemon } from './automationShutdown';
 import { createAutomationControl, observeOwnedProcess, observePersistedProcess, observeSavedProcessExit } from './automationControl';
 import { existingAutomationAuth, bundleReplacementAction, acquireAutomationDaemonLock, clearOwnedAutomationState, releaseOwnedAutomationLock, verifyManagedStartupMachine } from './automationBootstrap';
@@ -2150,6 +2151,8 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
 
     let connectionReady = () => false;
     let machineVerified = false;
+    let taskQueue: import('happy-agent/automation').TaskQueue | undefined;
+    const unusedReleases = new Set<string>();
     // Start control server
     const { port: controlPort, stop: stopControlServer } = await startDaemonControlServer({
       isMachineVerified: options.existingOnly ? () => machineVerified : undefined,
@@ -2159,6 +2162,29 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
       requestShutdown: () => requestShutdown('happy-cli'),
       onHappySessionWebhook,
       onCodexSessionSleep,
+      onReleaseUnusedSession: async input => {
+        const id = input.sessionId;
+        if (!options.automation || !taskQueue || !machineVerified || unusedReleases.has(id))
+          return { releaseState: 'skipped', reason: 'unavailable' };
+        unusedReleases.add(id);
+        try {
+          return await releaseUnusedFirstSession(input, {
+            api: apiMachine, token: credentials.token, serverUrl: sleepRelayUrl, machineId, bootTimeMs,
+            workerID: options.automation.registration.id, queue: taskQueue, release: manualSleepSession,
+            deactivate: id => api.deactivateSession(id),
+            owner: () => {
+              const matches = getCurrentChildren().filter(s => s.happySessionId === id);
+              return matches.length === 1 ? matches[0] : undefined;
+            },
+            busy: pid => shutdownRequested || configuration.serverUrl !== sleepRelayUrl || !connectionReady()
+              || registeringPids.has(pid) || stoppingPids.has(pid) || sleepingSessions.has(id)
+              || resumesInFlight.has(id) || manualSleepsInFlight.has(id),
+          });
+        } catch {
+          logger.debug('[DAEMON RUN] Unused first assignment could not be verified', { sessionId: id });
+          return { releaseState: 'skipped', reason: 'verification_failed' };
+        } finally { unusedReleases.delete(id); }
+      },
       onHappySessionStartupFailed: (pid, errorMessage) => {
         logger.debug(`[DAEMON RUN] Session startup failed for PID ${pid}: ${errorMessage}`);
         pidToSpawnFailure.get(pid)?.(errorMessage);
@@ -2361,6 +2387,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
       },
       control: localAutomationControl,
       restoreSessions: worker => {
+        taskQueue = worker.queue;
         // The machine/worker owner has been checked, the daemon lock is held and polling has not started.
         const workspaces = worker.queue.transaction(s => {
           const foreign = new Set(s.tasks.filter(t => t.workerID !== automation.registration.id).map(t => t.sessionID));

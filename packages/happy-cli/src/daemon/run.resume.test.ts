@@ -117,14 +117,18 @@ vi.mock('./spawnModeArgs', async (importOriginal) => {
   const original = await importOriginal<typeof import('./spawnModeArgs')>();
   return { ...original, spawnWebhookTimeoutMs: (agent: string, resuming: boolean) => mocks.createTimeout ?? original.spawnWebhookTimeoutMs(agent, resuming) };
 });
+// The real launch guard requires a discovered model and its supported efforts.
+const codexMachine = { cliAvailability: { codex: true }, codexModels: {
+  options: ['gpt-6.2-sol','gpt-6.1-sol'].map(code => ({ code, value:code, thinkingLevels:['medium','high','max'] })),
+} };
 vi.mock('@/api/api', () => ({ ApiClient: { create: async () => ({
   deactivateSession: mocks.deactivateSession,
   getOrCreateMachine: async () => ({ id: 'machine-1' }),
   getExistingAutomationMachine: async () => ({ id: 'machine-1' }),
   machineSyncClient: () => ({
     setRPCHandlers: (handlers: any) => { mocks.handlers = handlers; },
-    machineMetadata: { cliAvailability: { codex: true } },
-    getAutomationMetadata: async () => ({ cliAvailability: { codex: true } }),
+    machineMetadata: codexMachine,
+    getAutomationMetadata: async () => codexMachine,
     isReady: () => true, setWorkspaceKeepHandler: vi.fn(),
     connect: mocks.connect,
     updateDaemonState: async () => {},
