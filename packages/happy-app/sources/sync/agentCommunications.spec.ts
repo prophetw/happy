@@ -163,6 +163,13 @@ describe('selectAgentFormCommunication', () => {
 });
 
 describe('canRenderAgentFormInline', () => {
+    it('does not show a second prompt for a text-only Codex transcript card', () => {
+        expect(shouldUseAgentQuestionFallback({
+            id: 'text', toolUseId: 'codex-async:thread:item', createdAt: 0, kind: 'form',
+            questions: [question({ options: [], allowCustom: true })],
+        })).toBe(false);
+    });
+
     it('accepts choice forms and keeps text-only forms on the modal fallback', () => {
         expect(canRenderAgentFormInline({
             id: 'choice',

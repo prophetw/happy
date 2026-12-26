@@ -232,7 +232,7 @@ export const ToolView = React.memo<ToolViewProps>((props) => {
                         </Text>
                     )}
                 </View>
-                {tool.state === 'running' && (
+                {tool.name !== 'request_user_input' && tool.state === 'running' && (
                     <View style={styles.elapsedContainer}>
                         <ElapsedView from={tool.createdAt} />
                     </View>

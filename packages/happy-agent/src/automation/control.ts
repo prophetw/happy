@@ -1,3 +1,4 @@
+import { projectQuestion } from './rest/question';
 import { isDeepStrictEqual } from 'node:util';
 import { Journal, hash, type RecordEntry } from './journal';
 import { ControlError, type MessagePage, type Transport } from './relay';
@@ -54,14 +55,14 @@ export function validatePolicy(v: unknown): Policy {
     return p as unknown as Policy;
 }
 
-/** The form, choices and answers stay in the child session's agent state. */
-function pendingCodexInputs(agentState: unknown) {
+/** Only the owning dispatch may receive a safe question. Answers stay private. */
+function pendingCodexInputs(agentState: unknown, owns?: (turn: string) => boolean) {
     if (agentState == null || typeof agentState !== 'object' || Array.isArray(agentState)) return;
     const state = obj(agentState), completed = obj(state.completedCommunications);
     const pending = Object.entries(obj(state.communications)).flatMap(([key, raw]) => {
         if ((!key.startsWith('codex-input:') && !key.startsWith('codex-async:')) || Object.hasOwn(completed, key)) return [];
         const form = obj(raw), questions = obj(form.form).questions;
-        if (form.kind !== 'form' || form.toolUseId !== key || !Array.isArray(questions)
+        if (form.kind !== 'form' || form.answerState || typeof form.expiresAt === 'number' && form.expiresAt <= Date.now() || form.toolUseId !== key || !Array.isArray(questions)
             || !questions.some(question => {
                 const { id, question: prompt } = obj(question);
                 return typeof id === 'string' && !!id && typeof prompt === 'string' && !!prompt.trim();
@@ -69,7 +70,8 @@ function pendingCodexInputs(agentState: unknown) {
         const nativeTurn = /^codex-input:[^:]+:([A-Za-z0-9_-]{1,128}):[^:]+:.+$/.exec(key)?.[1];
         const turnID = form.turnId ?? nativeTurn;
         if (typeof turnID !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(turnID) || nativeTurn && nativeTurn !== turnID) return [];
-        return [{ inputID: hash(key), turnID, blocking: form.isBlocking !== false && !key.startsWith('codex-async:') }];
+        const questionForm = owns?.(turnID) ? projectQuestion(key, raw) : undefined;
+        return [{ inputID: hash(key), turnID, ...(questionForm && { questionForm }), blocking: form.isBlocking !== false && !key.startsWith('codex-async:') }];
     });
     return pending.length <= 500 ? pending : undefined;
 }
@@ -135,7 +137,7 @@ async function readPublicPage(
 
 export class AutomationControl {
     constructor(private transport: Transport, private policy: Policy, private journal: Journal, private createAttempt?: RecordEntry['createAttempt'],
-        private resultWindow?: TurnWindow) {}
+        private resultWindow?: TurnWindow, private ownsTurn?: (session: string, turn: string) => boolean) {}
     private allowedMachine(machineID: string) {
         const machine = this.policy.machines.find(m => m.id === machineID);
         if (!machine) throw new ControlError('FORBIDDEN');
@@ -185,7 +187,7 @@ export class AutomationControl {
         return { process: status, ...(withProcess && { sleep: projectSessionSleep(obj(session.metadata), {
             active: session.active, waitingForPermission,
         }) }), waitingForPermission,
-            ...(status === 'running' && obj(session.metadata).flavor === 'codex' ? { pendingInputs: pendingCodexInputs(session.agentState) } : {}) };
+            ...(status === 'running' && obj(session.metadata).flavor === 'codex' ? { pendingInputs: pendingCodexInputs(session.agentState, turn => !!this.ownsTurn?.(session.id, turn)) } : {}) };
     }
     private async rpc(entry: RecordEntry, operation: string) {
         this.allowedEntry(entry);

@@ -235,27 +235,26 @@ describe('CodexAppServerClient sandbox integration', () => {
         process.env.RUST_LOG = originalRustLog;
     });
 
-    it('reports goal action support for Codex versions with goal action requests', async () => {
+    // CLI versions are cached for ten minutes. Each fixture version represents a fresh process.
+    async function clientForVersion(version: string) {
+        vi.resetModules();
+        mockExecSync.mockReturnValue('codex-cli ' + version);
         const { CodexAppServerClient } = await import('./codexAppServerClient');
+        return new CodexAppServerClient();
+    }
 
-        mockExecSync.mockReturnValue('codex-cli 0.140.0');
-        expect(new CodexAppServerClient().supportsGoalActions()).toBe(true);
-
-        mockExecSync.mockReturnValue('codex-cli 0.130.0');
-        expect(new CodexAppServerClient().supportsGoalActions()).toBe(false);
+    it('reports goal action support for Codex versions with goal action requests', async () => {
+        expect((await clientForVersion('0.140.0')).supportsGoalActions()).toBe(true);
+        expect((await clientForVersion('0.130.0')).supportsGoalActions()).toBe(false);
     });
 
     it('requires Codex 0.153.0 or newer', async () => {
-        const { CodexAppServerClient } = await import('./codexAppServerClient');
-
-        mockExecSync.mockReturnValue('codex-cli 0.152.9');
-        await expect(new CodexAppServerClient().connect()).rejects.toThrow(
+        await expect((await clientForVersion('0.152.9')).connect()).rejects.toThrow(
             'Codex CLI 0.153.0 or newer is required',
         );
         expect(mockSpawn).not.toHaveBeenCalled();
 
-        mockExecSync.mockReturnValue('codex-cli 0.153.0');
-        const client = new CodexAppServerClient();
+        const client = await clientForVersion('0.153.0');
         await client.connect();
         expect(mockSpawn).toHaveBeenCalled();
         await client.disconnect();

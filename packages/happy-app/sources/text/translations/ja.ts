@@ -652,6 +652,12 @@ export const ja: TranslationStructure = {
     },
 
     agentQuestion: {
+        pending: "回答待ち",
+        confirming: "確認待ち",
+        dotAnswered: "Dot が回答済み",
+        userAnswered: "ユーザーが回答済み",
+        cancelled: "キャンセル済み",
+        expired: "期限切れ",
         title: "質問",
         submit: "回答を送信",
         chooseMultiple: "当てはまるものをすべて選択",

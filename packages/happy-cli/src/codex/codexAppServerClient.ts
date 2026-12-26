@@ -282,17 +282,23 @@ export class CodexAppServerClient {
     private approvalHandler: ApprovalHandler | null = null;
     private userInputHandler: ((requestId: string, params: ToolRequestUserInputParams) => Promise<ToolRequestUserInputResponse>) | null = null;
     private userInputResolvedHandler: ((requestId: string) => void) | null = null;
+    private submittedUserInputIds = new Set<number | string>();
+    private userInputReceipt?: (id: string, received: boolean) => void;
     private pendingUserInputIds = new Set<number | string>();
 
     setUserInputHandler(
         handler: (requestId: string, params: ToolRequestUserInputParams) => Promise<ToolRequestUserInputResponse>,
         onResolved: (requestId: string) => void,
+        onReceipt?: (requestId: string, received: boolean) => void,
     ): void {
+        this.userInputReceipt = onReceipt;
         this.userInputHandler = handler;
         this.userInputResolvedHandler = onResolved;
     }
 
     private clearUserInputs(): void {
+        for (const id of this.submittedUserInputIds) this.userInputReceipt?.(String(id), false);
+        this.submittedUserInputIds.clear();
         const ids = [...this.pendingUserInputIds];
         this.pendingUserInputIds.clear();
         for (const id of ids) this.userInputResolvedHandler?.(String(id));
@@ -1745,12 +1751,19 @@ export class CodexAppServerClient {
     private async handleServerRequest(id: number | string, method: string, params: any): Promise<void> {
         if (method === 'item/tool/requestUserInput') {
             const epoch = this.processEpoch;
+            if (this.pendingUserInputIds.has(id) || this.submittedUserInputIds.has(id)) return;
             this.pendingUserInputIds.add(id);
             try {
                 const result = this.userInputHandler
                     ? await this.userInputHandler(String(id), params)
                     : { answers: {} };
-                if (epoch === this.processEpoch && this.pendingUserInputIds.delete(id)) this.respond(id, result);
+                if (epoch === this.processEpoch && this.pendingUserInputIds.delete(id)) {
+                    if (this.userInputReceipt && Object.keys(result.answers).length) {
+                        if (!this.process?.stdin?.writable) return this.userInputReceipt(String(id), false);
+                        this.submittedUserInputIds.add(id);
+                    }
+                    this.respond(id, result);
+                }
             } catch (error) {
                 if (epoch === this.processEpoch && this.pendingUserInputIds.delete(id)) this.respond(id, { answers: {} });
                 throw error;
@@ -1875,7 +1888,9 @@ export class CodexAppServerClient {
     private handleNotification(method: string, params: any): void {
         this.host?.onNotification?.(method, params);
         if (method === 'serverRequest/resolved') {
-            if (this.pendingUserInputIds.delete(params.requestId)) {
+            if (this.submittedUserInputIds.delete(params.requestId)) {
+                this.userInputReceipt?.(String(params.requestId), true);
+            } else if (this.pendingUserInputIds.delete(params.requestId)) {
                 this.userInputResolvedHandler?.(String(params.requestId));
             }
             return;

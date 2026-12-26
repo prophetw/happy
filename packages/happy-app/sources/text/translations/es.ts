@@ -651,6 +651,12 @@ export const es: TranslationStructure = {
     },
 
     agentQuestion: {
+        pending: "Pendiente de respuesta",
+        confirming: "Pendiente de confirmación",
+        dotAnswered: "Respuesta de Dot",
+        userAnswered: "Respuesta del usuario",
+        cancelled: "Cancelada",
+        expired: "Caducada",
         title: "Pregunta",
         submit: "Enviar respuesta",
         chooseMultiple: "Elige todas las que apliquen",

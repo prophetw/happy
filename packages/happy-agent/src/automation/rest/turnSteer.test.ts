@@ -123,6 +123,18 @@ it('delivers bound AGY prompts without waiting on another scheduler observation,
     } finally { refresh.mockRestore(); }
 });
 
+it('does not enqueue a mandate supplement at capacity when same-turn steering is unavailable', async () => {
+    const { rig, session, send } = await active();
+    const steer: Transport['steer'] = async (_, input) => ({ ...input, state: 'unsupported', reason: 'steer_unsupported' });
+    rig.transport.steer = steer;
+    expect((await send('no-queue', { delivery: 'turn-only' })).data.deliveryState).toBe('failed');
+    delete session.metadata.dotSteerVersion;
+    expect((await send('legacy-no-queue', { delivery: 'turn-only' })).data.deliveryState).toBe('failed');
+    expect((await send('moved', { delivery: 'turn-only', turnID: 'another' })).data.deliveryState).toBe('failed');
+    expect(rig.queueTasks()).toHaveLength(1);
+    expect(rig.sendCount).toBe(1);
+});
+
 it('honors explicit queue and old executors; queue receipts survive restart without taking over the active turn', async () => {
     const { rig, session, send, status, event, grant } = await active();
     rig.transport.steer = vi.fn();

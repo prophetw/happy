@@ -1928,7 +1928,12 @@ export class ScopedWorker {
             }
         }
         const attempt = capabilities.operations.includes('withdraw-create') ? job.createAttempt : undefined;
-        const core = new AutomationControl(wrapped, policy, journal, command.method === 'tasks.create' ? attempt : undefined, resultWindow);
+        const core = new AutomationControl(wrapped, policy, journal, command.method === 'tasks.create' ? attempt : undefined, resultWindow,
+            !internal && command.method === 'sessions.status' && live.methods.includes('sessions.send')
+                ? (sessionID, turnID) => this.queue.hotTasks().some(t => t.grantID === live.id && t.workerID === live.workerID
+                    && t.authorization === leaseFingerprint(live) && t.sessionID === sessionID && t.turnID === turnID
+                    && t.state === 'running' && t.dispatched && !t.legacy && !t.endedAt)
+                : undefined);
         const reply = (data: unknown) => ({ version: 1, ok: true, data });
         const readCore = async (input: unknown) => { const result=await core.handle(input, false, false); await check(true); return result; };
         if (internal && launch === 'observe') {

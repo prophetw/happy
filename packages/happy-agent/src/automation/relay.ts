@@ -44,6 +44,7 @@ export interface Transport {
     messages(session: DecryptedSession, cursor: number, limit: number, signal?: AbortSignal): Promise<MessagePage>;
     messagesBefore?(session: DecryptedSession, before: number, limit: number, signal?: AbortSignal): Promise<MessagePage>;
     /** Session-key RPC. A timeout is an uncertain delivery and cannot trigger a queued send. */
+    communication?(session: DecryptedSession, input: Record<string, unknown>, beforeSend: () => Promise<void>): Promise<Record<string, unknown>>;
     steer?(session: DecryptedSession, input: Record<string, unknown>, beforeSend: () => Promise<void>): Promise<Record<string, unknown>>;
     send(session: DecryptedSession, requestID: string, text: string, model?: string): Promise<{ id: string; seq: number }>;
 }
@@ -94,7 +95,7 @@ async function encryptedRpc(serverUrl: string, token: string, encryption: Decryp
 }
 
 /** Record-key-only transport for a trusted daemon; no account secret is needed. */
-export function recordMessageTransport(serverUrl: string, token: string): Required<Pick<Transport, 'messages' | 'messagesBefore' | 'send' | 'steer'>> {
+export function recordMessageTransport(serverUrl: string, token: string): Required<Pick<Transport, 'messages' | 'messagesBefore' | 'send' | 'steer' | 'communication'>> {
     const http = axios.create({ baseURL: serverUrl, timeout: 15000, maxRedirects: 0, headers: {
         Authorization: `Bearer ${token}`, 'X-Happy-Client': 'automation-worker/1',
     } });
@@ -107,6 +108,7 @@ export function recordMessageTransport(serverUrl: string, token: string): Requir
     return {
         messages: (session, cursor, limit, signal) => read(session, { after_seq: cursor }, limit, signal),
         messagesBefore: (session, before, limit, signal) => read(session, { before_seq: before }, limit, signal),
+        communication: (session, input, beforeSend) => encryptedRpc(serverUrl, token, session.encryption, session.id + ':communication', input, beforeSend),
         steer: (session, input, beforeSend) => encryptedRpc(serverUrl, token, session.encryption, session.id + ':dot-steer', input, beforeSend),
         async send(session, requestID, text, model?: string) {
             const content = encodeBase64(encrypt(session.encryption.key, session.encryption.variant, {

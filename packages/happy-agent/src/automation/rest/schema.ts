@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { formAnswer } from './question';
 import { hash } from '../journal';
 import { methods } from '../control';
 import { executionSchema } from './execution';
@@ -116,11 +117,14 @@ export const cancelSchema = mutationSchema.extend({
 }).strict().refine(value => !value.queuedOnly || value.sendRequestID !== undefined);
 export const sendSchema = mutationSchema.extend({
     text: z.string().min(1).max(100000), sendRequestID: identifier.optional(),
-    turnID: identifier.optional(), delivery: z.enum(['immediate', 'queue', 'continue', 'confirm']).optional(),
+    turnID: identifier.optional(), delivery: z.enum(['immediate', 'queue', 'continue', 'confirm', 'turn-only', 'answer']).optional(),
+    answer: formAnswer.optional(),
     confirmTurnID: identifier.optional(), confirmSeq: z.number().int().positive().optional(),
     /** Explicit user-selected model for this continuation only; never changes defaults. */
     model: launchModelValue.optional(),
-}).strict().refine(v => v.delivery === 'confirm'
+}).strict().refine(v => (v.delivery === 'answer' ? !!v.answer && v.text === 'form' : !v.answer)
+    && (v.delivery !== 'answer' && v.delivery !== 'turn-only' || !!v.turnID && !!v.sendRequestID))
+.refine(v => v.delivery === 'confirm'
     ? !!v.confirmTurnID && !!v.confirmSeq && !!v.turnID && v.confirmTurnID !== v.turnID
     : v.confirmTurnID === undefined && v.confirmSeq === undefined && (v.delivery !== 'continue' || !!v.turnID)
 ).refine(v => v.model === undefined || v.delivery === 'continue', 'continuation_model_only')

@@ -1,4 +1,7 @@
 import * as React from 'react';
+import { Text, View } from 'react-native';
+import { useUnistyles } from 'react-native-unistyles';
+import { t } from '@/text';
 
 import { sessionAnswerQuestion } from '@/sync/ops';
 import { useSessionAgentFormCommunication } from '@/sync/storage';
@@ -13,9 +16,11 @@ import {
 export const RequestUserInputView = React.memo<ToolViewProps>(({ tool, sessionId }) => {
     const communication = useSessionAgentFormCommunication(sessionId ?? '', tool.callId ?? '');
 
+    const { theme } = useUnistyles();
+    const [sending, setSending] = React.useState<string>();
+    const [failed, setFailed] = React.useState<string>();
     const submittedAnswers = React.useMemo<InlineQuestionAnswers | null>(() => {
-        if (!communication || communication.status === 'pending') return null;
-        if (communication.status === 'cancelled' || !communication.answers) return {};
+        if (communication?.status !== 'answered' || !communication.answers) return null;
         const answers: InlineQuestionAnswers = {};
         for (const [questionId, answer] of Object.entries(communication.answers)) {
             const values = [...answer.options];
@@ -37,19 +42,47 @@ export const RequestUserInputView = React.memo<ToolViewProps>(({ tool, sessionId
             const custom = values.filter(value => !options.includes(value)).join('\n');
             communicationAnswers[question.id] = { options, ...(custom ? { custom } : {}) };
         }
-        await sessionAnswerQuestion(sessionId, communication.id, communicationAnswers, communication.kind);
+        setSending(communication.id);
+        setFailed(undefined);
+        try {
+            await sessionAnswerQuestion(sessionId, communication.id, communicationAnswers, communication.kind);
+        } catch (error) {
+            setSending(undefined);
+            setFailed(communication.id);
+            throw error;
+        }
     }, [communication, sessionId]);
 
-    if (!communication || communication.questions.some(question => question.options.length === 0)) {
-        return null;
-    }
-
+    const status = communication?.status;
+    const waiting = status === 'pending' && sending !== communication?.id;
+    const label = status === 'answered'
+        ? (communication?.answeredBy === 'dot' ? t('agentQuestion.dotAnswered') : t('agentQuestion.userAnswered'))
+        : status === 'cancelled' ? t('agentQuestion.cancelled')
+        : status === 'expired' ? t('agentQuestion.expired')
+        : status === 'failed' || (waiting && failed === communication?.id) || !communication && tool.state === 'error'
+            ? t('agentQuestion.submitFailed')
+        : waiting ? t('agentQuestion.pending') : t('agentQuestion.confirming');
+    const original = tool.input?.questions;
     return (
-        <InlineQuestionForm
-            questions={communication.questions}
-            canInteract={communication.status === 'pending'}
-            submittedAnswers={submittedAnswers}
-            onSubmit={handleSubmit}
-        />
+        <View style={{ gap: 8, paddingVertical: 8 }}>
+            <Text style={{ color: theme.colors.textSecondary, fontWeight: '600' }}>{label}</Text>
+            {communication ? (
+                <InlineQuestionForm
+                    key={communication.id}
+                    questions={communication.questions}
+                    canInteract={waiting}
+                    submittedAnswers={submittedAnswers}
+                    waitForReceipt
+                    onSubmit={handleSubmit}
+                />
+            ) : Array.isArray(original) && original.map((q, i) => typeof q?.question === 'string'
+                ? <Text key={i} selectable style={{ color: theme.colors.text }}>{q.question}</Text> : null)}
+            {communication && status === 'answered' && communication.questions.map(q => {
+                const evidence = communication.answers?.[q.id]?.evidence;
+                return !q.isSecret && evidence ? <Text key={q.id} selectable style={{ color: theme.colors.textSecondary }}>
+                    {q.header} · {evidence}
+                </Text> : null;
+            })}
+        </View>
     );
 });

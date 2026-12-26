@@ -667,6 +667,12 @@ export const pl: TranslationStructure = {
     },
 
     agentQuestion: {
+        pending: "Oczekuje na odpowiedź",
+        confirming: "Oczekuje na potwierdzenie",
+        dotAnswered: "Odpowiedź od Dot",
+        userAnswered: "Odpowiedź użytkownika",
+        cancelled: "Anulowano",
+        expired: "Wygasło",
         title: "Pytanie",
         submit: "Wyślij odpowiedź",
         chooseMultiple: "Wybierz wszystkie pasujące",

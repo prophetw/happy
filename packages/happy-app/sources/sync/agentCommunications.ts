@@ -34,7 +34,8 @@ export type PendingAgentCommunication = PendingAgentForm | PendingUnsupportedCom
 
 /** A form joined to its transcript tool call, including completed answers. */
 export interface AgentFormCommunication extends PendingAgentForm {
-    status: 'pending' | 'answered' | 'cancelled';
+    status: 'pending' | 'confirming' | 'answered' | 'cancelled' | 'expired' | 'failed';
+    answeredBy?: 'dot' | 'user';
     answers?: Record<string, AgentQuestionAnswer>;
 }
 
@@ -58,7 +59,7 @@ export function selectPendingCommunications(state: AgentState | null): PendingAg
 
     const pending: PendingAgentCommunication[] = [];
     for (const [id, communication] of Object.entries(state.communications)) {
-        if (state.completedCommunications?.[id]) continue;
+        if (state.completedCommunications?.[id] || communication.answerState) continue;
         const base: PendingBase = {
             id,
             createdAt: communication.createdAt ?? 0,
@@ -103,7 +104,8 @@ export function selectAgentFormCommunication(
             ...(communication.toolUseId ? { toolUseId: communication.toolUseId } : {}),
             kind: 'form',
             questions,
-            status: communication.status,
+            status: communication.answerState ?? communication.status,
+            ...(communication.answeredBy && { answeredBy: communication.answeredBy }),
             ...(communication.answers ? { answers: communication.answers } : {}),
         };
     }
@@ -119,18 +121,19 @@ export function selectAgentFormCommunication(
             ...(communication.toolUseId ? { toolUseId: communication.toolUseId } : {}),
             kind: 'form',
             questions,
-            status: 'pending',
+            status: communication.answerState ?? 'pending',
         };
     }
 
     return null;
 }
 
-/** Choice forms can live directly in chat; text-only forms keep the modal fallback. */
+/** Codex transcript cards also support text-only questions. Other text forms use the modal. */
 export function canRenderAgentFormInline(communication: PendingAgentCommunication): boolean {
     return communication.kind === 'form'
         && communication.questions.length > 0
-        && communication.questions.every(question => question.options.length > 0);
+        && (/^codex-(input|async):/.test(communication.toolUseId ?? '')
+            || communication.questions.every(question => question.options.length > 0));
 }
 
 /**

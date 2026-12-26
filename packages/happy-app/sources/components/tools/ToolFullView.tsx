@@ -16,6 +16,7 @@ import { ToolError } from './ToolError';
 import { ToolSectionView } from './ToolSectionView';
 
 interface ToolFullViewProps {
+    sessionId?: string;
     tool: ToolCall;
     metadata?: Metadata | null;
     messages?: Message[];
@@ -23,7 +24,7 @@ interface ToolFullViewProps {
     focusFile?: string;
 }
 
-export function ToolFullView({ tool, metadata, messages = [], focusFile }: ToolFullViewProps) {
+export function ToolFullView({ tool, sessionId, metadata, messages = [], focusFile }: ToolFullViewProps) {
     // Check if there's a specialized content view for this tool
     const SpecializedFullView = getToolFullViewComponent(tool.name);
     const screenWidth = useWindowDimensions().width;
@@ -43,7 +44,7 @@ export function ToolFullView({ tool, metadata, messages = [], focusFile }: ToolF
             ]}>
                 {/* Tool-specific content or generic fallback */}
                 {SpecializedFullView ? (
-                    <SpecializedFullView tool={tool} metadata={metadata || null} messages={messages} focusFile={focusFile} />
+                    <SpecializedFullView tool={tool} sessionId={sessionId} metadata={metadata || null} messages={messages} focusFile={focusFile} />
                 ) : (
                     <>
                     {/* Generic fallback for tools without specialized views */}
@@ -123,7 +124,7 @@ export function ToolFullView({ tool, metadata, messages = [], focusFile }: ToolF
 
                 {/* Specialized non-terminal views show the inputs (diffs, task
                     children), not the execution outcome. Keep that outcome here. */}
-                {SpecializedFullView && !isTerminalToolName(tool.name) && (
+                {SpecializedFullView && tool.name !== 'request_user_input' && !isTerminalToolName(tool.name) && (
                     tool.state === 'error' ? (
                         <ToolError message={toolResultText(tool.result) || t('tools.fullView.error')} />
                     ) : tool.state === 'completed' && tool.result != null ? (
@@ -134,7 +135,7 @@ export function ToolFullView({ tool, metadata, messages = [], focusFile }: ToolF
                 )}
                 
                 {/* Raw JSON View (Dev Mode Only) */}
-                {devModeEnabled && (
+                {devModeEnabled && tool.name !== 'request_user_input' && (
                     <View style={styles.section}>
                         <View style={styles.sectionHeader}>
                             <Ionicons name="code-slash" size={20} color="#FF9500" />

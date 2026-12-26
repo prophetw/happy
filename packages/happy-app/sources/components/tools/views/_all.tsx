@@ -69,6 +69,7 @@ export const toolViewRegistry: Record<string, ToolViewComponent> = {
 };
 
 export const toolFullViewRegistry: Record<string, ToolViewComponent> = {
+    request_user_input: RequestUserInputView,
     Bash: BashViewFull,
     CodexBash: BashViewFull,
     CodexPatch: CodexPatchViewFull,

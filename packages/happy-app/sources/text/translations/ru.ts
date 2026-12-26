@@ -667,6 +667,12 @@ export const ru: TranslationStructure = {
     },
 
     agentQuestion: {
+        pending: "Ожидает ответа",
+        confirming: "Ожидает подтверждения",
+        dotAnswered: "Ответил Dot",
+        userAnswered: "Ответил пользователь",
+        cancelled: "Отменено",
+        expired: "Срок истёк",
         title: "Вопрос",
         submit: "Отправить ответ",
         chooseMultiple: "Выберите все подходящие",

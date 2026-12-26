@@ -651,6 +651,12 @@ export const ca: TranslationStructure = {
     },
 
     agentQuestion: {
+        pending: "Pendent de resposta",
+        confirming: "Pendent de confirmació",
+        dotAnswered: "Ha respost Dot",
+        userAnswered: "Ha respost l’usuari",
+        cancelled: "Cancel·lada",
+        expired: "Caducada",
         title: "Pregunta",
         submit: "Envia la resposta",
         chooseMultiple: "Tria totes les que apliquin",

@@ -577,9 +577,14 @@ export type AgentState = {
   agentGoalStatus?: AgentGoalStatus
 }
 
-export type AgentQuestionAnswer = { options: string[]; custom?: string | null };
+export type AgentQuestionAnswer = { options: string[]; custom?: string | null; source?: string; evidence?: string };
 export type AgentCommunication = {
   kind: 'form';
+  dotAnswerVersion?: 1;
+  answeredBy?: 'dot' | 'user';
+  answerRequestID?: string;
+  answerState?: 'confirming' | 'expired' | 'failed';
+  expiresAt?: number;
   createdAt: number;
   toolUseId: string;
   isBlocking: boolean;

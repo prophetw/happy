@@ -788,7 +788,11 @@ export async function runCodex(opts: {
             },
             queue: messageQueue, immediately: true, trySteer,
         });
-    }, api.push());
+    }, api.push(), {
+        active: (turnId, seq) => !!wakeReady && !isSleepClosing() && !shouldExit && !killRequested && !abortInProgress
+            && !turnOutcome && client.turnId === turnId && (seq === undefined || activeTurnInput?.originalSeq === seq),
+        steer: (text, expectedTurnId) => client.steerTurn(text, [], { expectedTurnId, reportRejection: true }),
+    });
     if (!restriction) client.setUserInputHandler(
         (id, params) => {
             if (params.threadId === client.threadId) {
@@ -797,6 +801,7 @@ export async function runCodex(opts: {
             return communicationHandler!.requestNative(id, params);
         },
         id => communicationHandler?.resolveNative(id),
+        (id, received) => communicationHandler?.confirmNative(id, received),
     );
 
     permissionHandler = new CodexPermissionHandler(session);
@@ -966,6 +971,10 @@ export async function runCodex(opts: {
         }
         logger.debug(`[Codex] Event: ${JSON.stringify(msg)}`);
         const isSubagentScopedEvent = hasCodexSubagentReference(msg as Record<string, unknown>);
+        if (!isSubagentScopedEvent && (msg.type === 'task_complete' || msg.type === 'turn_aborted')) {
+            const ended = typeof msg.turn_id === 'string' ? msg.turn_id : currentTurnId;
+            if (ended) communicationHandler?.expireTurn(ended);
+        }
         if (msg.type === 'agent_message' && msg.delivery === 'async' && Array.isArray(msg.questions)) {
             const threadId = typeof msg.thread_id === 'string' ? msg.thread_id : client.threadId;
             const turnId = typeof msg.turn_id === 'string' ? msg.turn_id : client.turnId;

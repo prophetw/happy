@@ -94,18 +94,18 @@ export default React.memo(() => {
                 </View>
             ) : (
                 <Deferred>
-                    <FullView message={message} metadata={session.metadata} focusFile={file ? decodeURIComponent(file) : undefined} />
+                    <FullView sessionId={sessionId} message={message} metadata={session.metadata} focusFile={file ? decodeURIComponent(file) : undefined} />
                 </Deferred>
             )}
         </>
     );
 });
 
-function FullView(props: { message: Message; metadata: Metadata | null; focusFile?: string }) {
+function FullView(props: { sessionId: string; message: Message; metadata: Metadata | null; focusFile?: string }) {
     const styles = stylesheet;
     
     if (props.message.kind === 'tool-call') {
-        return <ToolFullView tool={props.message.tool} metadata={props.metadata} messages={props.message.children} focusFile={props.focusFile} />
+        return <ToolFullView sessionId={props.sessionId} tool={props.message.tool} metadata={props.metadata} messages={props.message.children} focusFile={props.focusFile} />
     }
     if (props.message.kind === 'agent-text' || props.message.kind === 'user-text') {
         const text = props.message.kind === 'user-text' ? props.message.displayText || props.message.text : props.message.text;

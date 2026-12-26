@@ -683,6 +683,12 @@ export const zhHant: TranslationStructure = {
     },
 
     agentQuestion: {
+        pending: "待回答",
+        confirming: "待確認",
+        dotAnswered: "Dot 已回答",
+        userAnswered: "使用者已回答",
+        cancelled: "已取消",
+        expired: "已過期",
         title: "問題",
         submit: "傳送回答",
         chooseMultiple: "選擇所有適用項",

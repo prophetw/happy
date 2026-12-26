@@ -27,6 +27,7 @@ export type InlineQuestionAnswers = Record<string, string[]>;
 interface InlineQuestionFormProps {
     questions: InlineQuestion[];
     canInteract: boolean;
+    waitForReceipt?: boolean;
     submittedAnswers?: InlineQuestionAnswers | null;
     onSubmit: (answers: InlineQuestionAnswers) => Promise<void>;
 }
@@ -93,7 +94,7 @@ export const InlineQuestionForm = React.memo<InlineQuestionFormProps>((props) =>
         }
 
         setIsSubmitting(true);
-        setLocallySubmittedAnswers(answers);
+        if (!props.waitForReceipt) setLocallySubmittedAnswers(answers);
         try {
             await onSubmit(answers);
         } catch (error) {
@@ -102,7 +103,7 @@ export const InlineQuestionForm = React.memo<InlineQuestionFormProps>((props) =>
         } finally {
             setIsSubmitting(false);
         }
-    }, [allQuestionsAnswered, isSubmitting, onSubmit, questions, selections, customAnswers]);
+    }, [allQuestionsAnswered, isSubmitting, onSubmit, questions, selections, customAnswers, props.waitForReceipt]);
 
     if (submittedAnswers) {
         return (
@@ -110,7 +111,8 @@ export const InlineQuestionForm = React.memo<InlineQuestionFormProps>((props) =>
                 <View style={styles.submittedContainer}>
                     {questions.map(question => (
                         <View key={question.id} style={styles.submittedItem}>
-                            <Text style={styles.submittedHeader}>{question.header}:</Text>
+                            <Text style={styles.submittedHeader}>{question.header}</Text>
+                            <Text style={styles.questionText}>{question.question}</Text>
                             <Text style={styles.submittedValue}>
                                 {question.isSecret ? '••••••' : submittedAnswers[question.id]?.join(', ') || '—'}
                             </Text>
@@ -358,11 +360,14 @@ const styles = StyleSheet.create((theme) => ({
         fontWeight: '600',
     },
     submittedContainer: {
-        gap: 8,
+        gap: 16,
     },
     submittedItem: {
-        flexDirection: 'row',
-        gap: 8,
+        gap: 6,
+        padding: 12,
+        borderRadius: 8,
+        borderWidth: 1,
+        borderColor: theme.colors.divider,
     },
     submittedHeader: {
         fontSize: 13,
@@ -370,8 +375,8 @@ const styles = StyleSheet.create((theme) => ({
         color: theme.colors.textSecondary,
     },
     submittedValue: {
-        fontSize: 13,
+        fontSize: 15,
+        fontWeight: '600',
         color: theme.colors.text,
-        flex: 1,
     },
 }));

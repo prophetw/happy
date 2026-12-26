@@ -26,6 +26,8 @@ let browser;
 let page;
 let machineClient;
 let heartbeat;
+let context;
+const questionTest = process.env.HAPPY_QUESTION_E2E === '1';
 
 async function waitFor(check, label, timeout = 30_000) {
     const deadline = Date.now() + timeout;
@@ -77,10 +79,15 @@ try {
     const { ApiClient } = await import('../../happy-cli/dist/lib.mjs');
     const api = await ApiClient.create({ token, encryption: { type: 'legacy', secret } });
     const machine = await api.getOrCreateMachine({ machineId: randomUUID(), metadata: {
-        host: 'completion-fixture', platform: process.platform, displayName: 'Web 验收电脑',
+        host: 'completion-fixture', happyCliVersion: '1.0.0', platform: process.platform, displayName: 'Web 验收电脑',
         homeDir: temporary, happyHomeDir: path.join(temporary, 'cli'),
     } });
     machineClient = api.machineSyncClient(machine);
+    if (questionTest) {
+        // Keep the fixture heartbeat without asking locally installed providers to discover models.
+        assert.equal(typeof machineClient.refreshCatalogs, 'function');
+        machineClient.refreshCatalogs = async () => {};
+    }
     machineClient.setRPCHandlers({ spawnSession: async () => ({ type: 'error', errorMessage: 'Fixture only' }), stopSession: () => true, requestShutdown() {} });
     machineClient.connect();
     await waitFor(() => machineClient.isReady(), 'fixture machine');
@@ -100,8 +107,10 @@ try {
     ping();
     heartbeat = setInterval(ping, 2000);
 
-    browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
-    const context = await browser.newContext({ viewport: { width: 1365, height: 900 }, locale: 'zh-CN', colorScheme: 'dark' });
+    browser = questionTest && process.env.HAPPY_QUESTION_CDP
+        ? await chromium.connectOverCDP(process.env.HAPPY_QUESTION_CDP)
+        : await chromium.launch({ headless: true, args: ['--no-sandbox'] });
+    context = await browser.newContext({ viewport: { width: 1365, height: 900 }, locale: 'zh-CN', colorScheme: 'dark' });
     await context.addInitScript(({ serverUrl, token, secret }) => {
         if (location.protocol === 'about:' || location.protocol === 'data:') return;
         window.__HAPPY_CONFIG__ = { serverUrl, disableAnalytics: true };
@@ -111,11 +120,26 @@ try {
     }, { serverUrl, token, secret: Buffer.from(secret).toString('base64') });
     page = await context.newPage();
     page.on('pageerror', error => failures.push(`Page: ${error.message}`));
-    page.on('console', message => { if (message.type() === 'error') failures.push(`Console: ${message.text()}`); });
-    page.on('response', response => { if (response.status() >= 400) failures.push(`HTTP ${response.status()}: ${new URL(response.url()).pathname}`); });
+    // The isolated Relay uses compare-and-set for read receipts. Verify the
+    // exact session and error before treating a 409 as a normal write race.
+    const conflicts = [];
+    let conflictErrors = 0;
+    page.on('console', message => {
+        if (message.type() !== 'error') return;
+        if (questionTest && message.location().url === serverUrl + '/v1/kv' && /^Failed to load resource:.*\b409\b/.test(message.text())) conflictErrors++;
+        else failures.push('Console: ' + message.text());
+    });
+    page.on('response', response => {
+        if (response.status() < 400) return;
+        if (questionTest && response.status() === 409 && response.url() === serverUrl + '/v1/kv' && response.request().method() === 'POST') {
+            conflicts.push(response.json().catch(() => null));
+        } else failures.push('HTTP ' + response.status() + ' ' + new URL(response.url()).pathname);
+    });
     page.on('requestfailed', request => { if (request.failure()?.errorText !== 'net::ERR_ABORTED') failures.push(`Request: ${new URL(request.url()).pathname}: ${request.failure()?.errorText}`); });
-    await page.goto(webOrigin, { waitUntil: 'domcontentloaded' });
-    await page.getByText('Codex 通知回归验证', { exact: true }).first().waitFor({ timeout: 45_000 });
+    if (!questionTest) {
+        await page.goto(webOrigin, { waitUntil: 'domcontentloaded' });
+        await page.getByText('Codex 通知回归验证', { exact: true }).first().waitFor({ timeout: 45_000 });
+    }
 
     const client = clients[0];
     const sessionId = sessions[0].id;
@@ -140,6 +164,19 @@ try {
         await emit({ t: 'turn-end', status, ...(errorCode ? { errorCode } : {}) });
         ping();
     };
+    if (questionTest) {
+        const { verifyQuestions } = await import('./fixtures/codex-questions.mjs');
+        await startTurn();
+        await verifyQuestions({ page, sessionId, client, turn, emit, artifacts, webOrigin });
+        await finishTurn('completed');
+        for (const body of await Promise.all(conflicts)) {
+            assert.ok(body?.success === false && body.errors?.length && body.errors.every(e =>
+                e.error === 'version-mismatch' && e.key === 'session-attention-v1:' + sessionId), 'Unexpected KV conflict');
+        }
+        assert.ok(conflictErrors <= conflicts.length);
+        checks.push({ verifiedAttentionConflicts: conflicts.length });
+        pass('Question form details and receipts in a separate browser context');
+    } else {
     const pushEvent = async (kind, errorCode) => {
         const response = await fetch(`${serverUrl}/v1/sessions/${sessionId}/push-event`, {
             method: 'POST', headers, body: JSON.stringify({
@@ -257,6 +294,7 @@ try {
     await waitFor(async () => (await readAttention()).record.read, 'failure read receipt persists');
     pass('Clicking the error reminder opens the exact conversation and marks the result read');
 
+    }
     assert.deepEqual(failures, [], 'Browser console, page and HTTP errors');
     pass('No page errors, console errors, unexpected HTTP errors or failed requests');
 } catch (error) {
@@ -266,6 +304,7 @@ try {
     process.exitCode = 1;
 } finally {
     clearInterval(heartbeat);
+    await context?.close();
     await browser?.close();
     await Promise.all(clients.map(client => client.close()));
     machineClient?.shutdown();

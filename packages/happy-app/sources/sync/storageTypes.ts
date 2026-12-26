@@ -371,6 +371,8 @@ export const AgentCommunicationSchema = z.object({
     kind: z.string(),
     isBlocking: z.boolean().optional(),
     createdAt: z.number().nullish(),
+    answerState: z.enum(['confirming','expired','failed']).optional(),
+    answeredBy: z.enum(['dot','user']).optional(),
     // Joins the communication to the tool call that raised it, when there is one.
     toolUseId: z.string().nullish(),
     // Shown when the client does not understand `kind`, so the user learns what
@@ -381,6 +383,8 @@ export const AgentCommunicationSchema = z.object({
 }).passthrough();
 
 export const AgentQuestionAnswerSchema = z.object({
+    source: z.string().optional(),
+    evidence: z.string().optional(),
     options: z.array(z.string()).default([]),
     custom: z.string().nullish(),
 }).passthrough();

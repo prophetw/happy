@@ -1,10 +1,11 @@
+import { createHash } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import type { ApiSessionClient } from '@/api/apiSession';
 import type { AgentState } from '@/api/types';
 import { CodexCommunicationHandler } from './communicationHandler';
 import { emitReadyIfIdle } from '../emitReadyIfIdle';
 
-function setup(initial: AgentState = {}) {
+function setup(initial: AgentState = {}, executor?: ConstructorParameters<typeof CodexCommunicationHandler>[3]) {
     let state: AgentState = initial;
     let reply!: (value: unknown) => Promise<unknown>;
     const emit = vi.fn();
@@ -12,13 +13,13 @@ function setup(initial: AgentState = {}) {
     const metadata = { path: '/project', summary: { text: 'Project work', updatedAt: 1 } };
     const push = { sendSessionNotification: vi.fn() };
     const session = {
-        sessionId: 'session',
+        sessionId: 'session', hasInput: (seq: number, id: string) => seq === 1 && id === 'msg',
         getMetadata: () => metadata,
         updateAgentState: (update: (state: AgentState) => AgentState) => { state = update(state); },
         sendSessionProtocolMessage: emit,
         rpcHandlerManager: { registerHandler: (_name: string, handler: typeof reply) => { reply = handler; } },
     } as unknown as ApiSessionClient;
-    const handler = new CodexCommunicationHandler(session, sendAnswer, push);
+    const handler = new CodexCommunicationHandler(session, sendAnswer, push, executor);
     return { handler, state: () => state, reply: (value: unknown) => reply(value), emit, sendAnswer, push, metadata };
 }
 
@@ -32,6 +33,35 @@ const asyncQuestion = {
 };
 
 describe('Codex user questions', () => {
+    it.each([true, false])('holds a native Dot receipt for server confirmation with isBlocking=%s', async isBlocking => {
+        const test = setup({}, { active: turn => turn === 'turn', steer: vi.fn() });
+        const request = test.handler.requestNative('42', { ...native, isBlocking });
+        const id = 'codex-input:thread:turn:item:42';
+        const card = test.state().communications![id];
+        const hash = (s: string) => createHash('sha256').update(s).digest('hex');
+        const binding = { version: 1, kind: 'dot-form', sessionID: 'session', turnID: 'turn', seq: 1, messageID: 'msg',
+            requestID: hash('request'), inputID: hash(id), revision: hash(JSON.stringify([id, card.createdAt, 'turn',
+                [['color', 'Color', 'Which color?', [['Blue', 'Blue theme']], true]]])) };
+        const send = { ...binding, operation: 'answer', answers: [
+            { id: 'color', options: ['Blue'], source: 'user', evidence: 'requested theme' },
+        ] };
+        const receipt = { ...binding, operation: 'receipt' };
+        for (const wrong of [{ seq: 2 }, { sessionID: 'other' }, { turnID: 'stale' }, { revision: hash('stale') }]) {
+            expect(await test.reply({ ...send, ...wrong })).toMatchObject({ state: 'failed' });
+        }
+        expect(await test.reply(send)).toMatchObject({ state: 'pending' });
+        expect(await request).toEqual({ answers: { color: { answers: ['Blue'] } } });
+        await expect(test.reply({ id, kind: 'form', status: 'cancelled' })).rejects.toThrow();
+        expect(await test.reply(receipt)).toMatchObject({ state: 'pending' });
+        test.handler.confirmNative('42', true);
+        expect(await test.reply(send)).toMatchObject({ state: 'delivered' });
+        expect(await test.reply(receipt)).toMatchObject({ state: 'delivered' });
+        expect(test.state().completedCommunications![id]).toMatchObject({
+            answeredBy: 'dot', answers: { color: { evidence: 'requested theme' } },
+        });
+        expect(test.sendAnswer).not.toHaveBeenCalled();
+    });
+
     it.each([true, false])('notifies for a native question with isBlocking=%s', async (isBlocking) => {
         const test = setup();
         const result = test.handler.requestNative('42', { ...native, isBlocking });
