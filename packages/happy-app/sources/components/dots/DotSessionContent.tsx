@@ -1051,6 +1051,16 @@ export function DotSessionContent({ session, metadata, active, children, search,
         {workSheetRow && (selectedTask ? active || taskRouteAfterDismiss : active) && sheet(selectedTask?.title ?? workSheetRow.title, () => { closeWorkTask(); setTaskRouteAfterDismiss(null); }, selectedTask ? <>
             <Text accessibilityLiveRegion="polite" style={body}>{selectedTask.workspaceCreation && !selectedTask.review ? '执行结果 · ' : ''}{cancelInFlight(selectedTask) ? '取消中' : testloopWorkStatus(selectedTask)}</Text>
             {staleWorkNotice}
+            {!!selectedTask.manualFollowups?.length && <View testID="dot-work-manual-followups" style={{ gap: 10, padding: 12, borderRadius: 10, backgroundColor: colors.surfaceHigh }}>
+                <Text accessibilityRole="header" style={heading}>执行会话内手动续办</Text>
+                {selectedTask.manualFollowups.slice().reverse().map(turn => <View key={turn.turnID} style={{ gap: 4 }}>
+                    <Text style={body}>{({ running: '执行中', completed: '已完成', partial: '部分完成', failed: '执行失败', cancelled: '已取消' })[turn.state]} · 用户输入 #{turn.inputSeq}</Text>
+                    <Text selectable style={muted}>轮次 {turn.turnID}</Text>
+                    {!!turn.result && <Text selectable style={body}>{turn.result}</Text>}
+                    {turn.truncated && <Text style={muted}>仅显示摘要，可在执行会话查看完整回报。</Text>}
+                </View>)}
+                <Text selectable style={muted}>原派发轮次 {selectedTask.turnID}</Text>
+            </View>}
             {selectedTask.review && <>
                 {selectedTask.review.turnID && <Text selectable style={muted}>待核对人工轮次 · {selectedTask.review.turnID}</Text>}
                 <Text style={muted}>{selectedTask.recovery}</Text>

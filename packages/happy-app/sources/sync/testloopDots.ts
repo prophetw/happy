@@ -328,6 +328,11 @@ const workDetail = workSummary.extend({ workspaceCreation: workspaceCreationScop
     retryable: z.boolean().optional(), retryAt: z.string().optional(),
     failureActions: z.array(z.string().max(40)).max(8).optional(),
     autoContinueEnabled: z.boolean().optional(), autoContinueNextAt: z.string().optional(), autoContinueAttempts: z.number().int().nonnegative().optional(),
+    manualFollowups: z.array(z.object({
+        source: z.literal('manual'), turnID: dispatchTargetID, inputSeq: z.number().int().positive(),
+        state: z.enum(['running', 'completed', 'partial', 'failed', 'cancelled']),
+        result: z.string().max(4000).optional(), truncated: z.boolean().optional(),
+    })).max(8).optional(),
     manualTurn: z.object({
         turnID: dispatchTargetID,
         seq: z.number().int().positive(),

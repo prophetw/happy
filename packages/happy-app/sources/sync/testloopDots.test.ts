@@ -206,6 +206,14 @@ describe('real Dots workbench reads', () => {
         expect(result.snapshot?.workbench?.dots[0].tasks[0].needsReview).toBe(true);
         expect(projectTestloopDotsMessages([agent(snapshot({ workbench: realWorkbench() }), { kind: 'user-text' })], workspaceId).details[dot.id]).toBeUndefined();
     });
+    it('shows manual progress and result separately from the original completed work', () => {
+        const manualFollowups = [{ source: 'manual', inputSeq: 9, turnID: 'manual', state: 'completed', result: '续办已完成' },
+            { source: 'manual', inputSeq: 21, turnID: 'later', state: 'running' }];
+        const work = { ...realDetail.tasks[0], status: 'completed', turnID: 'original', manualFollowups };
+        const workbench = { ...realWorkbench(), detail: { ...realDetail, tasks: [work] } };
+        const parsed = projectTestloopDotsMessages([agent(snapshot({ workbench }))], workspaceId);
+        expect(parsed.details[dot.id].data.tasks[0]).toMatchObject(work);
+    });
     it('accepts only bound archived continuation summaries and receipt identifiers', () => {
         const original = { ...realDetail.tasks[0], status: 'failed', needsReview: false, canContinueInNewSession: true,
             sendRequestID: 'original-send', recovery: '原会话已归档，本次未送达。' };

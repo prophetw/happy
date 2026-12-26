@@ -174,6 +174,39 @@ function turnMessage(row: Pick<Row, 'id' | 'seq'>, entry: NonNullable<ReturnType
 }
 type TurnMessage = NonNullable<ReturnType<typeof turnMessage>>;
 
+export function manualInput(row: Row): boolean {
+    const user = UserMessageSchema.safeParse(row.content);
+    if (!user.success || !user.data.content.text.trim() || user.data.content.text.trim() === '/sleep') return false;
+    const meta = obj(obj(row.content).meta);
+    return ['web', 'ios', 'mac', 'android', 'tui'].includes(user.data.meta?.sentFrom ?? '')
+        && !row.localId?.startsWith('automation:') && meta.deliveryMode !== 'steer'
+        && meta.dotSendRequestId === undefined && meta.dotTaskId === undefined
+        && !meta.forwarded && !meta.forwardedFrom && !meta.forwardedMessageId && meta.source !== 'forwarded';
+}
+
+// A UI message explicitly queued while the previous turn ran can be thousands of
+// rows before its end. Never cross a turn boundary or infer ownership from prose.
+export async function queuedManualInput(end: number, turnID: string, read: ReadBefore) {
+    let before = end, candidate: number | undefined;
+    for (let pageIndex = 0; pageIndex < 4 * compactPageLimit; pageIndex++) {
+        const page = await read(before, relayPageSize);
+        if (!page.messages.length) return;
+        for (const row of page.messages) {
+            if (!Number.isSafeInteger(row.seq) || row.seq < 1 || row.seq >= before || !row.content) return;
+            before = row.seq;
+            if (obj(row.content).role === 'user') {
+                if (candidate || !manualInput(row) || obj(obj(row.content).meta).deliveryMode !== 'queue') return;
+                candidate = row.seq;
+            }
+            const entry = sessionEvent(row.content);
+            const turn = entry && turnMessage(row, entry);
+            if (turn) return turn.turnID === turnID && turn.state === 'running' ? candidate : undefined;
+        }
+        if (!page.hasMore) return;
+    }
+    return undefined;
+}
+
 const terminalManualTurnStates = new Set(['completed', 'failed', 'partial', 'cancelled']);
 const verificationRequiredPattern = /^(?:Error:\s*)?Verification Required\b/i;
 const continuationCuePattern = /^(?:继续|继续吧|继续执行|请继续|接着做|continue|resume|retry|go on|proceed)[。！!.，,]*$/i;

@@ -65,6 +65,31 @@ async function collect(control: AutomationControl, method: string, fields: Recor
 }
 
 describe('query efficiency: hidden placeholder projection', () => {
+    it('marks only a direct or queued client input on the next turn without copying its text', async () => {
+        const user = (seq: number, meta: Record<string, unknown> = {}, localId = 'web-id') => ({
+            id: 'u' + seq, seq, localId, content: { role: 'user', content: { type: 'text', text: 'private input' }, meta: { sentFrom: 'web', ...meta } },
+        });
+        const logs = async (rows: MessagePage['messages']) => {
+            const { control } = setup([...rows, turnStart(15, 'next')]);
+            const raw = await control.handle(req('sessions.logs', { sessionID: 's1', cursor: 9, limit: 8 }));
+            const wire = projectResponse(projectResponse(raw));
+            expect((wire.data as any).messages.at(-1)).not.toHaveProperty('text');
+            const start = (wire.data as any).messages.at(-1);
+            expect(start.turnID).toBe('next');
+            return start;
+        };
+        expect(await logs([turnEnd(10), user(12), hiddenRow(13)])).toMatchObject({ source: 'manual', inputSeq: 12 });
+        const queued = user(4, { deliveryMode: 'queue', sentFrom: 'ios' });
+        expect(await logs([turnStart(2), queued, hiddenRow(8), turnEnd(10)])).toMatchObject({ source: 'manual', inputSeq: 4 });
+        for (const rows of [[turnStart(2), user(4), turnEnd(10)], [turnStart(2), queued, turnStart(8, 'other'), turnEnd(10)],
+            [turnStart(2), queued, user(6, { deliveryMode: 'queue' }), turnEnd(10)], [user(11)], [turnEnd(10)], [turnEnd(10), user(11), user(12)],
+            [turnEnd(10), user(11, {}, 'automation:x')], ...[{ sentFrom: 'happy-automation' }, { deliveryMode: 'steer' },
+                { dotSendRequestId: 'another' }, { dotTaskId: 'other' }, { forwarded: true }, { sentFrom: 'unknown' }]
+                .map(meta => [turnEnd(10), user(11, meta)])]) {
+            expect(await logs(rows)).not.toHaveProperty('inputSeq');
+        }
+    });
+
     it('drops omitted rows, scans a bounded number of raw rows, and advances the cursor', async () => {
         const rows = Array.from({ length: 2100 }, (_, index) => hiddenRow(index + 1));
         const s = setup(rows);

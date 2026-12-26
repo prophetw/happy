@@ -56,6 +56,10 @@ export function projectResponse(input: unknown, remoteRef = false): Record<strin
         if (Array.isArray(value)) { if (value.length > 500) throw new ApiError('INVALID_WORKER_RESPONSE', 502); return value.map(v => project(v, depth+1,key)); }
         if (!value || typeof value !== 'object') return undefined;
         const projected = Object.fromEntries(Object.entries(value).filter(([k]) => fields.has(k)).map(([k,v]) => [k, project(v, depth+1,k)]));
+        if (key === 'messages' && projected.kind === 'turn' && projected.state === 'running'
+            && projected.source === 'manual' && 'inputSeq' in value && typeof value.inputSeq === 'number'
+            && Number.isSafeInteger(value.inputSeq) && value.inputSeq > 0 && typeof projected.seq === 'number'
+            && value.inputSeq < projected.seq) projected.inputSeq = value.inputSeq;
         if (key === 'pendingInputs' && projected.inputID && projected.turnID && 'questionForm' in value) {
             const form = questionForm.safeParse(value.questionForm);
             if (form.success) projected.questionForm = form.data;

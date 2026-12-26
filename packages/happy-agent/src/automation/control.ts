@@ -4,7 +4,7 @@ import { Journal, hash, type RecordEntry } from './journal';
 import { ControlError, type MessagePage, type Transport } from './relay';
 import type { DecryptedSession } from '../api';
 import { launchAgents, taskOptionsSchema } from './rest/options';
-import { extractTurnToolSeq, obj, projectMessage, readLatestTurn, readTurnResult, type TurnWindow } from './sessionRead';
+import { extractTurnToolSeq, obj, projectMessage, manualInput, queuedManualInput, readLatestTurn, readTurnResult, type TurnWindow } from './sessionRead';
 import { projectSessionSleep } from '@slopus/happy-wire';
 import { isAbsoluteSystemPath } from './rest/pathUtils';
 
@@ -377,8 +377,28 @@ export class AutomationControl {
                         ...(page.lastToolSeq ? { lastToolSeq: page.lastToolSeq } : {}),
                         nextCursor: atEnd ? end.seq : page.nextCursor, hasMore: atEnd ? false : page.hasMore };
                 }
-                const page = await readPublicPage((after, size) => this.transport.messages(session, after, size), cursor, limit, project);
+                // Only inspect the transition anchored by this log request. Metadata describes
+                // a client input, never authority to continue, cancel or take over the send.
+                const inputs: MessagePage['messages'] = [];
+                let turns = 0;
+                const log = (row: MessagePage['messages'][number]) => {
+                    const message = project(row);
+                    if (message.kind === 'turn') turns++;
+                    if (turns === 1 && obj(row.content).role === 'user') inputs.push(row);
+                    return message;
+                };
+                const page = await readPublicPage((after, size) => this.transport.messages(session, after, size), cursor, limit,
+                    method === 'sessions.logs' ? log : project);
                 const messages = page.messages;
+                const [end, start] = messages.filter(m => m.kind === 'turn');
+                if (method === 'sessions.logs' && end?.turnID && end.seq === cursor + 1 && end.state !== 'running'
+                    && start?.turnID && start.state === 'running' && start.turnID !== end.turnID) {
+                    const read = this.transport.messagesBefore;
+                    const inputSeq = inputs.length === 1 && manualInput(inputs[0]!) ? inputs[0]!.seq
+                        : !inputs.length && read ? await queuedManualInput(end.seq, end.turnID,
+                            (before, size) => read.call(this.transport, session, before, size)) : undefined;
+                    if (inputSeq) Object.assign(start, { source: 'manual', inputSeq });
+                }
                 const turn = [...messages].reverse().find(m => m.kind === 'turn');
                 return { sessionID, ...await this.sessionStatus(session, method === 'sessions.status'), turn: turn ?? { state: 'unknown' },
                     messages, ...(page.omittedCount ? { omittedCount: page.omittedCount } : {}),
