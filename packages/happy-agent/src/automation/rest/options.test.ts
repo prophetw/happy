@@ -577,11 +577,24 @@ describe('REST option discovery and allowlisted task creation', () => {
         expect((await r.ownerRequest(path(grant))).status).toBe(403);
         expect((await r.ownerRequest('/dispatch-targets')).body.data.targets).toEqual([]);
     });
+    it('uses status capacity for a launch catalog, preserves receipt capacity and reports a timed out read', async () => {
+        const r = await setup({ launchOptions: policy, timeoutMs: 450 }), grant = await r.connect();
+        const poll = (readSlot: string) => r.workerClient.request('POST', '/worker/poll', { protocol: 1, readSlot });
+        await poll('status');
+        const response = r.client.request('GET', '/options?machineID=machineA', undefined, grant);
+        expect((await poll('receipt')).data).toBeNull();
+        expect((await poll('status')).data?.command.method).toBe('options.list');
+        expect((await response).error.code).toBe('CATALOG_TIMEOUT');
+        expect(r.audit).toContainEqual(expect.objectContaining({ method: '/happy-control/v1/options',
+            status: 503, claimWaitMs: expect.any(Number) }));
+        expect(r.spawnCount).toBe(0);
+    });
     it('does not use a legacy worker options reply to edit a machine policy', async () => {
         const r = await setup({ launchOptions: policy }), grant = await r.connect();
         const poll = () => r.workerClient.request('POST', '/worker/poll', { protocol: 1 });
         await poll();
         const response = r.ownerRequest(`/connections/${grant}/dispatch-catalog?machineID=machineA`);
+        expect((await r.workerClient.request('POST', '/worker/poll', { protocol: 1, readSlot: 'status' })).data).toBeNull();
         const job = await poll();
         await r.workerClient.request('POST', '/worker/result', { jobID: job.data.id,
             result: { version: 1, ok: true, data: { defaultAgent: 'codex', agents: catalog } } });

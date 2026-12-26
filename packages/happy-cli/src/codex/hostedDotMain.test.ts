@@ -2159,7 +2159,7 @@ it('forwards mandate wakeup events as task-result turns without status-notice su
         expect(f.state().inputs.map((row: any) => row.origin)).toEqual(['task-result', 'task-result']);
         expect(h.send.mock.calls.map(([prompt]) => prompt)).toEqual([mandateEvent, mandateResult]);
         expect(h.start).toHaveBeenCalledWith(expect.objectContaining({
-            developerInstructions: expect.stringMatching(/普通非授权后台结果作为宿主只读事件回来[\s\S]*dot_mandate_start[\s\S]*dot_mandate_finish/),
+            developerInstructions: expect.stringMatching(/普通非授权后台结果作为宿主只读事件回来[\s\S]*dot_mandate_start[\s\S]*分别用各自 mandateId[\s\S]*等待依赖保持 active[\s\S]*dot_mandate_finish.*evidenceTaskId/),
         }));
     } finally { await f.stop(); }
 });

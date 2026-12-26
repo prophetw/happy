@@ -37,14 +37,30 @@ export async function readMachineGrants(
     api: Pick<ReturnType<typeof automationApprovalApi>, 'dispatchCatalog'>,
     targets: DispatchTarget[],
     machineID: string,
+    active: () => boolean = () => true,
 ) {
     const online = targets.filter(row => row.machineID === machineID && row.online)
         .sort((a, b) => a.connectionID.localeCompare(b.connectionID));
     if (!online.length) throw Error('WORKER_UNAVAILABLE');
     // Never silently drop a failed/revoked grant. Stable order also makes the
     // pre-save comparison independent of the order returned by Control.
-    return Promise.all(online.map(async target =>
-        readDispatchCatalog(target, await api.dispatchCatalog(target.connectionID, machineID))));
+    const grants: AuthorizedDispatchCatalog[] = [];
+    // Leave capacity for ordinary work. Stop issuing batches after a failure or a machine change.
+    for (let i = 0; i < online.length; i += 3) {
+        if (!active()) throw Error('CATALOG_CANCELLED');
+        grants.push(...await Promise.all(online.slice(i, i + 3).map(async target =>
+            readDispatchCatalog(target, await api.dispatchCatalog(target.connectionID, machineID)))));
+    }
+    return grants;
+}
+
+export function machineGrantFailure(error: unknown): string {
+    const code = error instanceof Error ? error.message : '';
+    if (['DOT_EXECUTOR_NOT_ISOLATED', 'SCOPE_DENIED', 'GRANT_REVOKED', 'GRANT_EXPIRED', 'GRANT_NOT_APPROVED', 'FORBIDDEN'].includes(code))
+        return '部分授权已失效或不允许派发。请核对这台机器的授权后重试。';
+    if (code === 'CATALOG_TIMEOUT') return '读取派发目录超时，请稍后重试。';
+    if (code === 'WORKER_UNAVAILABLE') return '暂时无法连接这台机器的 Worker，请稍后重试。';
+    return '未能核实全部授权，请稍后重试。';
 }
 
 function sharedModels(lists: DotDispatchModel[][]): DotDispatchModel[] {

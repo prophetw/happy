@@ -3,7 +3,7 @@ import { createPublicKey, randomUUID } from 'node:crypto';
 import { ZodError } from 'zod';
 import { hash, type CreateAttempt } from '../journal';
 import { canonicalBody, serviceClientFingerprint, verifyProof } from './auth';
-import { accessChange, accessClone, assertDirectory, cloneAccess, dotIdentity, readAccess, writeAccess, rememberRevocation, rememberGrantRevocation, limited } from './dotAccess';
+import { accessChange, accessClone, assertDirectory, assertExecutor, cloneAccess, dotIdentity, readAccess, writeAccess, rememberRevocation, rememberGrantRevocation, limited } from './dotAccess';
 import { DirectorySelections, resolveDirectoriesSchema } from './directories';
 import {
     HostReadManager,
@@ -128,6 +128,9 @@ export function createGateway(options: GatewayOptions) {
     }
     const directories = new DirectorySelections(proofs, now);
     const hostRead = new HostReadManager(store, now);
+    // Only simultaneous owner previews share a probe. Each caller still checks the
+    // live ACL before and after the read. Launch preflight never uses this map.
+    const previews = new Map<string, ReturnType<typeof hostRead.inspectPath>>();
     const dotProjects = new DotProjects(grants, directories, now, serviceConfig?.maxGrantMs ?? 0, directoryWorker, serviceTokens);
     const dotAudits = new WeakMap<FastifyRequest, { workspaceId: string; dotId: string; grantID: string }>();
     const principals = new WeakMap<FastifyRequest, string>();
@@ -271,15 +274,16 @@ export function createGateway(options: GatewayOptions) {
                     // text to a replacement process after the caller saw unknown.
                     if (!job.delivered || intent?.supplement) jobs.delete(jobID);
                     else if (!job.acked) job.deadline = now() + offerRecoveryMs;
-                    resolve(!job.delivered && intent ? unsent(intent) : unknown());
+                    resolve(command.method === 'options.list' ? failure('CATALOG_TIMEOUT')
+                        : !job.delivered && intent ? unsent(intent) : unknown());
                 }, timeout) };
             jobs.set(jobID, job);
         });
     }
     async function invoke(c: Connection, command: Record<string, unknown>, mutation = false, reply?: FastifyReply) {
         const requestID = command.requestID;
-        const timing = reply && typeof requestID === 'string'
-            ? { requestDigest: hash(requestID), receivedAt: performance.now() - reply.elapsedTime } : undefined;
+        const timing = reply && (typeof requestID === 'string' || command.method === 'options.list')
+            ? { requestDigest: hash(typeof requestID === 'string' ? requestID : randomUUID()), receivedAt: performance.now() - reply.elapsedTime } : undefined;
         if (reply && timing) timings.set(reply.request, timing);
         let intent: Intent | undefined, lookup = command.method === 'requests.get';
         if (mutation || lookup) {
@@ -342,7 +346,7 @@ export function createGateway(options: GatewayOptions) {
             if (code !== 'UNAVAILABLE_OR_UNKNOWN' || !mutation) {
                 const status = ['FORBIDDEN', 'SCOPE_DENIED', 'GRANT_REVOKED', 'OPTION_DENIED', 'REMOTE_REF_NOT_AUTHORIZED', 'LAUNCH_POLICY_MISMATCH', 'LAUNCH_POLICY_NO_INTERSECTION', 'DOT_PROJECT_METHODS_UNAVAILABLE'].includes(code) ? 403
                     : code === 'NOT_FOUND' ? 404 : code === 'REQUEST_ID_CONFLICT' ? 409 : ['UNSUPPORTED_VERSION', 'WORKER_PROJECT_SCOPE_UPGRADE_REQUIRED', 'WORKER_DIRECTORY_SCOPE_UPGRADE_REQUIRED', 'WORKER_STEER_UPGRADE_REQUIRED'].includes(code) ? 426
-                    : code === 'UNAVAILABLE_OR_UNKNOWN' ? 503 : 400;
+                    : code === 'UNAVAILABLE_OR_UNKNOWN' || code === 'CATALOG_TIMEOUT' ? 503 : 400;
                 throw new ApiError(code, status);
             }
         }
@@ -405,6 +409,12 @@ export function createGateway(options: GatewayOptions) {
         // Include managed Dot grants without exposing credentials, scopes or project paths.
         const targets = grants.ownerConnections(userID).flatMap(c => {
             if (c.state !== 'approved' || (!persistentDot(c) && c.expiresAt <= now()) || !c.methods.includes('options.list') || !c.methods.includes('tasks.create')) return [];
+            // Restricted Dot paths can retain read access while execution is disabled.
+            // Do not advertise these as executable grants to the machine settings page.
+            try { assertExecutor(store, c); } catch (error) {
+                if (error instanceof ApiError && error.code === 'DOT_EXECUTOR_NOT_ISOLATED') return [];
+                throw error;
+            }
             const worker = activeWorkers.find(w => w.userID === userID && w.id === c.workerID && w.machineID === c.machineID);
             return worker ? [{ connectionID: c.id, machineID: c.machineID, name: c.name || c.clientName,
                 workerName: worker.name, online: workerOnline(worker.id) }] : [];
@@ -628,7 +638,14 @@ export function createGateway(options: GatewayOptions) {
         if (input.directory !== undefined) assertDirectory(access, input.directory);
         if (limited(access)) throw new ApiError('DOT_EXECUTOR_NOT_ISOLATED', 403);
         if (!requiredMethods.every(m => worker.methods.includes(m))) throw new ApiError('DOT_PROJECT_METHODS_UNAVAILABLE', 403);
-        const result = await hostRead.inspectPath(worker, userID, input.directory, access, true);
+        const key = hash(canonicalBody([userID, input, access, worker.launchOptions ?? null]));
+        let pending = previews.get(key);
+        if (!pending) {
+            pending = hostRead.inspectPath(worker, userID, input.directory, access, true)
+                .finally(() => previews.delete(key));
+            previews.set(key, pending);
+        }
+        const result = await pending;
         if (ownerWorker(userID, input.workerID, input.machineID) !== worker
             || readAccess(store, userID, input).revision !== access.revision) throw new ApiError('DOT_ACCESS_CHANGED', 409);
         if (input.directory !== undefined && input.directory !== result.canonicalDirectory) throw new ApiError('PROJECT_PATH_CHANGED', 403);
@@ -793,10 +810,10 @@ export function createGateway(options: GatewayOptions) {
         const projects = c.projects ?? [{ id: c.projectID!, directory: c.projectDirectory! }];
         return ok({ projects: projects.map(p => ({ projectID: p.id, directory: p.directory })) });
     });
-    app.get(`${base}/options`, async req => {
+    app.get(`${base}/options`, async (req, reply) => {
         const c = active(req, 'options.list'), query = taskOptionsQuerySchema.parse(req.query);
         if (query.machineID !== c.machineID) throw new ApiError('SCOPE_DENIED', 403);
-        return invoke(c, { method: 'options.list', machineID: query.machineID });
+        return invoke(c, { method: 'options.list', machineID: query.machineID }, false, reply);
     });
     app.get(`${base}/remote-ref`, async req => {
         const c = active(req, 'tasks.create'), query = remoteRefQuerySchema.parse(req.query);
@@ -868,7 +885,8 @@ export function createGateway(options: GatewayOptions) {
         const job = [...jobs.values()].find(j => {
             if (j.workerID !== registration.id || j.deadline <= now() || body.sendFence !== 1 && j.intent?.fingerprint.startsWith(fencedSend)) return false;
             if (body.readSlot && j.command.method !== 'requests.get'
-                && !(body.readSlot === 'status' && j.command.method === 'sessions.status')) return false;
+                && !(body.readSlot === 'status' && (j.command.method === 'sessions.status'
+                    || j.command.method === 'options.list' && !j.command.ownerCatalog))) return false;
             if (j.command.method === 'sessions.send' && j.command.sendRequestID) {
                 const key = j.grantID + ':' + j.command.sendRequestID;
                 if (steering.has(key)) return false;

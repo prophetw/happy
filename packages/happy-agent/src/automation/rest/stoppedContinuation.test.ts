@@ -163,6 +163,21 @@ function createRig() {
 }
 
 describe('stopped task continuation recovery', () => {
+    it('limits optional Relay history to return a verified receipt even when an old session stalls', async () => {
+        const rig = createRig();
+        let aborted = false;
+        rig.transport.sessions = async (_cursor, _limit, signal) => new Promise((_resolve, reject) => {
+            signal?.addEventListener('abort', () => { aborted = true; reject(signal.reason); }, { once: true });
+        });
+        const receipt = await rig.worker().execute({
+            id: 'slow-read', workerID: rig.grantA.workerID, grantID: rig.grantA.id, deadline: Date.now() + 1200,
+            command: { version: 1, method: 'requests.get', requestID: 'orig-req' },
+        });
+        expect(aborted).toBe(true);
+        expect(receipt).toMatchObject({ ok: true, data: { requestID: 'orig-req', turnID: 'turn-1', seq: 2 } });
+        expect(rig.getTask()).toMatchObject({ state: 'failed', reason: 'process_stopped_without_result' });
+    });
+
     it('sends once across resume events, a late old end and a lost Relay reply', async () => {
         const rig = createRig();
         const queue = rig.worker().queue, task = rig.getTask();

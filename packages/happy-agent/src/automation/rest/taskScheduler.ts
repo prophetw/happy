@@ -37,7 +37,7 @@ export type Dispatch = (send: () => Promise<Sent>) => Promise<Sent>;
 class DispatchSkipped extends Error {}
 export type QueueExecutor = {
     authorize: (task: QueueTask) => Promise<void>;
-    observe: (task: QueueTask) => Promise<Observation>;
+    observe: (task: QueueTask, signal?: AbortSignal) => Promise<Observation>;
     consolidateQueuedSupplements?: (task: QueueTask) => Promise<void> | void;
     resume?: (task: QueueTask) => Promise<string | undefined>;
     stop: (task: QueueTask) => Promise<void | 'unconfirmed' | 'target-unverified'>;
@@ -98,9 +98,10 @@ export class TaskScheduler {
         this.work.set(task.id, work);
         return work;
     }
-    async reviewEvidence(task: QueueTask) {
+    async reviewEvidence(task: QueueTask, signal?: AbortSignal) {
         if (task.workerID !== this.workerID) throw new ApiError('SCOPE_DENIED', 403);
-        const observation = await this.executor.observe(task);
+        const observation = await this.executor.observe(task, signal);
+        signal?.throwIfAborted();
         if (observation.externalRunning || observation.archiveConfirmed || observation.archived || !observation.reviewTurn) return;
         return { ...observation.reviewTurn, through: observation.cursor };
     }

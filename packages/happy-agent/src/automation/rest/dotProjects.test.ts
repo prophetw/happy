@@ -336,6 +336,22 @@ it('preflights an unbound directory without credentials, tasks or a persistent g
     expect(r.queueTasks()).toHaveLength(0);
 });
 
+it('shares only in-flight previews of the same directory within a Dot and checks again afterwards', async () => {
+    const r = await setup({ directorySelection: false });
+    const { workspaceId, dotId, workerID, machineID } = selection().input;
+    const probe = (directory: string, dot = dotId) => r.ownerRequest('/dot-projects/task-options', 'POST',
+        { workspaceId, dotId: dot, workerID, machineID, directory });
+    await r.startWorker();
+    const count = () => r.audit.filter((e: any) => e.method.endsWith('/worker/host-read/result')).length;
+    const other = randomUUID();
+    const reads = await Promise.all([probe(r.projectB), probe(r.projectB), probe(r.projectC), probe(r.projectB, other)]);
+    expect(reads.map(x => x.status)).toEqual([200, 200, 200, 200]);
+    expect(count()).toBe(3);
+    expect((await probe(r.projectB)).status).toBe(200);
+    expect(count()).toBe(4);
+    expect(r.queueTasks()).toHaveLength(0);
+});
+
 it('previews only locally authorized and visible models with the same policy as dispatch', async () => {
     const r = await setup({
         launchOptions: { version: 1, agents: [{ agent: 'claude', models: ['default', 'claude-opus-5'], permissionModes: ['default'] }] },
@@ -373,6 +389,8 @@ it('dispatches an unregistered owner directory and fences old credentials, sessi
     expect((await send(second.data.sessionID, 'second')).data.state).toBe('queued');
     const change = { workspaceId: input.workspaceId, dotId: input.dotId, machineID: input.machineID };
     expect((await r.ownerRequest('/dot-access', 'POST', { ...change, roots: [r.project], revision: 0 })).status).toBe(200);
+    expect((await r.ownerRequest('/dispatch-targets')).body.data.targets).toEqual([]);
+    expect((await r.ownerRequest(`/connections/${input.grantID}/dispatch-catalog?machineID=machineA`)).status).toBe(403);
     expect((await send(first.data.sessionID, 'third')).error.code).toBe('DOT_EXECUTOR_NOT_ISOLATED');
     expect((await create('outside')).error.code).toBe('DOT_EXECUTOR_NOT_ISOLATED');
     expect((await r.ownerRequest(route, 'POST', request)).body.error.code).toBe('DOT_DIRECTORY_DENIED');

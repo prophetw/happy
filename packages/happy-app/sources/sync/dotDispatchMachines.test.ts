@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { collectMachineCatalog, dispatchMachineChoices, readMachineGrants } from './dotDispatchMachines';
+import { collectMachineCatalog, dispatchMachineChoices, machineGrantFailure, readMachineGrants } from './dotDispatchMachines';
 import { emptyDispatchPolicy, readDispatchCatalog, withDispatchEffortVisible, withDispatchPermissionModeVisible } from './dotDispatchModelCatalog';
 import type { Machine } from './storageTypes';
 
@@ -48,6 +48,26 @@ describe('dispatch settings by machine', () => {
         await expect(readMachineGrants({ dispatchCatalog }, targets, full.machineID)).rejects.toThrow('GRANT_REVOKED');
         await expect(readMachineGrants({ dispatchCatalog }, [{ ...target('full'), online: false }], full.machineID))
             .rejects.toThrow('WORKER_UNAVAILABLE');
+    });
+
+    it('limits machine catalog fan-out, stops stale batches and distinguishes timeout from refusal', async () => {
+        const targets = Array.from({ length: 10 }, (_, i) => target('grant-' + i));
+        let active = 0, peak = 0;
+        const dispatchCatalog = vi.fn(async (id: string) => {
+            peak = Math.max(peak, ++active);
+            await Promise.resolve();
+            active--;
+            return { ...full, connectionID: id };
+        });
+        const rows = await readMachineGrants({ dispatchCatalog }, targets, full.machineID);
+        expect(rows.map(r => r.connectionID)).toEqual(targets.map(t => t.connectionID));
+        expect(peak).toBe(3);
+        dispatchCatalog.mockClear();
+        await expect(readMachineGrants({ dispatchCatalog }, targets, full.machineID, () => !dispatchCatalog.mock.calls.length))
+            .rejects.toThrow('CATALOG_CANCELLED');
+        expect(dispatchCatalog).toHaveBeenCalledTimes(3);
+        expect(machineGrantFailure(Error('CATALOG_TIMEOUT'))).toContain('超时');
+        expect(machineGrantFailure(Error('DOT_EXECUTOR_NOT_ISOLATED'))).toContain('授权');
     });
 
     it('intersects selectable models and per-model efforts separately from the implicit system default', () => {

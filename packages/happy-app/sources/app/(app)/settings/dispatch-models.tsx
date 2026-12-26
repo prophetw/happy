@@ -5,7 +5,7 @@ import { StyleSheet, useUnistyles } from 'react-native-unistyles';
 import type { DotDispatchModelsPolicy } from '@slopus/happy-wire';
 import { useFocusEffect } from '@react-navigation/native';
 import { automationApprovalApi } from '@/auth/automationApproval';
-import { collectMachineCatalog, dispatchMachineChoices, readMachineGrants } from '@/sync/dotDispatchMachines';
+import { collectMachineCatalog, dispatchMachineChoices, machineGrantFailure, readMachineGrants } from '@/sync/dotDispatchMachines';
 import type { Machine } from '@/sync/storageTypes';
 import { useAuth } from '@/auth/AuthContext';
 import { ItemList } from '@/components/ItemList';
@@ -119,14 +119,14 @@ function Editor({ server, token, machineID, account, api, machine, editing, targ
     const { theme } = useUnistyles();
     const machineId = account ? undefined : machineID;
     const { value, reload, acceptSaved } = useDotDispatchModelsPolicy(server, token, machineId);
-    const [loaded, setLoaded] = React.useState<{ targets: DispatchTarget[]; grants: AuthorizedDispatchCatalog[] | null }>();
+    const [loaded, setLoaded] = React.useState<{ targets: DispatchTarget[]; grants: AuthorizedDispatchCatalog[] | null; error?: string }>();
     const live = targets && loaded?.targets === targets ? loaded.grants : undefined;
     React.useEffect(() => {
         if (!targets) return;
         let active = true;
-        readMachineGrants(api, targets, machineID).then(
+        readMachineGrants(api, targets, machineID, () => active).then(
             grants => { if (active) setLoaded({ targets, grants }); },
-            () => { if (active) setLoaded({ targets, grants: null }); },
+            error => { if (active) setLoaded({ targets, grants: null, error: machineGrantFailure(error) }); },
         );
         return () => { active = false; };
     }, [api, machineID, targets]);
@@ -162,8 +162,14 @@ function Editor({ server, token, machineID, account, api, machine, editing, targ
         setSaving(true);
         setStatus('');
         try {
-            const current = await readTargets(api).then(rows => readMachineGrants(api, rows, machineID)).catch(() => null);
-            if (!current || JSON.stringify(current) !== JSON.stringify(live)) {
+            let current: AuthorizedDispatchCatalog[];
+            try {
+                current = await readMachineGrants(api, await readTargets(api), machineID);
+            } catch (error) {
+                setLoaded({ targets, grants: null, error: machineGrantFailure(error) });
+                return;
+            }
+            if (JSON.stringify(current) !== JSON.stringify(live)) {
                 setLoaded({ targets, grants: current });
                 setStatus('可用选项已变化，请核对后再保存。');
                 return;
@@ -196,7 +202,7 @@ function Editor({ server, token, machineID, account, api, machine, editing, targ
 
     if (!targets) return null;
     if (live === null) return <Card>
-        <Text style={[styles.body, { color: theme.colors.textSecondary }]}>无法核实这台机器的全部授权，请检查连接和在线状态。</Text>
+        <Text style={[styles.body, { color: theme.colors.textSecondary }]}>{loaded?.error ?? machineGrantFailure(null)}</Text>
         <Pressable accessibilityRole="button" onPress={retry} style={styles.action}><Text style={[styles.actionText, { color: theme.colors.textLink }]}>重试</Text></Pressable>
     </Card>;
     if (value === null) return <Card>

@@ -199,14 +199,14 @@ export class ScopedWorker {
         }, { machineID: registration.machineID, upgradeImplicitProjectDefault: registration.projectConcurrency === undefined });
         this.processProofs = processProofs ?? new SessionProcessProofs(join(this.queue.directory, 'session-process-proofs'), registration.machineID);
         const run = (t: QueueTask, command: Record<string, unknown>, launch?: TaskLaunch,
-            observeContext?: TaskObserveContext) => {
+            observeContext?: TaskObserveContext, readSignal?: AbortSignal) => {
             const deadline = this.now() + 60000;
             // A revoked bearer cannot start or resume work. A previously dispatched
             // send can still be observed by its signed queue owner, by original ID.
             const observe = t.dispatched && (launch === 'observe' || command.method === 'requests.get')
                 ? { requestID: t.requestID, sessionID: t.sessionID, deadline } : undefined;
             return this.run({ id: t.id, workerID: registration.id, grantID: t.grantID,
-                command, deadline }, () => this.currentGrant(t, observe), true, launch, observeContext, t);
+                command, deadline }, () => this.currentGrant(t, observe), true, launch, observeContext, t, undefined, readSignal);
         };
         this.scheduler = new TaskScheduler(this.queue, {
             stopped: async t => {
@@ -236,10 +236,11 @@ export class ScopedWorker {
                 const grant = await this.currentGrant(t);
                 TurnSteering.consolidateLegacyOverlaps(this.queue, grant.clientID, t);
             },
-            observe: async t => {
-                if (!t.legacy) return this.observeTask(t, run);
+            observe: async (t, signal) => {
+                if (!t.legacy) return this.observeTask(t, (task, command, launch, ctx) =>
+                    run(task, command, launch, ctx, signal));
                 const session = this.transport.localSessions?.().find(s => s.id === t.sessionID);
-                const observed = await this.observeLegacy(t.sessionID, { session, checkProcess: (state, verified) => {
+                const observed = await this.observeLegacy(t.sessionID, { session, signal, checkProcess: (state, verified) => {
                     if (state === 'unknown' && !verified) this.queue.restoreLegacyExclusion(t);
                 } });
                 const metaPid = (observed.sourceSession.metadata as any)?.hostPid;
@@ -270,10 +271,11 @@ export class ScopedWorker {
             },
         }, registration.id);
     }
-    private async localSession(sessionID: string) {
+    private async localSession(sessionID: string, signal?: AbortSignal) {
         let cursor: string | undefined;
         do {
-            const page = await this.transport.sessions(cursor);
+            signal?.throwIfAborted();
+            const page = await this.transport.sessions(cursor, undefined, signal);
             const session = page.sessions.find(s => s.id === sessionID && (s.metadata as any)?.machineId === this.registration.machineID);
             if (session) return session;
             if (page.nextCursor === cursor) throw new ApiError('INVALID_CURSOR');
@@ -321,10 +323,11 @@ export class ScopedWorker {
     }
     private async observeLegacy(sessionID: string, options: {
         session?: TransportSession;
+        signal?: AbortSignal;
         discovery?: boolean;
         checkProcess?: (state: string, verified: boolean) => void;
     }): Promise<Observation & { sourceSession: { id: string; metadata: unknown; daemonProcessID?: number } }> {
-        const session = options.session ?? await this.localSession(sessionID), machine = (await this.transport.machines()).find(m => m.id === this.registration.machineID);
+        const session = options.session ?? await this.localSession(sessionID, options.signal), machine = (await this.transport.machines()).find(m => m.id === this.registration.machineID);
         if (!machine) throw new ApiError('MACHINE_UNAVAILABLE', 503);
         // On Windows a recovered process check synchronously queries the OS.
         // Discovery only needs it if the message scan finds work to adopt.
@@ -343,7 +346,8 @@ export class ScopedWorker {
         const cached = previous?.binding === binding && !(session.seq < previous.sessionSeq) ? previous : undefined;
         let { cursor = 0, turnID, outcome, lastInput = 0, lastTurn = 0, lastTurnActivitySeq = 0 } = cached ?? {};
         for (let n = 0; n < 10000; n++) {
-            const page = await this.transport.messages(session, cursor, 100);
+            options.signal?.throwIfAborted();
+            const page = await this.transport.messages(session, cursor, 100, options.signal);
             for (const raw of page.messages) {
                 const m = projectMessage(raw);
                 if (raw.localId?.startsWith('automation:')) lastInput = raw.seq;
@@ -1493,20 +1497,23 @@ export class ScopedWorker {
     }
 
     async execute(job: Job): Promise<unknown> { return this.run(job, () => this.authorize(job.id)); }
-    private async queueReview(task: QueueTask) {
-        const proof = await this.scheduler.reviewEvidence(task);
+    private async queueReview(task: QueueTask, signal?: AbortSignal) {
+        const proof = await this.scheduler.reviewEvidence(task, signal);
         const token = hash(canonicalBody([task.fingerprint, task.cursor, task.reason, proof ?? null]));
         return { token, ...(proof && { turnID: proof.turnID, seq: proof.seq, state: proof.state }) };
     }
     private async run(job: Job, authorize: () => Promise<Connection>, internal = false,
         launch?: TaskLaunch, observeContext?: TaskObserveContext, target?: QueueTask,
-        closeout?: { workspace: Workspace; signal: AbortSignal }): Promise<any> {
+        closeout?: { workspace: Workspace; signal: AbortSignal }, readSignal?: AbortSignal): Promise<any> {
         const asserted = await authorize();
         const remoteRef = job.command.method === 'projects.remote-ref';
         const method = remoteRef ? 'tasks.create' : job.command.method as Connection['methods'][number];
         const historyOnly = !internal && ['sessions.status', 'sessions.logs', 'sessions.result', 'requests.get'].includes(method);
-        const signal = closeout?.signal ?? (historyOnly && method !== 'requests.get'
-            ? AbortSignal.timeout(Math.max(1, Math.min(15_000, job.deadline - this.now()))) : undefined);
+        // Bound historical reads, leaving time to authorize and report before the deadline.
+        const readBudget = (limit: number, share: number) =>
+            AbortSignal.timeout(Math.max(1, Math.min(limit, Math.floor((job.deadline - this.now()) * share))));
+        const signal = readSignal ?? closeout?.signal ?? (historyOnly
+            ? readBudget(15_000, method === 'requests.get' ? 0.9 : 1) : undefined);
         // Reuse a snapshot within one read, then revalidate before returning it.
         // Writes revalidate immediately before queue admission, Git preparation, send, create and cancel.
         const check = async (fresh = false, verifyPaths = !historyOnly) => {
@@ -1552,7 +1559,7 @@ export class ScopedWorker {
                 await check(true);
                 if (job.deadline < this.now()) throw new ApiError('JOB_UNAVAILABLE', 403);
             }, async id => {
-                const session = owned?.id === id ? owned : await this.localSession(id);
+                const session = owned?.id === id ? owned : await this.localSession(id, signal);
                 const path = obj(session.metadata).path;
                 if (!projects.some(p => p.directory === path) && !this.queue.workspaces(live.id).some(w =>
                     w.sessionID === id && w.cwd === path && projects.some(p => p.id === w.projectID && p.directory === w.root)))
@@ -1580,12 +1587,14 @@ export class ScopedWorker {
             && Object.keys(job.command).every(key => ['version', 'method', 'requestID'].includes(key))) {
             const task = this.queue.taskByRequest(live.id, job.command.requestID);
             if (task) {
-                const supplement = await steering().lookup(job.command.requestID);
+                const supplement = await steering().lookup(job.command.requestID, signal);
+                // Optional evidence must not hold a known receipt for an entire poll cycle.
+                const evidenceSignal = readBudget(4000, 0.7);
                 let review;
                 let manualContinuation;
                 if (!supplement && manualReview(task) && live.methods.includes('sessions.status')) {
                     try {
-                        const proof = await this.queueReview(task);
+                        const proof = await this.queueReview(task, evidenceSignal);
                         review = { ...proof, canCancel: live.methods.includes('sessions.cancel'),
                             canResume: !!proof.turnID && live.methods.includes('sessions.send') };
                     } catch (error) {
@@ -1598,7 +1607,7 @@ export class ScopedWorker {
                             && other.sessionID === task.sessionID && !other.legacy
                             && (manualReview(other) || other.order > task.order && (other.dispatched || !terminalTask(other))));
                         if (!hasCompetingTask) {
-                            const session = await this.localSession(task.sessionID);
+                            const session = await this.localSession(task.sessionID, evidenceSignal);
                             const path = obj(session.metadata).path;
                             const authorizedSession = projects.some(p => p.directory === path)
                                 || this.queue.workspaces(live.id).some(w => w.sessionID === task.sessionID && w.cwd === path
@@ -1606,7 +1615,10 @@ export class ScopedWorker {
                             if (authorizedSession) {
                                 manualContinuation = await readManualContinuationAfter(
                                     task.cursor, task.turnID, oldEndStateForTask(task), task.requestID,
-                                    (cursor, limit) => this.transport.messages(session, cursor, limit),
+                                    (cursor, limit) => {
+                                        evidenceSignal.throwIfAborted();
+                                        return this.transport.messages(session, cursor, limit, evidenceSignal);
+                                    },
                                 );
                             }
                         }
@@ -1622,7 +1634,7 @@ export class ScopedWorker {
                     ...(manualContinuation && { manualContinuation }),
                 } };
             }
-            const supplement = await steering().lookup(job.command.requestID);
+            const supplement = await steering().lookup(job.command.requestID, signal);
             if (supplement) { await check(true); return { version: 1, ok: true, data: supplement }; }
             const cancellation = this.queue.cancellation(live.id, job.command.requestID);
             if (cancellation?.targeted) {

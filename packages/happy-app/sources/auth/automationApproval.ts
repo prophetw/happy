@@ -91,8 +91,8 @@ export function parseAutomationQR(value: string) {
 export function automationApprovalApi(relayUrl: string, getOwnerAuthorization: () => string, request: typeof fetch = fetch) {
     const origin = new URL(relayUrl).origin, base = `${origin}/happy-control/v1`;
     if (new URL(origin).protocol !== 'https:' && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin)) throw new Error('HTTPS required');
-    async function call(route: string, method = 'GET', body?: unknown) {
-        const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 10000);
+    async function call(route: string, method = 'GET', body?: unknown, timeoutMs = 10000) {
+        const controller = new AbortController(), timer = setTimeout(() => controller.abort(), timeoutMs);
         try {
         const response = await request(base + route, { method, credentials: 'omit', redirect: 'error', signal: controller.signal,
             headers: { Authorization: getOwnerAuthorization(), Origin: origin, ...(body ? { 'Content-Type': 'application/json' } : {}) },
@@ -101,6 +101,7 @@ export function automationApprovalApi(relayUrl: string, getOwnerAuthorization: (
         if (!response.ok || result.ok !== true) throw new Error(typeof result.error?.code === 'string' && /^[A-Z_]+$/.test(result.error.code) ? result.error.code : 'AUTOMATION_UNAVAILABLE');
         return result.data;
         } catch (error) {
+            if (controller.signal.aborted && route.includes('/dispatch-catalog?')) throw new Error('CATALOG_TIMEOUT');
             if (error instanceof Error && /^[A-Z_]{1,64}$/.test(error.message)) throw error;
             throw new Error('AUTOMATION_UNAVAILABLE');
         } finally { clearTimeout(timer); }
@@ -110,7 +111,7 @@ export function automationApprovalApi(relayUrl: string, getOwnerAuthorization: (
         compatibility: async () => { const value = await call('/compatibility'); if (value.protocol !== 1 || value.approval !== 1 || value.worker !== 1) throw new Error('AUTOMATION_UPGRADE_REQUIRED'); return value; },
         dispatchTargets: (): Promise<unknown> => call('/dispatch-targets'),
         dispatchCatalog: (connectionID: string, machineID: string): Promise<unknown> =>
-            call(`${path(connectionID)}/dispatch-catalog?machineID=${encodeURIComponent(machineID)}`),
+            call(`${path(connectionID)}/dispatch-catalog?machineID=${encodeURIComponent(machineID)}`, 'GET', undefined, 18000),
         list: () => call('/connections') as Promise<AutomationConsent[]>,
         consent: async (id: string): Promise<AutomationConsent> => { const value = await call(`${path(id)}/consent`); consentProjects(value); return value; },
         approve: async (consent: AutomationConsent) => {

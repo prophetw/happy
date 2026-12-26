@@ -118,7 +118,7 @@ export class TurnSteering {
         return undefined;
     }
 
-    async lookup(requestID: string) {
+    async lookup(requestID: string, signal?: AbortSignal) {
         const entry = this.journal.get(requestID);
         if (!entry) return;
         if (entry.machineID !== this.grant.machineID || entry.authorization !== this.authorization) throw new ApiError('SCOPE_DENIED', 403);
@@ -130,7 +130,8 @@ export class TurnSteering {
                 const session = await this.session(entry.sessionID);
                 let cursor = entry.cursor!;
                 for (let i = 0; i < 100; i++) {
-                    const page = await this.transport.messages(session, cursor, 100);
+                    signal?.throwIfAborted();
+                    const page = await this.transport.messages(session, cursor, 100, signal);
                     if (page.messages.some(row => row.localId === 'automation:' + link.localID && obj(row.content).role === 'user'))
                         return this.save(entry,'delivered','continuation_submitted');
                     if (!page.hasMore || !page.messages.length) break;
