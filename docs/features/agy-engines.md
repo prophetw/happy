@@ -5,7 +5,7 @@ Happy selects an Antigravity engine when starting a session. All engines use the
 | Engine | Directory | Default | Process model |
 |--------|-----------|---------|---------------|
 | `stream-json` | `packages/happy-cli/src/agyStream/` | Compatibility path | One persistent `agy --output-format stream-json` process per session; NDJSON events mapped to Happy envelopes |
-| `acp` | `packages/happy-cli/src/agyStream/AgyAcpBackend.ts` | Fresh ordinary launches on AGY 1.5.27 | Persistent `agy acp` stdio JSON-RPC session with native approvals and image blocks |
+| `acp` | `packages/happy-cli/src/agyStream/AgyAcpBackend.ts` | Fresh launches on AGY 1.5.27 and new automation executions on 1.6.4 | Persistent `agy acp` stdio JSON-RPC session with native approvals and image blocks |
 | `sdk` | `packages/happy-cli/src/agyStream/` (`AgySdkBackend`) | no | Python SDK bridge (`bridge/server.py`); only when a Gemini API key is configured |
 | `legacy` | `packages/happy-cli/src/agy/` | no | One `agy --print` process per turn; conversation id recovered from agy's on-disk cache |
 
@@ -25,7 +25,8 @@ Resolution order (first valid value wins):
 3. `agyEngine` field in `~/.happy/settings.json`
 4. Fresh `default`, `acceptEdits`, `auto`, `plan`, `yolo` and
    `bypassPermissions` sessions without a Gemini or Google API key use ACP
-   on the tested CLI version (1.5.27). Other versions route fresh `yolo` and
+   on 1.5.27. New automation executions also use ACP on 1.6.4.
+   Outside those cases Happy routes fresh `yolo` and
    `bypassPermissions` launches to stream-json. API-key sessions retain the
    SDK selection. A new session that requires approvals fails closed when
    the configuration would select stream-json.
@@ -86,6 +87,23 @@ for tested behavior. A failed ACP launch surfaces the startup error. An
 interrupted connection leaves the input unconfirmed and terminates the
 runner without resubmitting it. There is no fixed one-hour turn deadline.
 
+### Dot execution tasks
+
+New execution sessions advertise `dotSteerVersion: 1` when the ACP handshake
+confirms AGY 1.6.4 and session loading. A wake retains the original opt-in and
+checks the new process again. Hosted Dot chat and historical sessions keep
+their existing behavior.
+
+The session RPC binds a supplement to the original input and Happy turn.
+Each accepted supplement starts a `session/prompt` on the same ACP session.
+Earlier prompts can end while their tools or text are still streaming.
+Happy keeps one tool and approval lifecycle, separates native text messages,
+and uses the last valid prompt's result once all outstanding replies settle.
+A handoff during an active tool confirms delivery. During text generation
+the receipt can stay pending until the new prompt responds. Check the final
+answer for actual adoption. An uncertain receipt is queried with the same
+request ID without resubmitting the text.
+
 ## Turn results and usage
 
 Happy settles ACP turns from the prompt response and stream-json turns from
@@ -124,7 +142,7 @@ selection within the original engine.
 
 - Select the persistent engine for a new full-access session with
   `happy agy --engine stream-json --permission-mode bypassPermissions`.
-  AGY versions outside the automatically verified ACP version still route
+  AGY versions outside the automatically verified ACP versions still route
   explicit full-access launches through stream-json by default. Setting
   `HAPPY_AGY_ENGINE=stream-json` also selects this fallback. Existing
   sessions resume in their saved engines.

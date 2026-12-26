@@ -36,6 +36,7 @@ import { createSessionMetadata } from '@/utils/createSessionMetadata';
 import { setupOfflineReconnection } from '@/utils/setupOfflineReconnection';
 import { notifyDaemonSessionStarted } from '@/daemon/controlClient';
 import { decodeBase64, encodeBase64 } from '@/api/encryption';
+import { createDotSteerHandler } from '@/api/dotSteer';
 import { registerKillSessionHandler } from '@/claude/registerKillSessionHandler';
 import {
   activateManualWakePresence,
@@ -374,27 +375,43 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
     },
   });
 
+  // Historical ACP sessions did not opt in. A wake must preserve the original
+  // binding as well as re-checking the new native process's capabilities.
+  const steerEligible = metadata.automationTask && (reconnecting
+    ? process.env.HAPPY_AGY_DOT_STEER_VERSION === '1' : !initialConversationId);
+  let steerRegistered = false;
   const publishAcpConfig = async () => {
     if (!acpBackend) return;
+    const dotSteerVersion = steerEligible && acpBackend.supportsSteering ? 1 as const : undefined;
+    if (dotSteerVersion && !steerRegistered) {
+      session.rpcHandlerManager.registerHandler('dot-steer', createDotSteerHandler({
+        get sessionId() { return session.sessionId; },
+        hasInput: (seq, id) => session.hasInput(seq, id),
+      }, input => acpBackend.steer(input)));
+      steerRegistered = true;
+    }
     const id = acpBackend.getConversationId() ?? undefined;
     const config = acpBackend.config;
     const patch = {
       ...mergeAcpSessionConfigIntoMetadata({}, config),
       dangerouslySkipPermissions: bypassesAgyApprovals(permissionMode),
+      dotSteerVersion,
     };
     if (config.configOptions && !patch.thoughtLevels) patch.thoughtLevels = [];
     const modelName = patch.models?.find(model => model.code === patch.currentModelCode)?.value;
     displayedModel = modelName ?? patch.currentModelCode ?? displayedModel;
-    Object.assign(metadata, patch, { agyAcpSessionId: id, agyAcpPermissionMode: permissionMode });
     const prior = session.getMetadata();
-    if (prior?.agyAcpSessionId === id && prior?.agyAcpPermissionMode === permissionMode
+    const unchanged = prior?.agyAcpSessionId === id && prior?.agyAcpPermissionMode === permissionMode
+      && prior?.dotSteerVersion === dotSteerVersion
       && prior?.dangerouslySkipPermissions === patch.dangerouslySkipPermissions
       && prior?.currentModelCode === patch.currentModelCode
       && prior?.currentThoughtLevelCode === patch.currentThoughtLevelCode
       && prior?.currentOperatingModeCode === patch.currentOperatingModeCode
       && JSON.stringify(prior?.models) === JSON.stringify(patch.models)
       && JSON.stringify(prior?.operatingModes) === JSON.stringify(patch.operatingModes)
-      && JSON.stringify(prior?.thoughtLevels) === JSON.stringify(patch.thoughtLevels)) return;
+      && JSON.stringify(prior?.thoughtLevels) === JSON.stringify(patch.thoughtLevels);
+    Object.assign(metadata, patch, { agyAcpSessionId: id, agyAcpPermissionMode: permissionMode });
+    if (unchanged) return;
     await session.updateMetadata(current => ({
       ...mergeAcpSessionConfigIntoMetadata(current, config), ...patch,
       agyEngine: 'acp', agyAcpSessionId: id, agyAcpPermissionMode: permissionMode,
@@ -1079,9 +1096,11 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
       }
 
       if (abortCountAtTurnStart !== abortCount) continue;
-      sendEnvelopes(sessionManager.startTurn());
+      const start = sessionManager.startTurn();
+      const turnID = start[0]?.turn;
+      sendEnvelopes(start);
       tokenSpeed.startTurn();
-      if (backend instanceof AgyBackend) {
+      if (backend instanceof AgyBackend || acpBackend && steerEligible) {
         progress = new AgyTurnProgress(text => sendEnvelopes(sessionManager.service(text)));
       }
       try {
@@ -1108,7 +1127,8 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
             session.markUserMessageDelivered(batch.seq);
           };
           if (acpBackend) {
-            await acpBackend.sendTurn(promptToSend, agyImages, deliverInput);
+            const target = steerEligible && batch.seq !== undefined && turnID ? { seq: batch.seq, turnID } : undefined;
+            await acpBackend.sendTurn(promptToSend, agyImages, deliverInput, target);
           } else if (backend instanceof AgyBackend) {
             const input = sentCommandGuidance ? promptToSend : wslCommandGuidance(promptToSend);
             await backend.sendPrompt(process.cwd(), input, () => {

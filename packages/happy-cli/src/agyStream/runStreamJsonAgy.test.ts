@@ -2,13 +2,15 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import * as taskSleep from '@/daemon/taskIdleSleep';
 import * as taskSleepProcesses from '@/codex/taskSleepProcesses';
 import fs from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentMessage } from '@/agent/core';
 import type { AgyStatusLineQuota } from './statusLine';
 
 const mocks = vi.hoisted(() => {
-  const metadata = { path: '/work/project', flavor: 'agy', summary: { text: 'AGY task', updatedAt: 1 } };
+  const metadata = { path: '/work/project', flavor: 'agy', summary: { text: 'AGY task', updatedAt: 1 }, automationTask: false };
   const rpcHandlers = new Map<string, (value?: any) => Promise<any>>();
   const listeners = new Set<(message: AgentMessage) => void>();
   const makeSession = (sessionId: string) => {
@@ -16,6 +18,7 @@ const mocks = vi.hoisted(() => {
     let agentState: any = { requests: {}, completedRequests: {} };
     return {
       sessionId,
+      hasInput: (seq: number, id: string) => seq === 7 && id === 'input-7',
       getMetadata: vi.fn(() => currentMetadata),
       suppressNextArchiveSignal: vi.fn(),
       skipExistingMessages: vi.fn(),
@@ -103,6 +106,7 @@ vi.mock('./usage', () => ({
 }));
 vi.mock('./statusLine', () => ({ AgyQuotaStore: { getInstance: () => mocks.quota } }));
 vi.mock('./imageInput', () => ({
+  detectSupportedImageType: () => 'image/png',
   prepareAgyImageAttachments: mocks.prepareImages,
   formatAgyPromptWithAttachments: vi.fn((text: string) => text),
 }));
@@ -188,6 +192,51 @@ describe('AGY session push notifications', () => {
     running = runStreamJsonAgy({ credentials: {} as any, forceEngine });
     await vi.waitFor(() => expect(session.sendSessionEvent).toHaveBeenCalledWith({ type: 'ready' }));
   }
+
+  it.skipIf(process.platform === 'win32')('steers twice through the registered RPC within one AGY execution turn', async () => {
+    vi.mocked(fs.existsSync).mockRestore();
+    const dir = fs.mkdtempSync(join(tmpdir(), 'happy-agy-run-'));
+    const peer = join(dir, 'agy');
+    fs.writeFileSync(peer, '#!' + process.execPath + '\n' + fs.readFileSync(new URL('./fixtures/agy-acp-peer.cjs', import.meta.url), 'utf8'), { mode: 0o700 });
+    vi.stubEnv('HAPPY_AGY_PATH', peer);
+    vi.stubEnv('AGY_TEST_VERSION', '1.6.4');
+    vi.stubEnv('AGY_TEST_JOURNAL', join(dir, 'peer.jsonl'));
+    mocks.metadata.automationTask = true;
+    try {
+      running = runStreamJsonAgy({ credentials: {} as any, forceEngine: 'acp' });
+      await vi.waitFor(() => expect(session.sendSessionEvent).toHaveBeenCalledWith({ type: 'ready' }), { timeout: 4000 });
+      expect(session.getMetadata()).toMatchObject({ dotSteerVersion: 1 });
+      const rpc = mocks.rpcHandlers.get('dot-steer')!;
+      const events = (type: string) => session.sendSessionProtocolMessage.mock.calls.map(([e]) => e).filter(e => e.ev.t === type);
+      await session.onUserMessage.mock.calls[0][0]({ content: { text: 'handoff' }, meta: {}, seq: 7 });
+      await vi.waitFor(() => expect(events('tool-call-start')).toHaveLength(1));
+      const turnID = events('turn-start')[0].turn;
+      const input = { version: 1, operation: 'steer', sessionID: session.sessionId, messageID: 'input-7',
+        seq: 7, turnID, requestID: 'one', text: 'first' };
+      expect(await rpc({ ...input, requestID: 'wrong', turnID: 'old' })).toMatchObject({ reason: 'steer_target_changed' });
+      expect(await rpc({ ...input, requestID: 'stale', messageID: 'other' })).toMatchObject({ reason: 'steer_target_changed' });
+      expect(await rpc(input)).toMatchObject({ state: 'delivered' });
+      expect(await rpc(input)).toMatchObject({ state: 'delivered' });
+      expect(turnStatuses()).toEqual([]);
+      expect(await rpc({ ...input, requestID: 'two', text: 'second' })).toMatchObject({ state: 'delivered' });
+      await vi.waitFor(() => expect(turnStatuses()).toHaveLength(1));
+      expect(events('turn-start')).toHaveLength(1);
+      expect(events('turn-end')[0].turn).toBe(turnID);
+      expect(events('tool-call-start')).toHaveLength(1);
+      expect(events('tool-call-end')).toHaveLength(1);
+      expect(events('text').map(e => [e.turn, e.ev.textOffset, e.ev.text])).toEqual([
+        [turnID, 0, 'earlier'], [turnID, 7, ' late'], [turnID, 0, 'combined'],
+      ]);
+      expect(session.markUserMessageDelivered).toHaveBeenCalledExactlyOnceWith(7);
+      expect(await rpc({ ...input, requestID: 'late' })).toMatchObject({ reason: 'steer_target_changed' });
+      expect(await rpc({ ...input, operation: 'receipt' })).toMatchObject({ state: 'delivered' });
+      expect(fs.readFileSync(join(dir, 'peer.jsonl'), 'utf8').match(/session\/prompt/g)).toHaveLength(3);
+    } finally {
+      mocks.metadata.automationTask = false;
+      vi.unstubAllEnvs();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
   it.skipIf(process.platform !== 'linux').each(['eof', 'ignore-term', 'unconfirmed'])(
     'bounds AGY sleep disposal with a real child (%s)', async mode => {

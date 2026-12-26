@@ -25,7 +25,7 @@ export type ToolCallId = string;
  * These messages are forwarded to the Happy server and mobile app.
  */
 export type AgentMessage =
-  | { type: 'model-output'; textDelta?: string; fullText?: string }
+  | { type: 'model-output'; textDelta?: string; fullText?: string; messageId?: string }
   | { type: 'status'; status: 'starting' | 'running' | 'idle' | 'stopped' | 'error' | 'partial'; detail?: string }
   | { type: 'tool-call'; toolName: string; args: Record<string, unknown>; callId: ToolCallId; alreadyFinished?: boolean }
   | ToolCallUpdateMessage

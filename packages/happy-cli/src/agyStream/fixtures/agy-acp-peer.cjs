@@ -21,7 +21,8 @@ const config = () => ({
     options: options.map(([value, name]) => ({ value, name })),
   })),
 });
-const record = entry => appendFileSync('peer.jsonl', JSON.stringify(entry) + '\n');
+const record = entry => appendFileSync(process.env.AGY_TEST_JOURNAL || 'peer.jsonl', JSON.stringify(entry) + '\n');
+const version = process.env.AGY_TEST_VERSION || '1.5.27';
 
 if (process.argv[2] === 'acp' && process.argv[3] === '--help') {
   console.log('Usage: agy acp [flags]');
@@ -34,7 +35,7 @@ if (args[0] === 'conversations') {
   process.exit(0);
 }
 if (args[0] === '--version') {
-  console.log('1.5.27');
+  console.log(version);
   process.exit(0);
 }
 if (args[0] === 'models') {
@@ -77,7 +78,8 @@ frames.on('line', line => {
   switch (method) {
     case 'initialize':
       if (bypass) record({ args });
-      reply(id, { protocolVersion: 1, agentCapabilities: { loadSession: true, promptCapabilities: { image: true } } });
+      reply(id, { protocolVersion: 1, agentInfo: { name: 'AGY fixture', version },
+        agentCapabilities: { loadSession: true, promptCapabilities: { image: true } } });
       break;
     case 'session/new':
       record({ method });
@@ -99,6 +101,29 @@ frames.on('line', line => {
       break;
     case 'session/prompt':
       record({ method, types: params.prompt.map(block => block.type), text: params.prompt[0]?.text });
+      if (params.prompt[0]?.text === 'handoff') {
+        active = { id, count: 0 };
+        update({ sessionUpdate: 'tool_call', toolCallId: 'only-tool', title: 'Test', kind: 'execute', status: 'in_progress' });
+        break;
+      }
+      if (active?.count !== undefined) {
+        if (params.prompt[0].text.endsWith('reject')) {
+          send({ id, error: { code: -32602, message: 'Rejected' } });
+          break;
+        }
+        if (params.prompt[0].text.endsWith('disconnect')) process.exit(0);
+        reply(active.id, { stopReason: 'end_turn' });
+        active.id = id;
+        if (++active.count === 2) {
+          update({ sessionUpdate: 'tool_call_update', toolCallId: 'only-tool', status: 'completed' });
+          for (const [messageId, text] of [['step-1', 'earlier'], ['step-1', ' late'], ['step-4', 'combined']]) {
+            update({ sessionUpdate: 'agent_message_chunk', messageId, content: { type: 'text', text } });
+          }
+          reply(id, { stopReason: 'end_turn' });
+          active = undefined;
+        }
+        break;
+      }
       active = { id, text: params.prompt[0]?.text };
       const chunk = text => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
       const status = active.text;

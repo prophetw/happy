@@ -8,6 +8,7 @@ import { extractConfigOptionsFromPayload, flattenConfigSelectOptions, type AcpSe
 import type { AgentMessageHandler } from '@/agent/core/AgentBackend';
 import { DefaultTransport } from '@/agent/transport';
 import type { PermissionMode } from '@/api/types';
+import type { DotSteerRequest, SteerOutcome } from '@/api/dotSteer';
 import { sanitizeSessionEnvironment } from '@/daemon/sessionEnvironment';
 import type { PendingAttachment } from '@/utils/MessageQueue2';
 import { hasSavedAgyConversation } from './AgyBackend';
@@ -15,27 +16,42 @@ import { resolveAgyBin } from './constants';
 import { detectSupportedImageType } from './imageInput';
 import { bypassesAgyApprovals, nativeAgyPermissionMode } from './permissionModes';
 import { AgyTurnCancelledError, AgyTurnError, AgyTurnUnconfirmedError } from './types';
+import { AgyPromptTurn, isAgyRpcError } from './AgyPromptTurn';
 
 class AgyAcpTransport extends DefaultTransport {
   turnEndOnPromptResponse(): boolean { return true; }
+
+  // The installed ACP schema strips AGY's messageId extension. Preserve it
+  // through the standard _meta field so late text stays with its own stream.
+  filterStdoutLine(line: string): string | null {
+    const filtered = super.filterStdoutLine(line);
+    if (!filtered?.includes('"messageId"')) return filtered;
+    const frame = JSON.parse(filtered);
+    const update = frame.params?.update;
+    if (frame.method !== 'session/update' || update?.sessionUpdate !== 'agent_message_chunk'
+      || typeof update.messageId !== 'string') return filtered;
+    update._meta = { ...update._meta, 'happy/messageId': update.messageId };
+    return JSON.stringify(frame);
+  }
 }
 
 // AGY 1.5.27 sent this exact standalone chunk before end_turn. Keep the
 // original frame boundary; matching flattened text could catch quoted errors.
 const terminalWarning = '\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n';
 
-type LiveTurn = { output: boolean; warning?: string };
+type LiveTurn = { output: boolean; warning?: string; prompts?: AgyPromptTurn };
 
 const cancelGraceMs = 3000;
 const bypassFlag = '--dangerously-skip-permissions';
+const steeringVersion = '1.6.4';
 // Only versions with an integrated approval and resume acceptance run are
 // eligible for automatic routing. Explicit ACP still probes the subcommand.
-export async function supportsDefaultAgyAcp(cwd: string): Promise<boolean> {
+export async function supportsDefaultAgyAcp(cwd: string, automation = false): Promise<boolean> {
   try {
     const { stdout } = await promisify(execFile)(resolveAgyBin(), ['--version'], {
       cwd, env: sanitizeSessionEnvironment(), timeout: 5000, maxBuffer: 64 * 1024,
     });
-    return stdout.trim() === '1.5.27';
+    return stdout.trim() === '1.5.27' || (automation && stdout.trim() === steeringVersion);
   } catch {
     return false;
   }
@@ -62,6 +78,7 @@ export class AgyAcpBackend {
   private backend?: AcpBackend;
   private processBypassesApprovals = false;
   private active?: Promise<PromptResponse>;
+  private supportsHandoff = false;
   private unconfirmed = false;
   private liveTurn?: LiveTurn;
   private id?: string;
@@ -82,6 +99,11 @@ export class AgyAcpBackend {
   onMessage(handler: AgentMessageHandler): void { this.listeners.add(handler); }
   offMessage(handler: AgentMessageHandler): void { this.listeners.delete(handler); }
   getConversationId(): string | null { return this.id ?? null; }
+  get supportsSteering(): boolean { return this.supportsHandoff; }
+
+  steer(input: DotSteerRequest): Promise<SteerOutcome> {
+    return this.liveTurn?.prompts?.steer(input) ?? Promise.resolve('steer_target_changed');
+  }
   get config(): AcpSessionConfigSnapshot {
     // AGY versions can use the category name as the option ID and omit the
     // category. Publish the same selectors we use to apply the configuration.
@@ -227,6 +249,7 @@ export class AgyAcpBackend {
       });
       try {
         const started = await backend.startSession();
+        this.supportsHandoff = started.agentVersion === steeringVersion && started.supportsResume;
         this.id = started.providerSessionId;
         const effort = this.selector('thought_level');
         this.defaultEffort = effort?.type === 'select' ? effort.currentValue : undefined;
@@ -258,7 +281,8 @@ export class AgyAcpBackend {
     this.appliedPermissionMode = permissionMode;
   }
 
-  async sendTurn(text: string, attachments: readonly PendingAttachment[], markDelivered: () => void): Promise<void> {
+  async sendTurn(text: string, attachments: readonly PendingAttachment[], markDelivered: () => void,
+    target?: { seq: number; turnID: string }): Promise<void> {
     const backend = this.backend;
     if (!backend || !this.id || this.active || this.unconfirmed
       || this.appliedPermissionMode !== this.permissionMode) {
@@ -277,7 +301,10 @@ export class AgyAcpBackend {
     markDelivered();
     const turn: LiveTurn = { output: false };
     this.liveTurn = turn;
-    const active = backend.sendPromptContent(prompt);
+    const active = target && this.supportsHandoff ? backend.runPromptTurn(send => {
+      turn.prompts = new AgyPromptTurn(target, send, () => backend.hasActiveTools());
+      return turn.prompts.start(prompt);
+    }) : backend.sendPromptContent(prompt);
     this.active = active;
     let result: PromptResponse;
     try {
@@ -285,12 +312,11 @@ export class AgyAcpBackend {
     } catch (error) {
       // The installed ACP SDK rejects a matching JSON-RPC error response
       // with the plain error object. Transport and process errors are Error instances.
-      if (!this.unconfirmed && error && typeof error === 'object' && !(error instanceof Error)
-        && 'code' in error && typeof error.code === 'number' && 'message' in error && typeof error.message === 'string') {
+      if (!this.unconfirmed && isAgyRpcError(error)) {
         const data = 'data' in error && error.data && typeof error.data === 'object' && !Array.isArray(error.data)
           ? error.data as Record<string, unknown> : {};
         const envelope = JSON.stringify({ code: error.code, message: error.message,
-          ...(typeof (error as unknown as { statusCode?: unknown }).statusCode === 'number' ? { statusCode: (error as unknown as { statusCode: number }).statusCode } : {}),
+          ...(typeof error.statusCode === 'number' ? { statusCode: error.statusCode } : {}),
           ...(Object.keys(data).length ? { data } : {}) });
         throw new AgyTurnError(redact(envelope), 'agyNativeError');
       }
@@ -326,6 +352,7 @@ export class AgyAcpBackend {
   async cancel(): Promise<void> {
     const active = this.active;
     if (!active || !this.backend || !this.id) return;
+    this.liveTurn?.prompts?.close();
     try {
       await withDeadline(Promise.all([this.backend.cancel(this.id), active.catch(() => undefined)]), cancelGraceMs, 'AGY ACP did not confirm cancellation.');
     } catch {
@@ -352,6 +379,8 @@ export class AgyAcpBackend {
 
   async dispose(sleeping = false): Promise<void> {
     const backend = this.backend;
+    this.liveTurn?.prompts?.close();
+    this.supportsHandoff = false;
     this.backend = undefined;
     this.appliedPermissionMode = undefined;
     await backend?.dispose(sleeping);

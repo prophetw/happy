@@ -1088,7 +1088,7 @@ export class ApiMachineClient {
                 if (!models.length) return undefined;
                 const options = models.map(m => ({ code: m.slug ?? m.code, value: m.value, description: m.description ?? null }));
                 const engine = await readSettings().then(settings => defaultAgyLaunchEngine(process.cwd(),
-                    parseAgyEngine(process.env.HAPPY_AGY_ENGINE) ?? parseAgyEngine(settings.agyEngine), 'default')).catch(() => null);
+                    parseAgyEngine(process.env.HAPPY_AGY_ENGINE) ?? parseAgyEngine(settings.agyEngine), 'default', true)).catch(() => null);
                 const sdkDefault = options.find(option => option.code === DEFAULT_AGY_MODEL || option.value === DEFAULT_AGY_MODEL)?.code ?? null;
                 const currentCode = engine === 'stream-json' ? defaultAgyStreamModel(options) ?? null
                     : engine === 'sdk' ? sdkDefault : null;

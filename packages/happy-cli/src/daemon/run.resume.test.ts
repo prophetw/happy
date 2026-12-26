@@ -650,6 +650,20 @@ describe('daemon resume fallback', () => {
     });
   });
 
+  it.each([undefined, 1])('preserves the AGY execution steering capability on resume (%s)', async dotSteerVersion => {
+    const saved = { path: '/project', machineId: 'machine-1', automationTask: true, flavor: 'agy', agyEngine: 'acp', dotSteerVersion,
+      agyAcpSessionId: '12345678-1234-1234-1234-123456789abc', agyAcpPermissionMode: 'default' };
+    mocks.persisted = { 'old-session': { ...fallback, metadata: saved } };
+    await boot();
+    mocks.get.mockResolvedValue({ data: { sessions: [{ id: 'old-session', metadata: encodeBase64(encrypt(dataKey, 'dataKey', saved)) }] } });
+    expect(await mocks.handlers.resumeSession('old-session', { fallback: { ...fallback, metadata: saved } }))
+      .toMatchObject({ type: 'success' });
+    const [args, { env }] = mocks.spawn.mock.calls[0];
+    expect(args).toContain('acp');
+    expect(args).toContain(saved.agyAcpSessionId);
+    expect(env.HAPPY_AGY_DOT_STEER_VERSION).toBe(dotSteerVersion?.toString());
+  });
+
   it('resumes a task with the saved explicit effort and latest reported model from Relay', async () => {
     const started = { ...metadata, automationTask: true, currentModelCode: 'launch-model', currentThoughtLevelCode: 'low' };
     const latest = { ...started, currentModelCode: 'current-model', currentThoughtLevelCode: 'high', modelMode: 'next-model', effortLevel: 'max' };

@@ -245,9 +245,11 @@ export function handleAgentMessageChunk(
     });
   } else {
     logger.debug(`[AcpBackend] Received message chunk (length: ${text.length}): ${text.substring(0, 50)}...`);
+    const messageId = (update._meta as Record<string, unknown> | undefined)?.['happy/messageId'];
     ctx.emit({
       type: 'model-output',
       textDelta: text,
+      ...(typeof messageId === 'string' && { messageId }),
     });
 
     // Reset idle timeout - more chunks are coming

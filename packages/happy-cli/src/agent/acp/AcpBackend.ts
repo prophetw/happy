@@ -402,7 +402,7 @@ export class AcpBackend implements AgentBackend {
     }
   }
 
-  async startSession(initialPrompt?: string): Promise<StartSessionResult & { providerSessionId: string; supportsResume: boolean }> {
+  async startSession(initialPrompt?: string): Promise<StartSessionResult & { providerSessionId: string; supportsResume: boolean; agentVersion?: string }> {
     if (this.disposed) {
       throw new Error('Backend has been disposed');
     }
@@ -936,7 +936,8 @@ export class AcpBackend implements AgentBackend {
         });
       }
 
-      return { sessionId, providerSessionId, supportsResume: initializeResponse.agentCapabilities?.loadSession === true };
+      return { sessionId, providerSessionId, supportsResume: initializeResponse.agentCapabilities?.loadSession === true,
+        agentVersion: initializeResponse.agentInfo?.version };
 
     } catch (error) {
       // Log to file only, not console
@@ -1144,6 +1145,7 @@ export class AcpBackend implements AgentBackend {
   private imageInput = false;
 
   supportsImages(): boolean { return this.imageInput; }
+  hasActiveTools(): boolean { return this.activeToolCalls.size > 0; }
 
   private get confirmsPrompt(): boolean {
     return this.options.strictPermissions === true || this.transport.getPromptError !== undefined;
@@ -1151,7 +1153,7 @@ export class AcpBackend implements AgentBackend {
 
   private async promptWithProcessLifetime(connection: ClientSideConnection, request: PromptRequest): Promise<PromptResponse> {
     if (!this.confirmsPrompt) return connection.prompt(request);
-    const { signal } = this.processClosed;
+    const signal = AbortSignal.any([this.processClosed.signal, connection.signal]);
     signal.throwIfAborted();
     let onClose: () => void;
     const closed = new Promise<never>((_, reject) => {
@@ -1170,7 +1172,15 @@ export class AcpBackend implements AgentBackend {
   }
 
   async sendPromptContent(content: ContentBlock[], promptHasChangeTitle = false): Promise<PromptResponse> {
+    return this.runPromptTurn(send => send(content), promptHasChangeTitle);
+  }
 
+  // Keep permissions, updates, tool tracking and idle status scoped to the
+  // logical turn even when a provider hands it off between prompt requests.
+  async runPromptTurn(
+    run: (send: (content: ContentBlock[]) => Promise<PromptResponse>) => Promise<PromptResponse>,
+    promptHasChangeTitle = false,
+  ): Promise<PromptResponse> {
     // Reset tool call counter and set flag
     this.toolCallCountSincePrompt = 0;
     this.recentPromptHadChangeTitle = promptHasChangeTitle;
@@ -1190,9 +1200,8 @@ export class AcpBackend implements AgentBackend {
     this.waitingForResponse = true;
 
     try {
-      const promptRequest: PromptRequest = { sessionId: this.acpSessionId, prompt: content };
-      logger.debug(`[AcpBackend] Sending prompt with ${content.length} content block(s)`);
-      const response = await this.promptWithProcessLifetime(this.connection, promptRequest);
+      const connection = this.connection, sessionId = this.acpSessionId;
+      const response = await run(prompt => this.promptWithProcessLifetime(connection, { sessionId, prompt }));
       logger.debug('[AcpBackend] Prompt request sent to ACP connection');
 
       if (this.confirmsPrompt) {

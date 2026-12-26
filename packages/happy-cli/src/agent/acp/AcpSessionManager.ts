@@ -39,7 +39,7 @@ export class AcpSessionManager {
   /** Pending text waiting to be flushed when the stream type changes */
   private pendingText = '';
   private pendingType: 'thinking' | 'output' | null = null;
-  private outputStream: { id: string; offset: number } | null = null;
+  private outputStream: { id: string; offset: number; messageId?: string } | null = null;
 
   constructor(private readonly options: { streamOutput?: boolean; nativeToolIds?: boolean | 'stream-json' } = {}) {}
 
@@ -173,7 +173,10 @@ export class AcpSessionManager {
       // Accumulate output, flush if switching from a different type
       const flushed = this.pendingType !== 'output' ? this.flush() : [];
       if (this.options.streamOutput && this.currentTurnId) {
-        const stream = this.outputStream ??= { id: createId(), offset: 0 };
+        // A provider may finish an old message after a mid-generation input.
+        // A different native message starts at offset zero in the same Happy turn.
+        if (msg.messageId && this.outputStream?.messageId !== msg.messageId) this.outputStream = null;
+        const stream = this.outputStream ??= { id: createId(), offset: 0, messageId: msg.messageId };
         // The app already uses this wire field to join text deltas within a turn.
         const envelope = createEnvelope('agent', { t: 'text', text, textOffset: stream.offset }, {
           turn: this.currentTurnId, time: this.nextTime(), codexItemId: stream.id,

@@ -1701,6 +1701,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
                 ...(task && !codexWake && { HAPPY_RECONNECT_AFTER_SEQ: String(task.afterSeq) }),
                 ...(!task && !codexWake && manualWakeAfterSeq !== undefined && { HAPPY_RECONNECT_AFTER_SEQ: String(manualWakeAfterSeq) }),
                 ...((task || isTaskExecution(metadata)) && { HAPPY_AUTOMATION_EXECUTION: '1' }),
+                ...(metadata.flavor === 'agy' && metadata.dotSteerVersion === 1 && { HAPPY_AGY_DOT_STEER_VERSION: '1' }),
                 ...(workspace && { TMPDIR: workspace.temporaryDirectory, TMP: workspace.temporaryDirectory, TEMP: workspace.temporaryDirectory,
                   HAPPY_TASK_PORT: String(workspace.port), ...managedWorkspaceCacheEnvironment(selectedLaunch.cwd, workspace.id, workspace.temporaryDirectory) }),
                 ...(taskID && { HAPPY_TASK_ID: taskID }),

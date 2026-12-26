@@ -28,6 +28,16 @@ describe('AGY launch routing', () => {
 
   afterEach(() => vi.unstubAllEnvs());
 
+  it('only requests the automation launch policy for an execution task', async () => {
+    vi.stubEnv('HAPPY_TASK_ID', undefined);
+    vi.stubEnv('HAPPY_AUTOMATION_EXECUTION', undefined);
+    await runAgy({ credentials });
+    expect(mocks.supportsDefaultAcp).toHaveBeenLastCalledWith(process.cwd(), false);
+    vi.stubEnv('HAPPY_AUTOMATION_EXECUTION', '1');
+    await runAgy({ credentials });
+    expect(mocks.supportsDefaultAcp).toHaveBeenLastCalledWith(process.cwd(), true);
+  });
+
   it.each([undefined, 'default', 'acceptEdits', 'auto', 'plan', 'yolo', 'bypassPermissions'] as const)('routes a verified fresh %s launch to ACP without retrying on startup failure', async permissionMode => {
     mocks.run.mockRejectedValueOnce(new Error('ACP unavailable'));
     await expect(runAgy({ credentials, permissionMode })).rejects.toThrow('ACP unavailable');

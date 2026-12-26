@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentMessage } from '@/agent/core/AgentBackend';
 import { mergeAcpSessionConfigIntoMetadata } from '@/agent/acp/sessionConfigMetadata';
-import { AgyAcpBackend } from './AgyAcpBackend';
+import { AgyAcpBackend, supportsDefaultAgyAcp } from './AgyAcpBackend';
 import { AgyTurnCancelledError, AgyTurnUnconfirmedError } from './types';
 
 describe.runIf(process.platform !== 'win32')('AGY ACP over stdio', () => {
@@ -36,6 +36,35 @@ describe.runIf(process.platform !== 'win32')('AGY ACP over stdio', () => {
     await Promise.all(backends.splice(0).map(backend => backend.dispose()));
     vi.unstubAllEnvs();
     rmSync(cwd, { recursive: true, force: true });
+  });
+
+  it.each([
+    ['1.5.27', true, true, false],
+    ['1.6.4', false, true, true],
+    ['1.6.5', false, false, false],
+  ] as const)('gates launch and handoff independently on %s', async (version, ordinary, task, handoff) => {
+    vi.stubEnv('AGY_TEST_VERSION', version);
+    expect(await supportsDefaultAgyAcp(cwd)).toBe(ordinary);
+    expect(await supportsDefaultAgyAcp(cwd, true)).toBe(task);
+    const { backend } = create();
+    await backend.startSession();
+    expect(backend.supportsSteering).toBe(handoff);
+  });
+
+  it('keeps the original pending on rejection and fences the turn on transport loss', async () => {
+    vi.stubEnv('AGY_TEST_VERSION', '1.6.4');
+    const { backend, messages } = create();
+    await backend.startSession();
+    const input = { version: 1 as const, seq: 7, turnID: 't', sessionID: 's', messageID: 'm' };
+    const turn = backend.sendTurn('handoff', [], vi.fn(), input);
+    const settled = expect(turn).rejects.toBeInstanceOf(AgyTurnUnconfirmedError);
+    await vi.waitFor(() => expect(messages.some(m => m.type === 'tool-call')).toBe(true));
+    expect(await backend.steer({ ...input, requestID: '1', text: 'reject' })).toBe('steer_rejected');
+    expect(backend.isBusy()).toBe(true);
+    expect(await backend.steer({ ...input, requestID: '2', text: 'disconnect' })).toBe('pending');
+    await settled;
+    await expect(backend.sendTurn('retry', [], vi.fn())).rejects.toThrow();
+    expect(journal().filter(e => e.method === 'session/prompt')).toHaveLength(3);
   });
 
   it('confirms the model and effort, delivers the prompt once, and loads the same session without replay', async () => {
