@@ -111,14 +111,31 @@ describe.skipIf(process.platform !== 'linux')('task sleep process ownership and 
         } finally { kill.mockRestore(); }
     });
 
-    it('checks taskBackendExited strictly against runner process group and ignores unrelated detached services', async () => {
+    it('confirms every absent Linux group without scanning unrelated processes on wake', async () => {
+        const kill = vi.spyOn(process, 'kill').mockImplementation(() => {
+            throw Object.assign(new Error(), { code: 'ESRCH' });
+        });
+        vi.mocked(readdir).mockClear();
+        try {
+            expect(await taskBackendExited([runner, helper])).toBe(true);
+            expect(kill.mock.calls).toEqual([[-runner, 0], [-helper, 0]]);
+            expect(readdir).not.toHaveBeenCalled();
+        } finally { kill.mockRestore(); }
+    });
+
+    it.each(['present', 'EPERM'])('checks surviving group members after leader exit (%s)', async status => {
         const rows = fixture();
         rows.delete(runner);
         rows.delete(server);
-        // transport still in runner's process group => not exited yet
-        expect(await taskBackendExited(runner, { workspaceID: workspace, ownerStartTicks: 100 })).toBe(false);
-        rows.delete(transport);
-        // helper (own group) and unrelated (own group) do NOT block wake
-        expect(await taskBackendExited(runner, { workspaceID: workspace, ownerStartTicks: 100 })).toBe(true);
+        const kill = vi.spyOn(process, 'kill').mockImplementation(() => {
+            if (status === 'EPERM') throw Object.assign(new Error(), { code: status });
+            return true;
+        });
+        try {
+            expect(await taskBackendExited(runner, { workspaceID: workspace, ownerStartTicks: 100 })).toBe(false);
+            rows.delete(transport);
+            // helper and unrelated processes in their own groups do not block wake
+            expect(await taskBackendExited(runner, { workspaceID: workspace, ownerStartTicks: 100 })).toBe(true);
+        } finally { kill.mockRestore(); }
     });
 });

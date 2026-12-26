@@ -396,7 +396,15 @@ export async function taskBackendExited(
     }
     if (process.platform !== 'linux') return false;
     const groups = typeof group === 'number' ? [group] : group;
-    if (groups.length === 0) return true;
+    // A busy Worker can exhaust the resume authorization window yielding
+    // between hundreds of /proc reads. Signal 0 checks the entire group
+    // without signalling anyone. Only ESRCH proves absence. Keep the scan
+    // for groups with zombies, permission errors and uncertain results.
+    if (groups.every(pid => {
+        if (!Number.isSafeInteger(pid) || pid <= 1) return false;
+        try { process.kill(-pid, 0); return false; }
+        catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH'; }
+    })) return true;
     const names = (await readdir('/proc')).filter(name => /^\d+$/.test(name));
     for (const name of names) {
         const path = `/proc/${name}`;
