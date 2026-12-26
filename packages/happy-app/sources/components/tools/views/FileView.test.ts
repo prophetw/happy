@@ -26,7 +26,7 @@ vi.mock('expo-image', async () => {
 });
 vi.mock('react-native-unistyles', () => ({
     StyleSheet: { create: (styles: any) => typeof styles === 'function' ? styles() : styles },
-    useUnistyles: () => ({ theme: { colors: { textSecondary: '#888', surfaceHigh: '#333' } } }),
+    useUnistyles: () => ({ theme: { colors: { text: '#111', textSecondary: '#888', surfaceHigh: '#333', divider: '#555', radio: { active: '#0a84ff' } } } }),
 }));
 vi.mock('@expo/vector-icons', () => ({ Ionicons: () => null }));
 vi.mock('react-native-safe-area-context', () => ({
@@ -132,6 +132,20 @@ describe('sent image preview', () => {
         act(() => tree.update(React.createElement(FileView, props({ ...input }))));
         act(() => tree.root.findByType('Pressable').props.onPress());
         expect(tree.root.findByType('Modal').findByType('Image').props.source.uri).toBe(mocks.image.uri);
+    });
+
+    it('renders a compact file card for non-image attachments without downloading them as images', () => {
+        const tree = render({
+            ref: 'sessions/session/attachments/doc.enc',
+            name: '中文需求.pdf',
+            size: 2048,
+            mimeType: 'application/pdf',
+        });
+        expect(tree.root.findAllByType('Image')).toHaveLength(0);
+        expect(mocks.loadImage).toHaveBeenCalledWith('session', undefined);
+        const texts = tree.root.findAllByType('Text').map((node: any) => node.props.children);
+        expect(texts).toContain('中文需求.pdf');
+        expect(texts).toContain('2.0 KB');
     });
 
     it('previews older messages without image dimensions', () => {

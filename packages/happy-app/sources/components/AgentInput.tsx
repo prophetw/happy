@@ -5,6 +5,8 @@ import { Keyboard, View, Platform, Text, ActivityIndicator, Pressable, Touchable
 import { Image } from 'expo-image';
 import { AgentInputAttachmentStrip } from './AgentInputAttachmentStrip';
 import type { AttachmentPreview } from '@/sync/attachmentTypes';
+import type { SelectedDotFile } from '@/hooks/useDotFilePicker';
+import { formatAttachmentSize } from '@/utils/dotFile';
 import { generateThumbhash } from '@/utils/thumbhash';
 import { layout } from './layout';
 import { MultiTextInput, KeyPressEvent } from './MultiTextInput';
@@ -142,7 +144,10 @@ interface AgentInputProps {
     selectedImages?: AttachmentPreview[];
     onPickFile?: () => void;
     fileName?: string;
-    onRemoveFile?: () => void;
+    selectedFiles?: SelectedDotFile[];
+    onRemoveFile?: (id?: string) => void;
+    onRetryFile?: (id: string) => void;
+    onRetryImage?: (id: string) => void;
     onPickImages?: () => void;
     onRemoveImage?: (id: string) => void;
     onAddImages?: (images: AttachmentPreview[]) => void;
@@ -956,7 +961,7 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
     // updated via startTransition from the keystroke handler so a busy reducer
     // never blocks the next character from landing in the textarea.
     const [hasText, setHasText] = React.useState(() => props.initialValue.trim().length > 0);
-    const hasAttachments = !!props.fileName || (props.selectedImages?.length ?? 0) > 0;
+    const hasAttachments = !!props.fileName || (props.selectedFiles?.length ?? 0) > 0 || (props.selectedImages?.length ?? 0) > 0;
     const hasComposerContent = hasText || hasAttachments;
 
     // Check if this is a Codex, Gemini, or OpenClaw session
@@ -1663,7 +1668,7 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                 display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0,
                 cursor: props.isSending ? 'wait' : 'pointer' }}>
             <Ionicons name="document-text-outline" size={16}
-                color={props.fileName ? theme.colors.radio.active : theme.colors.button.secondary.tint} />
+                color={(props.fileName || (props.selectedFiles?.length ?? 0) > 0) ? theme.colors.radio.active : theme.colors.button.secondary.tint} />
         </button>
     );
 
@@ -1775,7 +1780,7 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                             <Pressable
                                 onPress={props.onPickImages}
                                 accessibilityRole="button"
-                                accessibilityLabel="添加图片"
+                                accessibilityLabel={t('imageUpload.attachTitle')}
                                 hitSlop={{ top: 5, bottom: 10, left: 0, right: 0 }}
                                 style={(p) => ({
                                     flexDirection: 'row',
@@ -2158,19 +2163,102 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                         <AgentInputAttachmentStrip
                             images={props.selectedImages}
                             onRemove={props.onRemoveImage ?? (() => {})}
+                            onRetry={props.onRetryImage}
                         />
                     )}
-                    {props.fileName && (
+                    {props.selectedFiles && props.selectedFiles.length > 0 ? (
+                        <View style={{ gap: 6, paddingHorizontal: 12, paddingTop: 6 }}>
+                            {props.selectedFiles.map((file) => {
+                                const uploading = file.status === 'uploading';
+                                const failed = file.status === 'failed';
+                                const uploaded = file.status === 'uploaded';
+                                const pct = Math.round(Math.min(1, Math.max(0, file.progress ?? 0)) * 100);
+                                const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
+                                const mime = (file.mimeType ?? '').toLowerCase();
+                                const iconName: React.ComponentProps<typeof Ionicons>['name'] =
+                                    mime.startsWith('image/') ? 'image-outline'
+                                        : mime.startsWith('audio/') || ['mp3', 'wav', 'm4a', 'aac', 'flac', 'ogg'].includes(ext) ? 'musical-notes-outline'
+                                            : mime.startsWith('video/') || ['mp4', 'mov', 'webm', 'mkv', 'avi'].includes(ext) ? 'videocam-outline'
+                                                : ['zip', '7z', 'rar', 'tar', 'gz', 'bz2'].includes(ext) || mime.includes('zip') ? 'archive-outline'
+                                                    : ['js', 'ts', 'tsx', 'jsx', 'py', 'go', 'rs', 'json', 'yaml', 'yml', 'toml', 'md', 'log', 'txt', 'sh'].includes(ext) ? 'code-slash-outline'
+                                                        : 'document-text-outline';
+                                const statusLabel = uploading
+                                    ? `上传中 ${pct}%`
+                                    : failed
+                                        ? (file.error || '上传失败')
+                                        : uploaded
+                                            ? '已上传'
+                                            : null;
+                                return (
+                                    <View
+                                        key={file.id}
+                                        style={{
+                                            flexDirection: 'row',
+                                            alignItems: 'center',
+                                            gap: 8,
+                                            paddingHorizontal: 10,
+                                            paddingVertical: 6,
+                                            borderRadius: 10,
+                                            borderWidth: 1,
+                                            borderColor: failed ? '#d92d20' : theme.colors.divider,
+                                            backgroundColor: theme.colors.surfaceHigh,
+                                        }}
+                                    >
+                                        <Ionicons
+                                            name={iconName}
+                                            size={18}
+                                            color={failed ? '#d92d20' : theme.colors.radio.active}
+                                        />
+                                        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                                            <Text numberOfLines={1} ellipsizeMode="middle"
+                                                style={{ fontSize: 13, color: theme.colors.text }}>
+                                                {file.name}
+                                            </Text>
+                                            <Text numberOfLines={1}
+                                                style={{ fontSize: 11, color: failed ? '#d92d20' : theme.colors.textSecondary }}>
+                                                {formatAttachmentSize(file.size)}{statusLabel ? ` · ${statusLabel}` : ''}
+                                            </Text>
+                                            {uploading && (
+                                                <View style={{ height: 3, borderRadius: 2, backgroundColor: theme.colors.divider, overflow: 'hidden' }}>
+                                                    <View style={{ height: '100%', width: `${pct}%`, backgroundColor: theme.colors.radio.active }} />
+                                                </View>
+                                            )}
+                                        </View>
+                                        {failed && props.onRetryFile && (
+                                            <Pressable
+                                                accessibilityRole="button"
+                                                accessibilityLabel="重试上传"
+                                                disabled={props.isSending}
+                                                onPress={() => props.onRetryFile?.(file.id)}
+                                                style={{ paddingHorizontal: 8, paddingVertical: 4, borderRadius: 6, backgroundColor: theme.colors.surface }}
+                                            >
+                                                <Text style={{ fontSize: 12, fontWeight: '600', color: '#d92d20' }}>重试</Text>
+                                            </Pressable>
+                                        )}
+                                        <Pressable
+                                            accessibilityRole="button"
+                                            accessibilityLabel="移除文件"
+                                            disabled={props.isSending && uploading}
+                                            onPress={() => props.onRemoveFile?.(file.id)}
+                                            style={{ padding: 4 }}
+                                        >
+                                            <Ionicons name="close-circle" size={16} color={theme.colors.textSecondary} />
+                                        </Pressable>
+                                    </View>
+                                );
+                            })}
+                        </View>
+                    ) : props.fileName ? (
                         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 12, paddingTop: 6 }}>
                             <Ionicons name="document-text-outline" size={16} color={theme.colors.radio.active} />
                             <Text numberOfLines={1} ellipsizeMode="middle"
                                 style={{ flexShrink: 1, fontSize: 13, color: theme.colors.text }}>{props.fileName}</Text>
                             <Pressable accessibilityRole="button" accessibilityLabel="移除文件" disabled={props.isSending}
-                                onPress={props.onRemoveFile} style={{ padding: 5 }}>
+                                onPress={() => props.onRemoveFile?.()} style={{ padding: 5 }}>
                                 <Ionicons name="close-circle" size={16} color={theme.colors.textSecondary} />
                             </Pressable>
                         </View>
-                    )}
+                    ) : null}
                     {/* Input field */}
                     <View ref={composerRef} style={[
                         styles.inputContainer,
@@ -2209,12 +2297,12 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                                 hitSlop={6}
                                 style={styles.mobileIconButton}
                                 accessibilityRole="button"
-                                accessibilityLabel="Add photo"
+                                accessibilityLabel={t('imageUpload.attachTitle')}
                             >
                                 <Ionicons
                                     name="add"
                                     size={MOBILE_COMPOSER_METRICS.addIconSize}
-                                    color={(props.selectedImages?.length ?? 0) > 0
+                                    color={((props.selectedImages?.length ?? 0) > 0 || (props.selectedFiles?.length ?? 0) > 0 || !!props.fileName)
                                         ? theme.colors.radio.active
                                         : theme.colors.text}
                                 />

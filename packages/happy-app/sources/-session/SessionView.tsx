@@ -26,7 +26,7 @@ import { useComposerModes } from '@/hooks/useComposerModes';
 import { useDraft } from '@/hooks/useDraft';
 import { useSessionVisibility } from '@/hooks/useSessionVisibility';
 import { useDotFilePicker } from '@/hooks/useDotFilePicker';
-import { dotFileMessage } from '@/utils/dotFile';
+import { dotFilesMessage } from '@/utils/dotFile';
 import { useImagePicker } from '@/hooks/useImagePicker';
 import { Modal } from '@/modal';
 import { voiceHooks } from '@/realtime/hooks/voiceHooks';
@@ -1048,10 +1048,23 @@ export function SessionViewLoaded({
     // Attachment availability is capability-driven by the active session. There
     // is nothing to attach to before the chat exists. The session id also makes
     // the strip durable: a reload or a switch to another chat restores it.
-    const { selectedImages, attachImages, removeImage, clearImages, addImages } = useImagePicker({ persistKey: sessionId });
     const canUseAttachments = !!session && (isRigMetadataV1(session.metadata)
         ? rigCanUseAttachments(session.metadata)
         : supportsImageAttachmentsForFlavor(session.metadata?.flavor));
+    const isDotSession = readTestloopDotsMetadata(session?.metadata)?.kind === 'dot';
+    const fileScope = sessionId && canUseAttachments
+        ? JSON.stringify([getServerUrl(), sync.encryption?.anonID, sessionId]) : null;
+    const {
+        files: selectedFiles,
+        pick: pickFile,
+        remove: removeFile,
+        update: updateFile,
+        clear: clearFiles,
+    } = useDotFilePicker(fileScope, { isDot: isDotSession });
+    const { selectedImages, attachImages, removeImage, clearImages, addImages } = useImagePicker({
+        persistKey: sessionId,
+        onPickDocuments: pickFile,
+    });
     React.useEffect(() => {
         // Only a session that exists and says it cannot take pictures clears
         // the strip. Before the session arrives the capabilities are simply
@@ -1060,13 +1073,58 @@ export function SessionViewLoaded({
         if (session && !canUseAttachments && selectedImages.length > 0) {
             clearImages();
         }
-    }, [session, canUseAttachments, selectedImages.length, clearImages]);
-
-    const fileScope = Platform.OS === 'web' && sessionId && canUseAttachments
-        && readTestloopDotsMetadata(session?.metadata)?.kind === 'dot'
-        ? JSON.stringify([getServerUrl(), sync.encryption?.anonID, sessionId]) : null;
-    const { selected: selectedFile, pick: pickFile, remove: removeFile } = useDotFilePicker(fileScope);
+        if (session && !canUseAttachments && selectedFiles.length > 0) {
+            clearFiles();
+        }
+    }, [session, canUseAttachments, selectedImages.length, clearImages, selectedFiles.length, clearFiles]);
     const [sendingFile, setSendingFile] = React.useState(false);
+
+    const uploadSingleFile = React.useCallback(async (fileItem: typeof selectedFiles[number]) => {
+        if (!sessionId) throw new Error('No session');
+        if (fileItem.ref && fileItem.status === 'uploaded') {
+            return { ref: fileItem.ref, name: fileItem.name, size: fileItem.size, mimeType: fileItem.mimeType, width: 0, height: 0 };
+        }
+        const source = fileItem.file ?? (fileItem.uri ? { uri: fileItem.uri, size: fileItem.size } : null);
+        if (!source) throw new Error('缺少文件来源');
+        updateFile(fileItem.id, { status: 'uploading', progress: 0, error: undefined });
+        try {
+            if (isDotSession) {
+                const ref = await sync.uploadDotFile(sessionId, source, fileItem.name, {
+                    onProgress: (progress) => updateFile(fileItem.id, { progress }),
+                });
+                updateFile(fileItem.id, { ref, status: 'uploaded', progress: 1, error: undefined });
+                return { ref, name: fileItem.name, size: fileItem.size, mimeType: fileItem.mimeType, width: 0, height: 0 };
+            }
+            const uploaded = await sync.uploadSessionAttachment(sessionId, {
+                name: fileItem.name,
+                size: fileItem.size,
+                mimeType: fileItem.mimeType,
+                uri: fileItem.uri,
+                file: fileItem.file,
+            }, {
+                onProgress: (progress) => updateFile(fileItem.id, { progress }),
+            });
+            updateFile(fileItem.id, { ref: uploaded.ref, status: 'uploaded', progress: 1, error: undefined });
+            return uploaded;
+        } catch (error) {
+            const msg = error instanceof Error ? error.message : '上传失败';
+            updateFile(fileItem.id, { status: 'failed', error: msg });
+            throw error;
+        }
+    }, [sessionId, isDotSession, updateFile]);
+
+    const handleRetryFile = React.useCallback((id: string) => {
+        const target = selectedFiles.find((item) => item.id === id);
+        if (!target || sendingFile) return;
+        setSendingFile(true);
+        void uploadSingleFile(target)
+            .catch(() => {
+                Modal.alert('文件上传失败', isDotSession
+                    ? '请检查连接和 Dot 的接活机器授权后重试。文件与附言已保留。'
+                    : '请检查连接后重试。文件与附言已保留。');
+            })
+            .finally(() => setSendingFile(false));
+    }, [selectedFiles, sendingFile, uploadSingleFile, isDotSession]);
 
     // ChatComposer owns the message state + useDraft subscription. We only
     // hold an imperative handle so handleSend can read the live text and
@@ -1151,9 +1209,10 @@ export function SessionViewLoaded({
         }
         if (sendingSessionsRef.current.has(sessionId)) return;
         const liveMessage = composer?.getMessage() ?? '';
+        const hasFiles = selectedFiles.length > 0;
         // Chat-local slash command: list the machine's native agent
         // conversations and mount the chosen one into a fresh Happy session.
-        if (!selectedFile && liveMessage.trim() === '/resume' && (flavor === 'claude' || flavor === 'codex')) {
+        if (!hasFiles && liveMessage.trim() === '/resume' && (flavor === 'claude' || flavor === 'codex')) {
             composer?.clearMessage();
             Modal.show({
                 component: ResumeNativeSessionSheet,
@@ -1162,19 +1221,24 @@ export function SessionViewLoaded({
             return;
         }
         const draftUpdatedAt = storage.getState().sessions[sessionId]?.draftUpdatedAt;
-        if (liveMessage.trim() || selectedImages.length > 0 || selectedFile) {
-            if (selectedFile) setSendingFile(true);
+        if (liveMessage.trim() || selectedImages.length > 0 || hasFiles) {
+            if (hasFiles) setSendingFile(true);
             const attachments = selectedImages.length > 0 ? selectedImages : undefined;
+            const filesToSend = hasFiles ? [...selectedFiles] : [];
             const communicationsToDismiss = pendingCommunications.filter(communication => communication.isBlocking !== false);
             sendingSessionsRef.current.add(sessionId);
 
             void (async () => {
                 try {
-                    if (selectedFile) {
-                        selectedFile.ref ??= await sync.uploadDotFile(sessionId, selectedFile.file, selectedFile.name);
-                        if (currentSessionIdRef.current !== sessionId) return;
+                    const uploadedFiles: Array<{ ref: string; name: string; size: number; mimeType?: string; width: number; height: number }> = [];
+                    if (filesToSend.length > 0) {
+                        for (const fileItem of filesToSend) {
+                            uploadedFiles.push(await uploadSingleFile(fileItem));
+                            if (currentSessionIdRef.current !== sessionId) return;
+                        }
                     }
-                    const message = selectedFile?.ref ? dotFileMessage(selectedFile.name, selectedFile.ref, liveMessage)
+                    const message = isDotSession && uploadedFiles.length > 0
+                        ? dotFilesMessage(uploadedFiles, liveMessage)
                         : { text: liveMessage, displayText: undefined };
                     // Deliver the user's message while the question tool is still
                     // blocked, then dismiss the forms. This keeps the regular text
@@ -1193,6 +1257,7 @@ export function SessionViewLoaded({
                         dispatchOverride: activeDotDispatchOverride,
                         oncePermission,
                         attachments,
+                        ...(!isDotSession && uploadedFiles.length > 0 ? { uploadedAttachments: uploadedFiles } : {}),
                         awaitDelivery: communicationsToDismiss.length > 0,
                         onAccepted: () => {
                             if (currentSessionIdRef.current === sessionId) {
@@ -1203,7 +1268,7 @@ export function SessionViewLoaded({
                                     composer.clearMessage();
                                 }
                                 if (activeDotDispatchOverride || oncePermission) onClearDotDispatchOverride?.();
-                                if (selectedFile) removeFile();
+                                if (filesToSend.length > 0) clearFiles();
                                 for (const attachment of attachments ?? []) removeImage(attachment.id);
                             }
                         },
@@ -1218,15 +1283,17 @@ export function SessionViewLoaded({
                         }
                     }
                 } catch (error) {
-                    if (selectedFile) Modal.alert('文件发送失败', '请检查连接和 Dot 的接活机器授权后重试。文件与附言已保留。');
+                    if (hasFiles) Modal.alert('文件发送失败', isDotSession
+                        ? '请检查连接和 Dot 的接活机器授权后重试。已成功上传的文件不会重复上传，附言已保留。'
+                        : '请检查连接后重试。已成功上传的文件不会重复上传，附言已保留。');
                     else console.error('Failed to send message while dismissing agent questions:', error);
                 } finally {
-                    if (selectedFile) setSendingFile(false);
+                    if (hasFiles) setSendingFile(false);
                     sendingSessionsRef.current.delete(sessionId);
                 }
             })();
         }
-    }, [sessionId, pendingChatId, selectedImages, removeImage, selectedFile, removeFile, pendingCommunications, flavor, dotExecution, dotDispatchOverride, oncePermission, onClearDotDispatchOverride]);
+    }, [sessionId, pendingChatId, selectedImages, removeImage, selectedFiles, clearFiles, uploadSingleFile, isDotSession, pendingCommunications, flavor, dotExecution, dotDispatchOverride, oncePermission, onClearDotDispatchOverride]);
 
     const [stopEpoch, refreshAfterStop] = React.useReducer(n => n + 1, 0);
     const handleAbort = React.useCallback(() => {
@@ -1472,8 +1539,9 @@ export function SessionViewLoaded({
                 isSending={sendingFile}
                 isSendDisabled={sendingFile}
                 onPickFile={pickFile}
-                fileName={selectedFile?.name}
+                selectedFiles={canUseAttachments ? selectedFiles : undefined}
                 onRemoveFile={removeFile}
+                onRetryFile={handleRetryFile}
                 onPickImages={canUseAttachments ? attachImages : undefined}
                 onRemoveImage={canUseAttachments ? removeImage : undefined}
                 onAddImages={canUseAttachments ? addImages : undefined}

@@ -24,6 +24,7 @@ import { launchFailureMessage } from "./utils/launchFailureMessage";
 import { cleanupStdinAfterInk } from "@/utils/terminalStdinCleanup";
 import type { MessageParam, ContentBlockParam } from '@anthropic-ai/sdk/resources';
 import type { PendingAttachment } from '@/utils/MessageQueue2';
+import { formatSessionFilePrompt, prepareSessionFileAttachmentsSync, splitImageAndFileAttachments } from '@/utils/fileAttachment';
 
 interface PermissionsField {
     date: number;
@@ -412,7 +413,7 @@ export async function claudeRemoteLauncher(
                                 throw error;
                             }
                             return {
-                                message: claudeMessageContent(msg.message, msg.attachments ?? []),
+                                message: claudeMessageContent(msg.message, msg.attachments ?? [], session.client.sessionId),
                                 mode: msg.mode,
                                 seq: msg.seq,
                             };
@@ -456,7 +457,7 @@ export async function claudeRemoteLauncher(
                     },
                     onSteeringReady: (steer) => {
                         session.steeringHandler = (text, attachments, seq) => {
-                            const accepted = steer(claudeMessageContent(text, attachments ?? []));
+                            const accepted = steer(claudeMessageContent(text, attachments ?? [], session.client.sessionId));
                             if (accepted && seq !== undefined) {
                                 deliveredSequence = deliveredSequence === undefined ? seq : Math.max(deliveredSequence, seq);
                             }
@@ -613,18 +614,24 @@ export async function claudeRemoteLauncher(
 }
 
 /** Build the same SDK user content for queued and actively steered messages. */
-function claudeMessageContent(text: string, attachments: PendingAttachment[]): MessageParam['content'] {
+function claudeMessageContent(
+    text: string,
+    attachments: PendingAttachment[],
+    sessionId: string,
+): MessageParam['content'] {
     if (attachments.length === 0) return text;
 
+    const { images, files } = splitImageAndFileAttachments(attachments, (data) => detectClaudeImageMime(data) !== null);
+    const { savedFiles } = prepareSessionFileAttachmentsSync(files, { sessionId });
+    const promptText = formatSessionFilePrompt(text, savedFiles);
+    if (images.length === 0) return promptText;
+
     const contentBlocks: ContentBlockParam[] = [];
-    for (const att of attachments) {
+    for (const att of images) {
         // Detect media type from decrypted bytes rather than trusting the wire
         // mimeType: iOS commonly supplies HEIC or no type, which Claude rejects.
         const detected = detectClaudeImageMime(att.data);
-        if (!detected) {
-            logger.debug(`[remote] Skipping unsupported attachment (no magic-byte match): ${att.name}, claimed mimeType=${att.mimeType}`);
-            continue;
-        }
+        if (!detected) continue;
         contentBlocks.push({
             type: 'image' as const,
             source: {
@@ -634,8 +641,8 @@ function claudeMessageContent(text: string, attachments: PendingAttachment[]): M
             },
         });
     }
-    contentBlocks.push({ type: 'text' as const, text });
-    logger.debug(`[remote] Combined ${contentBlocks.length - 1} image(s) with text message`);
+    contentBlocks.push({ type: 'text' as const, text: promptText });
+    logger.debug(`[remote] Combined ${contentBlocks.length - 1} image(s) and ${savedFiles.length} file(s) with text message`);
     return contentBlocks;
 }
 

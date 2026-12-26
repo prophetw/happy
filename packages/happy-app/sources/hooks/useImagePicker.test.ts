@@ -338,6 +338,20 @@ describe('useImagePicker pasting', () => {
         ]);
     });
 
+    it('includes Choose File in the mobile sheet when onPickDocuments is provided', async () => {
+        const onPickDocuments = vi.fn();
+        await useImagePicker({ onPickDocuments }).attachImages();
+        expect(mocks.alert).toHaveBeenCalledExactlyOnceWith('imageUpload.attachTitle', undefined, [
+            expect.objectContaining({ text: 'imageUpload.pasteFromClipboard' }),
+            expect.objectContaining({ text: 'imageUpload.chooseFromLibrary' }),
+            expect.objectContaining({ text: 'imageUpload.chooseFile' }),
+            expect.objectContaining({ text: 'common.cancel', style: 'cancel' }),
+        ]);
+        const buttons = mocks.alert.mock.calls[0][2] as { text: string; onPress?: () => void }[];
+        buttons.find((button) => button.text === 'imageUpload.chooseFile')!.onPress!();
+        expect(onPickDocuments).toHaveBeenCalledOnce();
+    });
+
     it('pastes when Paste is chosen and opens the library when the library is', async () => {
         mocks.hasImageAsync.mockResolvedValue(true);
         mocks.getImageAsync.mockResolvedValue(clipboardImage);

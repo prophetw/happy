@@ -51,6 +51,8 @@ export type UseImagePickerOptions = {
      * image URIs between screens.
      */
     persistKey?: string | null;
+    /** Optional document picker callback shown as "Choose File" in the mobile attachment sheet. */
+    onPickDocuments?: () => void;
 };
 
 /** Splits `data:image/png;base64,AAAA` into its type and its bytes. */
@@ -177,6 +179,8 @@ export function useImagePicker(options: UseImagePickerOptions = {}): UseImagePic
     // limit, and whether a saved image is still wanted after its copy lands.
     const selectedImagesRef = useRef<AttachmentPreview[]>([]);
     const selectedCountRef = useRef(0);
+    const onPickDocumentsRef = useRef<(() => void) | undefined>(options.onPickDocuments);
+    onPickDocumentsRef.current = options.onPickDocuments;
     const persistKeyRef = useRef<string | null>(persistKey);
     persistKeyRef.current = persistKey;
     useEffect(() => {
@@ -431,6 +435,9 @@ export function useImagePicker(options: UseImagePickerOptions = {}): UseImagePic
         Modal.alert(t('imageUpload.attachTitle'), undefined, [
             { text: t('imageUpload.pasteFromClipboard'), onPress: () => { void pasteImages(); } },
             { text: t('imageUpload.chooseFromLibrary'), onPress: () => { void pickImages(); } },
+            ...(onPickDocumentsRef.current
+                ? [{ text: t('imageUpload.chooseFile'), onPress: () => { onPickDocumentsRef.current?.(); } }]
+                : []),
             { text: t('common.cancel'), style: 'cancel' },
         ]);
     }, [pasteImages, pickImages]);

@@ -120,8 +120,10 @@ export async function uploadEncryptedBlob(
     upload: { uploadUrl: string; method: 'PUT' | 'POST'; formFields?: Record<string, string> },
     encryptedData: Uint8Array,
     credentials: AuthCredentials,
+    options?: { onProgress?: (progress: number) => void },
 ): Promise<void> {
     const serverUrl = getServerUrl();
+    const onProgress = options?.onProgress;
 
     if (upload.method === 'POST') {
         const formData = new FormData();
@@ -162,6 +164,7 @@ export async function uploadEncryptedBlob(
                 response,
             });
         }
+        onProgress?.(1);
         return;
     }
 
@@ -186,6 +189,57 @@ export async function uploadEncryptedBlob(
     // is then guaranteed safe to send directly.
     const standalone = new Uint8Array(encryptedData);
     const body = standalone.buffer;
+
+    if (onProgress && typeof XMLHttpRequest !== 'undefined') {
+        await new Promise<void>((resolve, reject) => {
+            const xhr = new XMLHttpRequest();
+            xhr.open('PUT', upload.uploadUrl, true);
+            for (const [k, v] of Object.entries(headers)) {
+                xhr.setRequestHeader(k, v);
+            }
+            if (xhr.upload) {
+                xhr.upload.onprogress = (event) => {
+                    if (event.lengthComputable && event.total > 0) {
+                        onProgress(Math.min(1, Math.max(0, event.loaded / event.total)));
+                    }
+                };
+            }
+            xhr.onload = () => {
+                if (xhr.status >= 200 && xhr.status < 300) {
+                    onProgress(1);
+                    resolve();
+                    return;
+                }
+                reject(createAttachmentDiagnosticError(`Blob upload (PUT) failed: ${xhr.status} ${xhr.statusText}`, {
+                    leg: 'blob-upload',
+                    method: 'PUT',
+                    url: upload.uploadUrl,
+                    serverUrl,
+                    response: { status: xhr.status, statusText: xhr.statusText } as Response,
+                }));
+            };
+            xhr.onerror = () => {
+                reject(createAttachmentDiagnosticError(formatNetworkErrorMessage('Blob upload (PUT) network error', 'Network error'), {
+                    leg: 'blob-upload',
+                    method: 'PUT',
+                    url: upload.uploadUrl,
+                    serverUrl,
+                    message: 'Network error',
+                }));
+            };
+            xhr.onabort = () => {
+                reject(createAttachmentDiagnosticError(formatNetworkErrorMessage('Blob upload (PUT) network error', 'Upload aborted'), {
+                    leg: 'blob-upload',
+                    method: 'PUT',
+                    url: upload.uploadUrl,
+                    serverUrl,
+                    message: 'Upload aborted',
+                }));
+            };
+            xhr.send(body);
+        });
+        return;
+    }
 
     let response: Response;
     try {
@@ -214,6 +268,7 @@ export async function uploadEncryptedBlob(
             response,
         });
     }
+    onProgress?.(1);
 }
 
 /**

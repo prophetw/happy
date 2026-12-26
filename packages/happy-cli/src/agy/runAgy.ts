@@ -42,7 +42,9 @@ import {
   resolveAgyModelName,
 } from './constants';
 import { downloadAgyFileEventAttachment } from '@/agyStream/attachmentEvents';
+import { formatSessionFilePrompt, prepareSessionFileAttachments, splitImageAndFileAttachments } from '@/utils/fileAttachment';
 import {
+  detectSupportedImageType,
   formatAgyPromptWithAttachments,
   prepareAgyImageAttachments,
 } from '@/agyStream/imageInput';
@@ -327,12 +329,23 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
 
       let promptToSend = batch.message;
       if (batch.attachments && batch.attachments.length > 0) {
-        const { savedFiles } = await prepareAgyImageAttachments(batch.attachments, {
+        const { images, files } = splitImageAndFileAttachments(
+          batch.attachments,
+          (data) => detectSupportedImageType(data) !== null,
+        );
+        const { savedFiles: savedImages } = await prepareAgyImageAttachments(images, {
           sessionId: session.sessionId,
         });
-        if (savedFiles.length > 0) {
-          promptToSend = formatAgyPromptWithAttachments(batch.message, savedFiles);
-          log(`Prepared ${savedFiles.length} image attachment(s) for agy prompt`);
+        const { savedFiles: savedDocs } = await prepareSessionFileAttachments(files, {
+          sessionId: session.sessionId,
+        });
+        if (savedImages.length > 0) {
+          promptToSend = formatAgyPromptWithAttachments(promptToSend, savedImages);
+          log(`Prepared ${savedImages.length} image attachment(s) for agy prompt`);
+        }
+        if (savedDocs.length > 0) {
+          promptToSend = formatSessionFilePrompt(promptToSend, savedDocs);
+          log(`Prepared ${savedDocs.length} file attachment(s) for agy prompt`);
         }
       }
 

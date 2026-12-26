@@ -73,7 +73,8 @@ import {
   getAgySkillCommandNames,
 } from './skills';
 import { downloadAgyFileEventAttachment } from './attachmentEvents';
-import { formatAgyPromptWithAttachments, prepareAgyImageAttachments } from './imageInput';
+import { detectSupportedImageType, formatAgyPromptWithAttachments, prepareAgyImageAttachments } from './imageInput';
+import { formatSessionFilePrompt, prepareSessionFileAttachments, splitImageAndFileAttachments } from '@/utils/fileAttachment';
 import { AgyPermissionHandler } from './permissionHandler';
 import { AgyTurnCancelledError, AgyTurnError, AgyTurnUnconfirmedError } from './types';
 import { AgyTokenSpeedTracker } from './tokenSpeed';
@@ -1039,12 +1040,25 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
       }
 
       let promptToSend = batch.message;
-      if (!acpBackend && batch.attachments && batch.attachments.length > 0) {
-        const { savedFiles } = await prepareAgyImageAttachments(batch.attachments, {
+      const { images: agyImages, files: agyFiles } = splitImageAndFileAttachments(
+        batch.attachments,
+        (data) => detectSupportedImageType(data) !== null,
+      );
+      if (agyFiles.length > 0) {
+        const { savedFiles: savedDocs } = await prepareSessionFileAttachments(agyFiles, {
+          sessionId: session.sessionId,
+        });
+        if (savedDocs.length > 0) {
+          promptToSend = formatSessionFilePrompt(promptToSend, savedDocs);
+          log(`Prepared ${savedDocs.length} file attachment(s) for agy prompt`);
+        }
+      }
+      if (!acpBackend && agyImages.length > 0) {
+        const { savedFiles } = await prepareAgyImageAttachments(agyImages, {
           sessionId: session.sessionId,
         });
         if (savedFiles.length > 0) {
-          promptToSend = formatAgyPromptWithAttachments(batch.message, savedFiles);
+          promptToSend = formatAgyPromptWithAttachments(promptToSend, savedFiles);
           log(`Prepared ${savedFiles.length} image attachment(s) for agy prompt`);
         }
       }
@@ -1094,7 +1108,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
             session.markUserMessageDelivered(batch.seq);
           };
           if (acpBackend) {
-            await acpBackend.sendTurn(promptToSend, batch.attachments ?? [], deliverInput);
+            await acpBackend.sendTurn(promptToSend, agyImages, deliverInput);
           } else if (backend instanceof AgyBackend) {
             const input = sentCommandGuidance ? promptToSend : wslCommandGuidance(promptToSend);
             await backend.sendPrompt(process.cwd(), input, () => {

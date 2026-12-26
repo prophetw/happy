@@ -141,6 +141,8 @@ type SendMessageOptions = {
     confirmationSeq?: number;
     /** Optional image attachments to send before the text message. */
     attachments?: AttachmentPreview[];
+    /** Already-uploaded attachments to emit as file events without re-uploading. */
+    uploadedAttachments?: UploadedAttachment[];
     /** Wait until the outbox reaches the server before resolving. */
     awaitDelivery?: boolean;
     /** Cancel before outbox acceptance; queued messages are not recalled. */
@@ -956,6 +958,7 @@ class Sync {
                     ref,
                     name: attachment.name,
                     size: attachment.size,
+                    mimeType: attachment.mimeType,
                     width: attachment.width,
                     height: attachment.height,
                     thumbhash: attachment.thumbhash,
@@ -1000,8 +1003,41 @@ class Sync {
         return { ref: upload.ref, size: bytes.length };
     }
 
+    async uploadSessionAttachment(
+        sessionId: string,
+        attachment: { name: string; size: number; mimeType: string; uri?: string; file?: File; width?: number; height?: number; thumbhash?: string },
+        options?: { onProgress?: (progress: number) => void },
+    ): Promise<UploadedAttachment> {
+        if (!this.credentials) throw new Error('Not signed in.');
+        await this.ensureSessionReady(sessionId);
+        const blobKey = this.encryption.getSessionBlobKey(sessionId);
+        if (!blobKey) throw new Error(`No blob key for session ${sessionId}`);
+        const bytes = attachment.file && typeof attachment.file.arrayBuffer === 'function'
+            ? new Uint8Array(await attachment.file.arrayBuffer())
+            : attachment.uri
+                ? await readFileBytes(attachment.uri)
+                : (() => { throw new Error('Missing attachment source'); })();
+        const encrypted = encryptBlob(bytes, blobKey);
+        const upload = await requestAttachmentUpload(this.credentials, sessionId, attachment.name, encrypted.length);
+        await uploadEncryptedBlob(upload, encrypted, this.credentials, { onProgress: options?.onProgress });
+        return {
+            ref: upload.ref,
+            name: attachment.name,
+            size: bytes.length,
+            mimeType: attachment.mimeType || 'application/octet-stream',
+            width: attachment.width ?? 0,
+            height: attachment.height ?? 0,
+            ...(attachment.thumbhash ? { thumbhash: attachment.thumbhash } : {}),
+        };
+    }
+
     /** A dispatched worker has its machine key, never the Dot's chat key. */
-    async uploadDotFile(sessionId: string, file: File, name: string): Promise<string> {
+    async uploadDotFile(
+        sessionId: string,
+        file: File | { uri: string; size: number },
+        name: string,
+        options?: { onProgress?: (progress: number) => void },
+    ): Promise<string> {
         const credentials = this.credentials;
         const server = getServerUrl();
         const dot = readTestloopDotsMetadata(storage.getState().sessions[sessionId]?.metadata);
@@ -1022,7 +1058,9 @@ class Sync {
             return key;
         });
         const filename = new TextEncoder().encode(name);
-        const bytes = new Uint8Array(await file.arrayBuffer());
+        const bytes = 'arrayBuffer' in file && typeof file.arrayBuffer === 'function'
+            ? new Uint8Array(await file.arrayBuffer())
+            : await readFileBytes((file as { uri: string }).uri);
         if (bytes.length !== file.size || filename.length > 400) throw new Error('File changed');
         // [version, recipient count, 72-byte secretboxes..., secretbox(name length, name, bytes)]
         const plain = new Uint8Array(2 + filename.length + bytes.length);
@@ -1044,7 +1082,12 @@ class Sync {
         }
         blob.set(payload, 2 + keys.length * 72);
         check();
-        await uploadEncryptedBlob({ ...upload, uploadUrl: `${server}/v1/${upload.ref}` }, blob, credentials);
+        await uploadEncryptedBlob(
+            { ...upload, uploadUrl: `${server}/v1/${upload.ref}` },
+            blob,
+            credentials,
+            { onProgress: options?.onProgress },
+        );
         check();
         return `happy-file:${sessionId}/${id}`;
     }
@@ -1246,6 +1289,7 @@ class Sync {
         // Stage all records first. Cancellation/encryption failure must not
         // leave file events in the outbox for a retry to send twice.
         const stagedAttachments: { pending: OutboxMessage; normalized: NormalizedMessage | null }[] = [];
+        const allUploaded: UploadedAttachment[] = [...(options?.uploadedAttachments ?? [])];
         if (effectiveAttachments && effectiveAttachments.length > 0) {
             const { uploaded, failed } = await this.uploadAttachmentsForSession(sessionId, effectiveAttachments);
 
@@ -1257,48 +1301,51 @@ class Sync {
                 );
             }
 
-            if (uploaded.length > 0) {
-                for (const att of uploaded) {
-                    const fileRecord: RawRecord = {
-                        role: 'session',
-                        content: {
-                            type: 'session',
-                            data: {
-                                id: randomUUID(),
-                                time: Date.now(),
-                                role: 'user',
-                                ev: {
-                                    t: 'file',
-                                    ref: att.ref,
-                                    name: att.name,
-                                    size: att.size,
-                                    // Include image metadata when we have dimensions; thumbhash is
-                                    // optional. The native iOS picker can't generate a thumbhash
-                                    // without Canvas, so requiring it here would reduce the chat
-                                    // bubble to a compact filename row instead of an inline picture.
-                                    // FileView only needs w/h to size the inline render — placeholder
-                                    // is absent, but the real image is decrypted on mount.
-                                    ...(att.width > 0 && att.height > 0
-                                        ? {
-                                            image: {
-                                                width: att.width,
-                                                height: att.height,
-                                                ...(att.thumbhash ? { thumbhash: att.thumbhash } : {}),
-                                            },
-                                        }
-                                        : {}),
-                                },
+            allUploaded.push(...uploaded);
+        }
+
+        if (allUploaded.length > 0) {
+            for (const att of allUploaded) {
+                const fileRecord: RawRecord = {
+                    role: 'session',
+                    content: {
+                        type: 'session',
+                        data: {
+                            id: randomUUID(),
+                            time: Date.now(),
+                            role: 'user',
+                            ev: {
+                                t: 'file',
+                                ref: att.ref,
+                                name: att.name,
+                                size: att.size,
+                                ...(att.mimeType ? { mimeType: att.mimeType } : {}),
+                                // Include image metadata when we have dimensions; thumbhash is
+                                // optional. The native iOS picker can't generate a thumbhash
+                                // without Canvas, so requiring it here would reduce the chat
+                                // bubble to a compact filename row instead of an inline picture.
+                                // FileView only needs w/h to size the inline render — placeholder
+                                // is absent, but the real image is decrypted on mount.
+                                ...(att.width > 0 && att.height > 0
+                                    ? {
+                                        image: {
+                                            width: att.width,
+                                            height: att.height,
+                                            ...(att.thumbhash ? { thumbhash: att.thumbhash } : {}),
+                                        },
+                                    }
+                                    : {}),
                             },
                         },
-                    };
-                    const encryptedFileRecord = await encryption.encryptRawRecord(fileRecord);
-                    const fileLocalId = randomUUID();
-                    const fileNormalized = normalizeRawMessage(fileLocalId, fileLocalId, Date.now(), fileRecord);
-                    stagedAttachments.push({
-                        pending: { kind: 'attachment', localId: fileLocalId, content: encryptedFileRecord },
-                        normalized: fileNormalized,
-                    });
-                }
+                    },
+                };
+                const encryptedFileRecord = await encryption.encryptRawRecord(fileRecord);
+                const fileLocalId = randomUUID();
+                const fileNormalized = normalizeRawMessage(fileLocalId, fileLocalId, Date.now(), fileRecord);
+                stagedAttachments.push({
+                    pending: { kind: 'attachment', localId: fileLocalId, content: encryptedFileRecord },
+                    normalized: fileNormalized,
+                });
             }
         }
 

@@ -146,7 +146,7 @@ describe('chat composer callback boundary', () => {
             dotExecution: true, dotTaskId: 'old-task', dotSendRequestId: 'old-send',
             sessionId: 'original-session', composerHandleRef: { current: composer },
             sendingSessionsRef: { current: new Set() }, currentSessionIdRef: { current: 'original-session' as string | null },
-            selectedFile: null, dotDispatchOverride: null,
+            selectedFiles: [], clearFiles: vi.fn(), uploadSingleFile: vi.fn(), isDotSession: false, dotDispatchOverride: null, oncePermission: undefined,
             selectedImages: [{ id: 'image' }], removeImage: vi.fn(), pendingCommunications: [{ id: 'question', kind: 'question' }],
             sessionCancelCommunication: vi.fn(), sync: { sendMessage: vi.fn() },
         };

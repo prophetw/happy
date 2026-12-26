@@ -64,7 +64,8 @@ import { isCodexClearText } from './codexClearCommand';
 import { deliverCodexUserInput } from './codexUserInput';
 import { CodexCommunicationHandler } from './utils/communicationHandler';
 import { downloadCodexFileEventAttachment } from './utils/attachmentEvents';
-import { prepareCodexImageInputItems } from './utils/imageInput';
+import { formatSessionFilePrompt, prepareSessionFileAttachments, splitImageAndFileAttachments } from '@/utils/fileAttachment';
+import { detectSupportedImageType, prepareCodexImageInputItems } from './utils/imageInput';
 import { createSerialAsyncHandler } from './utils/serialAsyncHandler';
 import { buildCodexThreadBackfillEnvelopes } from './utils/threadImageBackfill';
 import {
@@ -762,9 +763,15 @@ export async function runCodex(opts: {
     }));
     async function trySteer(text: string, attachments?: PendingAttachment[], seq?: number): Promise<boolean> {
         if (!client.turnId) return false;
-        const images = await prepareCodexImageInputItems(attachments, { sessionId: session.sessionId });
+        const { images: imageAttachments, files: fileAttachments } = splitImageAndFileAttachments(
+            attachments,
+            (data) => detectSupportedImageType(data) !== null,
+        );
+        const images = await prepareCodexImageInputItems(imageAttachments, { sessionId: session.sessionId });
+        const { savedFiles } = await prepareSessionFileAttachments(fileAttachments, { sessionId: session.sessionId });
+        const steerText = formatSessionFilePrompt(text, savedFiles);
         const turn = activeTurnInput;
-        const steered = await client.steerTurn(text, images.inputItems);
+        const steered = await client.steerTurn(steerText, images.inputItems);
         if (steered && turn && seq !== undefined) {
             turn.afterSeq = Math.max(turn.afterSeq ?? 0, seq);
         }
@@ -1499,25 +1506,38 @@ export async function runCodex(opts: {
                 const includeAppendSystemPrompt = Boolean(
                     message.mode.appendSystemPrompt && !appendSystemPromptInjected,
                 );
-                const imageInputs = await prepareCodexImageInputItems(message.attachments, {
+                const { images: imageAttachments, files: fileAttachments } = splitImageAndFileAttachments(
+                    message.attachments,
+                    (data) => detectSupportedImageType(data) !== null,
+                );
+                const imageInputs = await prepareCodexImageInputItems(imageAttachments, {
+                    sessionId: session.sessionId,
+                });
+                const fileInputs = await prepareSessionFileAttachments(fileAttachments, {
                     sessionId: session.sessionId,
                 });
                 if ((message.attachments?.length ?? 0) > 0) {
-                    logger.debug('[Codex] Prepared image inputs for turn', {
-                        inputCount: imageInputs.inputItems.length,
-                        skippedCount: imageInputs.skipped,
+                    logger.debug('[Codex] Prepared attachment inputs for turn', {
+                        imageCount: imageInputs.inputItems.length,
+                        fileCount: fileInputs.savedFiles.length,
+                        skippedCount: imageInputs.skipped + fileInputs.failed,
                     });
                 }
                 const hasUserText = message.message.trim().length > 0;
-                if ((message.attachments?.length ?? 0) > 0 && imageInputs.inputItems.length === 0 && !hasUserText) {
+                if (
+                    (message.attachments?.length ?? 0) > 0
+                    && imageInputs.inputItems.length === 0
+                    && fileInputs.savedFiles.length === 0
+                    && !hasUserText
+                ) {
                     session.sendSessionEvent({
                         type: 'message',
-                        message: 'No supported images were available to send to Codex.',
+                        message: 'No supported attachments were available to send to Codex.',
                     });
                     continue;
                 }
                 const turnPrompt = buildCodexTurnPrompt({
-                    message: message.message,
+                    message: formatSessionFilePrompt(message.message, fileInputs.savedFiles),
                     mode: message.mode,
                     includeAppendSystemPrompt,
                     includeTitleInstruction: first && !restriction,
