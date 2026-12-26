@@ -10,6 +10,7 @@ import { TaskScheduler } from './taskScheduler';
 import { ScopedWorker } from './worker';
 import { readLinuxProcess } from './sessionProcessProofs';
 import { saveReclaimRequest } from './workspaceReclaimRequests';
+import { claimContinuation } from './turnContinuation';
 import { methods } from '../control';
 import { hash } from '../journal';
 
@@ -762,5 +763,118 @@ describe.skipIf(process.platform !== 'linux')('managed task manual sleep & wake 
         });
         const wokenPid = f.sessions().find(s => s.id === sessionID)!.metadata.hostPid;
         try { process.kill(-wokenPid, 'SIGKILL'); } catch { /* ignore */ }
+    }, 25000);
+
+    it('allows idle sleep after continuation when a terminal legacy-import shadow row matches the receipt turnID, while keeping active/mismatched/concurrent cases blocked', async () => {
+        const f = createClosedLoopFixture();
+        const created = await f.call('tasks.create', {
+            requestID: 'create-cont-legacy-shadow', machineID: 'machine', projectID: 'project',
+            title: 'AGY continuation legacy-import shadow',
+            execution: { mode: 'legacy' },
+            options: { agent: 'agy', model: 'Gemini 4 Neon (High)', permissionMode: 'default' },
+        });
+        expect(created.ok).toBe(true);
+        const sessionID = created.data.sessionID as string;
+        const ws = f.worker.queue.workspaces('grant-a').find(w => w.sessionID === sessionID)!;
+        const identity = f.recordProof(sessionID);
+
+        const appendRawRow = (row: { localId: string | null; content: unknown }) => {
+            const rows = f.messages(sessionID);
+            const seq = (rows.at(-1)?.seq ?? 0) + 1;
+            const full = { id: `m${seq}`, seq, ...row };
+            writeFileSync(join(f.root, 'sessions', sessionID, 'events'), [...rows, full].map(r => JSON.stringify(r)).join('\n') + '\n');
+            const s = f.sessions().find(item => item.id === sessionID)!;
+            s.seq = seq;
+            writeFileSync(join(f.root, 'sessions', sessionID, 'metadata'), JSON.stringify(s));
+            return seq;
+        };
+
+        // 1. Original task fails/interrupts without turn-end (process_stopped_without_result).
+        await f.call('sessions.send', { sessionID, requestID: 'dot-orig-shadow', text: 'orig.txt' });
+        await until(async () => {
+            await f.worker.tick();
+            return f.messages(sessionID).some(m => m.content?.content?.ev?.t === 'turn-start');
+        });
+        const oldTurnID = f.messages(sessionID).find(m => m.content?.content?.ev?.t === 'turn-start')!.content.content.turn as string;
+        const origTaskBefore = f.worker.queue.tasks().find(t => t.requestID === 'dot-orig-shadow')!;
+        f.worker.queue.update(origTaskBefore.id, t => {
+            t.state = 'failed';
+            t.reason = 'process_stopped_without_result';
+            t.turnID = oldTurnID;
+            t.cursor = f.messages(sessionID).at(-1)!.seq;
+            t.finishedAt = Date.now();
+        });
+        const stoppedTask = f.worker.queue.taskById(origTaskBefore.id)!;
+        const link = claimContinuation(f.worker.queue, stoppedTask, 'op-cont-shadow', 'machine')!;
+        expect(link.localID).toBeTruthy();
+
+        // 2. Continuation message (automation:<uuid>) starts contTurnID, and scanLegacy adopts a shadow legacy-import row on it.
+        const contSeq = appendRawRow({
+            localId: `automation:${link.localID}`,
+            content: { role: 'user', content: { type: 'text', text: '汇报进度' }, meta: { sentFrom: 'happy-automation' } },
+        });
+        const contTurnID = 'cont-turn-shadow-1';
+        const shadow = f.worker.queue.adoptLegacy({
+            requestID: hash(`legacy:${sessionID}:${contTurnID}`),
+            workerID: 'worker',
+            grantID: 'legacy-import',
+            sessionID,
+            authorization: '',
+            text: '',
+            resources: [{ key: 'machine', mode: 'shared' }],
+            legacy: true,
+            seq: contSeq,
+            turnID: contTurnID,
+            processID: identity.pid,
+        });
+        appendRawRow({ localId: null, content: { role: 'session', content: { role: 'agent', turn: contTurnID, time: Date.now(), ev: { t: 'turn-start' } } } });
+        const turnEndSeq = appendRawRow({ localId: null, content: { role: 'session', content: { role: 'agent', turn: contTurnID, time: Date.now(), ev: { t: 'turn-end', status: 'completed' } } } });
+        // Trailing non-turn event (like AGY ready/usage envelope) so shadow cursor > receipt cursor.
+        const tailSeq = appendRawRow({ localId: null, content: { role: 'agent', content: { type: 'event', data: { type: 'ready' } } } });
+        await f.worker.tick();
+
+        // 3. Original task must advance to completed on contTurnID.
+        expect(f.worker.queue.taskById(origTaskBefore.id)).toMatchObject({
+            state: 'completed', turnID: contTurnID, cursor: turnEndSeq,
+        });
+
+        f.setSessionState(sessionID, { lifecycleState: 'sleeping', requests: {} });
+
+        // 4. While the shadow legacy-import task is still running -> MUST reject sleep.
+        f.worker.queue.update(shadow.id, t => { t.state = 'running'; t.finishedAt = undefined; });
+        expect(await f.worker.confirmTaskIdle(sessionID, ws.id, identity.pid, contSeq)).toBe(false);
+
+        // 5. Terminal legacy-import task with a DIFFERENT turnID -> MUST reject sleep.
+        f.worker.queue.update(shadow.id, t => { t.state = 'completed'; t.turnID = 'unrelated-turn-id'; t.finishedAt = Date.now(); t.cursor = tailSeq; });
+        expect(await f.worker.confirmTaskIdle(sessionID, ws.id, identity.pid, contSeq)).toBe(false);
+
+        // 6. Pending approval -> MUST reject sleep even when shadow matches receipt.turnID.
+        f.worker.queue.update(shadow.id, t => { t.turnID = contTurnID; t.state = 'completed'; t.finishedAt = Date.now(); t.cursor = tailSeq; });
+        f.setSessionState(sessionID, { lifecycleState: 'sleeping', requests: { 'perm-1': { tool: 'bash' } } });
+        expect(await f.worker.confirmTaskIdle(sessionID, ws.id, identity.pid, contSeq)).toBe(false);
+        f.setSessionState(sessionID, { lifecycleState: 'sleeping', requests: {} });
+
+        // 7. Clean terminal shadow matching receipt.turnID -> MUST pass confirmTaskIdle with manualThrough === tailSeq!
+        const idle = await f.worker.confirmTaskIdle(sessionID, ws.id, identity.pid, contSeq);
+        expect(idle).toBeTruthy();
+        expect((idle as { manualThrough?: number }).manualThrough).toBe(tailSeq);
+
+        // 8. Concurrent new message arriving after tailSeq -> MUST reject sleep.
+        const wakeSeq = appendRawRow({
+            localId: MANUAL_UUID,
+            content: { role: 'user', content: { type: 'text', text: 'concurrent-msg' }, meta: { sentFrom: 'web' } },
+        });
+        expect(await f.worker.confirmTaskIdle(sessionID, ws.id, identity.pid, contSeq)).toBe(false);
+
+        // 9. Authorized wake resumes the original session cleanly once the parked session stops.
+        try { process.kill(-identity.pid, 'SIGKILL'); } catch { /* ignore */ }
+        await until(() => f.state(sessionID) === 'stopped');
+        const wakeAuthorized = await f.worker.authorizeTaskManualWake(
+            sessionID,
+            { workspaceID: ws.id, grantID: 'grant-a', userID: 'owner' },
+            tailSeq,
+        );
+        expect(wakeAuthorized).not.toBeNull();
+        expect(wakeSeq).toBe(tailSeq + 1);
     }, 25000);
 });

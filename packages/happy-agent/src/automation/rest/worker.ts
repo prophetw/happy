@@ -662,8 +662,13 @@ export class ScopedWorker {
             if (receipt?.seq === afterSeq) return { workspace, completed: receipt, dormant: [] as string[] };
             const agent = String(obj(workspace.resolvedOptions).agent ?? '');
             const minManualSeq = dormantInterrupted.reduce((max, t) => Math.max(max, t.seq ?? 0), 0);
-            if (sleepAgents.has(agent) && afterSeq > minManualSeq && !tasks.some(t => t.seq === afterSeq
-                || !t.legacy && t.dispatched && (!t.seq || !t.messageID))) {
+            // A continuation turn can be prematurely adopted as a legacy-import row before the
+            // original managed task advances onto that turnID. Once both settle on the same turnID,
+            // that terminal shadow row must not permanently block idle sleep on the continuation seq.
+            const sameReceiptLegacy = (t: QueueTask) =>
+                Boolean(receipt?.turnID && t.legacy && t.grantID === 'legacy-import' && terminalTask(t) && t.turnID === receipt.turnID);
+            if (sleepAgents.has(agent) && afterSeq > minManualSeq && !tasks.some(t => !sameReceiptLegacy(t) && (t.seq === afterSeq
+                || !t.legacy && t.dispatched && (!t.seq || !t.messageID)))) {
                 return {
                     workspace,
                     completed: undefined,
