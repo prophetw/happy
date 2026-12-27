@@ -412,6 +412,8 @@ it('supports selectable claude chat agent and agentModelOptions while keeping co
 });
 
 it('maps pre-dispatch denial reasons concretely without misattributing them to authorization revocation', () => {
+    expect(testloopWorkQueueReason('DOT_AGENT_NOT_ALLOWED')).toMatch(/执行器.*机器与派活/);
+    expect(testloopWorkQueueReason('DOT_PERMISSION_NOT_ALLOWED')).toContain('权限');
     expect(testloopWorkQueueReason('OPTION_DENIED')).toContain('启动选项');
     expect(testloopWorkQueueReason('OPTION_DENIED')).not.toContain('执行授权已失效');
     expect(testloopWorkQueueReason('SCOPE_DENIED')).toContain('授权范围');

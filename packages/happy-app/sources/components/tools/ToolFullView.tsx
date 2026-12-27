@@ -7,6 +7,7 @@ import { CodeView } from '../CodeView';
 import { Metadata } from '@/sync/storageTypes';
 import { getToolDisplayTitle, getToolSummaryCategory, isTerminalToolName } from '@/utils/toolDisplay';
 import { toolResultText } from '@/utils/toolResult';
+import { dispatchGuidance, dotDispatchRefusal } from '@/utils/dotDispatchTool';
 import { getToolFullViewComponent } from './views/_all';
 import { layout } from '../layout';
 import { useLocalSetting } from '@/sync/storage';
@@ -35,6 +36,8 @@ export function ToolFullView({ tool, sessionId, metadata, messages = [], focusFi
     const inputText = tool.input ? JSON.stringify(tool.input, null, 2) ?? '' : '';
     const hasOutput = tool.state === 'completed' && tool.result != null;
     const outputText = hasOutput ? toolResultText(tool.result) ?? '' : '';
+    const refusal = dotDispatchRefusal(tool);
+    const [showReceipt, setShowReceipt] = React.useState(false);
 
     return (
         <ScrollView style={styles.container} contentContainerStyle={styles.scrollContent}>
@@ -42,6 +45,18 @@ export function ToolFullView({ tool, sessionId, metadata, messages = [], focusFi
                 styles.contentWrapper,
                 wideContent ? { paddingHorizontal: screenWidth > 700 ? 16 : 0 } : styles.readableContent,
             ]}>
+                {refusal && <View style={styles.section}>
+                    <View style={styles.sectionHeader}>
+                        <Ionicons name="alert-circle-outline" size={20} color="#D97706" />
+                        <Text style={styles.sectionTitle}>{refusal.title}</Text>
+                    </View>
+                    <Text selectable style={styles.description}>{refusal.reason}{refusal.choice ? `（${refusal.choice}）` : ''}。{dispatchGuidance}</Text>
+                    <Pressable accessibilityRole="button" accessibilityState={{ expanded: showReceipt }}
+                        onPress={() => setShowReceipt(value => !value)} style={styles.receiptToggle}>
+                        <Text style={styles.description}>{showReceipt ? '收起原始回执' : '查看原始回执'} · {refusal.code}</Text>
+                    </Pressable>
+                </View>}
+                {(!refusal || showReceipt) && <>
                 {/* Tool-specific content or generic fallback */}
                 {SpecializedFullView ? (
                     <SpecializedFullView tool={tool} sessionId={sessionId} metadata={metadata || null} messages={messages} focusFile={focusFile} />
@@ -159,6 +174,7 @@ export function ToolFullView({ tool, sessionId, metadata, messages = [], focusFi
                         />
                     </View>
                 )}
+                </>}
             </View>
         </ScrollView>
     );
@@ -233,6 +249,7 @@ const styles = StyleSheet.create((theme) => ({
         marginBottom: 28,
         paddingHorizontal: 0,
     },
+    receiptToggle: { paddingVertical: 12 },
     sectionFullWidth: {
         marginBottom: 28,
         paddingHorizontal: 0,

@@ -271,6 +271,22 @@ describe('tool rendering on mobile and web', () => {
         expect(JSON.stringify(full.toJSON())).toContain('tools.fullView.error');
     });
 
+    it.each(['ios', 'web'])('summarizes a refused first message with recovery and optional original receipt on %s', platform => {
+        settings.platform = platform;
+        const result = JSON.stringify({ ok: false, dispatch: 'not_sent', error: { code: 'DOT_AGENT_NOT_ALLOWED', retryable: false },
+            data: { firstMessage: { stage: 'blocked' }, conflict: { requestedOptions: { agent: 'claude' } } } });
+        const call = { ...tool('McpTool', { server: 'happy_dot-fixture', tool: 'happy_request_status' }), state: 'error' as const, result };
+        const row = render(React.createElement(ToolView, { tool: call, metadata: null }));
+        expect(JSON.stringify(row.toJSON())).toContain('首次交办未发送');
+        const full = render(React.createElement(ToolFullView, { tool: call }));
+        expect(JSON.stringify(full.toJSON())).toMatch(/首次交办未发送.*claude.*机器与派活.*查看原始回执/);
+        expect(JSON.stringify(full.toJSON())).not.toContain('retryable');
+        act(() => full.root.findByType('Pressable').props.onPress());
+        expect(JSON.stringify(full.toJSON())).toContain('retryable');
+        const uncertain = render(React.createElement(ToolFullView, { tool: { ...call, result: result.replace('not_sent', 'unknown') } }));
+        expect(JSON.stringify(uncertain.toJSON())).not.toContain('首次交办未发送');
+    });
+
     it('copies the complete input and output of a generic MCP tool detail', async () => {
         const input = { machineID: 'machineA', nested: { models: ['a', 'b'], limit: 10 } };
         const result = 'line one\nline two\n{"ok":true,"count":42}';
