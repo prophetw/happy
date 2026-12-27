@@ -1454,7 +1454,9 @@ it('restores plan guidance on existing Dot threads without a memory gateway or a
         expect(h.inject).toHaveBeenCalledTimes(1);
         const policy = h.inject.mock.calls[0][0].items[0];
         expect(policy.role).toBe('developer');
-        expect(policy.content[0].text).toContain('planStep');
+        expect(policy.content[0].text).toContain('dot_plan_update');
+        expect(policy.content[0].text).toContain('绝不派活');
+        expect(policy.content[0].text).not.toContain('planStep');
         expect(policy.content[0].text).not.toContain('dot_memory_write');
         expect(h.send).toHaveBeenCalledTimes(1);
     } finally { await f.stop(); }

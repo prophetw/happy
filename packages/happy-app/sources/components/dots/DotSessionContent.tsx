@@ -520,23 +520,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
     const planSelected = panelTab === 'plan';
     const planPanel = own && !retired && isAuthenticated && credentials?.token && todoScope
         ? <DotPlanPanel key={JSON.stringify([server, todoScope.encryption.anonID, metadata.workspaceSessionId, metadata.dotId, session.id])}
-            scope={todoScope} visible={active && (!wide || expanded) && !toolOpen}
-            onDiscuss={messageId => {
-                if (!memoryIsCurrent()) return;
-                if (messageId) router.push({ pathname: '/session/[id]/message/[messageId]', params: { id: session.id, messageId } });
-                else if (wide) setExpanded(false);
-                else setTab('chat');
-            }}
-            onWork={(id, title) => {
-                if (!memoryIsCurrent()) return;
-                setSearchTask({ id, title }); setTaskId(id); setShowTaskDetails(false);
-                void data.selectWorkTask(id);
-            }}
-            onContinue={text => {
-                if (!memoryIsCurrent()) return;
-                toConversation(text);
-                if (wide) setExpanded(false);
-            }} />
+            scope={todoScope} visible={active && (!wide || expanded) && !toolOpen} />
         : <Text style={muted}>{data.ready ? '当前会话无法查看此 Dot 的方案。' : '正在读取方案…'}</Text>;
     const todoPanel = own && !retired && isAuthenticated && credentials?.token && todoScope
         ? active && (desktop || !wide || expanded) && <DotTodoPanel
