@@ -81,6 +81,10 @@ function describeInputFailure(error: unknown, phase: 'start' | 'steer' | 'model'
             : '';
     if (detailMessage.includes('enterprise_request_denied'))
         return { code: 'hosted_enterprise_denied', reason: '企业模型授权未通过，请联系管理员核对当前会话和模型权限。' };
+    if (detailMessage.includes('enterprise_usage_conflict'))
+        return { code: 'hosted_enterprise_usage_conflict', reason: '企业模型用量回执冲突，已停止本次请求。请联系管理员核对原流水，避免重复推理。' };
+    if (detailMessage.includes('enterprise_usage_unconfirmed'))
+        return { code: 'hosted_enterprise_usage_unconfirmed', reason: '企业模型用量回执未确认，请联系管理员核对原流水，避免重复推理。' };
     if (/service[_ -]?tier|priority (?:tier|processing)|fast mode/i.test(detailMessage))
         return { code: 'hosted_codex_speed_denied', reason: '账号或服务商拒绝了所选速度，请检查 Fast 权限或改用标准速度。' };
     const classified = classifyCodexErrorInfo(data.codexErrorInfo, Date.now(), detailMessage)

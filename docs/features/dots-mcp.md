@@ -7,14 +7,15 @@
 - 企业管理员为员工签发 `/mcp/<委托编号>` 和独立 Bearer。受信 testLoop 宿主通过 `configureEnterprise` 将委托与企业、员工、工作台账号摘要、Dot、会话及有效期绑定，托管凭据并限制工具。业务查询继续使用原有托管 MCP 网关。Enterprise 逐次验证委托与 CRM 身份。只保存普通 MCP 连接不会启用企业选模。
 - 管理员核验有效模型授权后，在宿主设置对应的 `modelId`、执行器、供应商、精确代码、地址、凭据引用和期限。Codex 使用独立目录，`args` 为空，`wire_api=responses`，`requires_openai_auth=false`。运行配置的 `environment` 只列出与 `env_key` 相同的 `TESTLOOP_ENTERPRISE_MODEL_*` 名称。模型凭据由宿主提供。禁止将 Enterprise 管理令牌、CRM 凭据或模型密钥填入对话或模型配置。
 - 在启动宿主的受信环境中将 `HAPPY_ENTERPRISE_USAGE_MODULE` 指向已核验的 testLoop `dist/assistant-enterprise-usage.js` 绝对路径。它在 Happy 托管进程内执行，应由宿主管理员控制。预留的企业模型引用缺少适配模块或密钥时拒绝启动。普通模型无此依赖。
-- Codex 每轮可能多次请求模型。Happy 仅对企业路由启动进程内随机回环端口，以临时密钥接收流式 Responses 请求。每次请求及重试调用宿主 `authorizeEnterpriseRequest` 校验当前输入、会话与路由，获准后才向固定 `baseUrl/responses` 发送。拒绝重定向。仅当结束事件给出匹配的实际模型代码时才调用宿主 `record`。断流、回执写入失败或模型不符需要核查，不能凭对话成功补账。
+- Codex 每轮可能多次请求模型。Happy 仅对企业路由启动进程内随机回环端口，以临时密钥接收流式 Responses 请求。每次向固定 `baseUrl/responses` 转发前调用宿主 `authorizeEnterpriseRequest` 校验当前输入、会话与路由，拒绝重定向。原生执行器可能重试 403。宿主明确拒绝、供应商返回 401/403 或流中明确拒绝授权后，Happy 在当前进程内拦截该输入的后续请求，向对话报告授权失败。新输入重新授权。429、503 等临时故障仍由执行器决定是否重试。
+- 仅当结束事件给出匹配的实际模型代码时才调用宿主 `record`。写锁超时、暂时性 I/O 错误或确认丢失时，使用原授权、同一请求编号、时间和用量，最多写入三次。宿主按 `dot_<请求编号>` 幂等核对。确认后才转发结束事件。冲突立即停止，持续未确认也停止该输入，不再发起推理。Happy 在 Dot 私有目录记录 `usage-unconfirmed-<请求编号>.json` 供核查，落盘异常会记入错误日志。核对原宿主流水和供应商记录，勿重发消息、覆盖冲突或另生成流水补账。断流、模型不符或进程退出后没有可复用的授权回调，需单独核查。
 - testLoop 在私有 `enterprise-usage` 目录保存逐请求回执。企业登记字段为 `eventId/memberId/modelId/at/usage`。按请求开始毫秒时间登记，`usage` 为普通输入、输出、缓存读、缓存写。兼容服务须明确返回 `input_tokens_details.cached_tokens` 和 `cache_write_tokens` 才能从总输入拆出普通输入。缺项保留 null。禁止使用累计通知、MCP 次数或对话估算量。
 
-Enterprise 当前只有管理员登记接口，需人工核实回执、供应商与模型映射。企业后台的 Chat/Messages 测试地址与 Codex Responses 路由需分别配置。企业模型变更未自动同步至宿主，撤权时须同时撤销宿主绑定和模型访问凭据。真实供应商、企业登录、手机及生产环境仍待独立验收。
+Enterprise 当前只有管理员登记接口，需人工核实回执、供应商与模型映射。企业后台的 Chat/Messages 测试地址与 Codex Responses 路由需分别配置。企业模型变更未自动同步至宿主。仅在企业端撤权时，下一条输入仍可能到达供应商，是否拒绝取决于供应商。撤权时须同时撤销宿主模型授权和模型访问凭据。testLoop 的 `enterprise-model-revoke` 可保留 CRM 委托。真实供应商、企业登录、手机及生产环境仍待独立验收。
 
 ### 隔离复验
 
-准备本仓 Happy CLI 构建、Relay Prisma 客户端、Web 导出目录、Codex 和 Playwright。指定只读的 testLoop 与 Enterprise 构建目录。可设置 `HAPPY_E2E_CDP` 使用已授权的浏览器独立上下文。脚本使用临时账号、真实 Relay 和 Codex App Server、脚本化 Responses、回环 CRM 及 Enterprise 临时库。测试脚本独立持有临时管理员会话，模拟核验和登记。只保留关键截图。
+准备本仓 Happy CLI 构建、Relay Prisma 客户端、Web 导出目录、Codex 和 Playwright。指定只读的 testLoop 与 Enterprise 构建目录。可设置 `HAPPY_E2E_CDP` 使用已授权的浏览器独立上下文。脚本使用临时账号、真实 Relay 和 Codex App Server、脚本化 Responses、回环 CRM 及 Enterprise 临时库。测试脚本独立持有临时管理员会话，配置授权、撤权并查询入账数，不代登记回执。模拟供应商显式拒绝撤权探测，另测 503 恢复、宿主写锁超时和持续写入失败。
 
 ```sh
 TESTLOOP_DIST=/path/to/testLoop/dist HAPPY_ENTERPRISE_DIST=/path/to/happy-enterprise/dist \

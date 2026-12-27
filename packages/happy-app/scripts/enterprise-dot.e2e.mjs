@@ -24,11 +24,13 @@ process.env.HAPPY_ENTERPRISE_USAGE_MODULE = resolve(process.env.TESTLOOP_DIST, '
 const load = (name) => import(resolve(process.env.TESTLOOP_DIST, name + '.js'));
 const { effectiveModels } = await import(resolve(process.env.HAPPY_ENTERPRISE_DIST, 'src/model-types.js'));
 const { sandbox } = await import(resolve(process.env.HAPPY_ENTERPRISE_DIST, 'tests/support.js'));
-const { configureEnterprise, revokeEnterprise } = await load('assistant-enterprise-config');
+const { configureEnterprise, revokeEnterprise, revokeEnterpriseModel } = await load('assistant-enterprise-config');
+const { readHostedDotJournal } = await import(resolve('packages/happy-cli/dist/codex/hostedDotLifecycle.cjs'));
 const { initializeDotsWorkspace, enqueueDotsWorkspaceCommandInState, processDotsWorkspaceCommands } = await load('assistant-dots');
 const { configureDotRuntimeDefaults, startHostedDots, stopHostedDots, dotRuntimeStatus } = await load('assistant-dot-runtime');
 const { mutateAssistantStore, readAssistantStore } = await load('assistant-store');
 const { mcpConnectionsRPC } = await load('assistant-mcp-connections');
+const { acquireLock } = await load('process');
 const children = [],
     hosts = [],
     errors = [];
@@ -58,8 +60,18 @@ const model = createServer(async (req, res) => {
         assert(!secrets.some((secret) => raw.includes(secret)));
         const body = JSON.parse(raw);
         assert.equal(body.model, code);
+        current.arrivals++;
+        if (current.denied) return res.writeHead(403).end('provider_denied');
+        if (current.transient && current.arrivals === 1) return res.writeHead(503).end();
         const { key, expected, id } = current;
         const attempt = ++current.calls;
+        if (current.lockMs && attempt === 1) {
+            const usage = join(current.root, 'enterprise-usage');
+            await mkdir(usage, { recursive: true, mode: 0o700 });
+            // The real host waits one second per write. Force one timeout or exhaust all three attempts.
+            const release = acquireLock(join(usage, 'write.lock'));
+            setTimeout(release, current.lockMs);
+        }
         const response = {
             id: 'resp_' + randomUUID(),
             object: 'response',
@@ -188,12 +200,6 @@ try {
         await admin({ action: 'provider', protocol: 'chat', url: baseUrl + '/chat/completions', name: 'Fixture', token: randomUUID() })
     ).id;
     const modelId = (await admin({ action: 'model', providerId, code, name: '授权模型' })).id;
-    await admin({
-        action: 'price',
-        modelId,
-        currency: 'CNY',
-        tiers: [{ from: 0, input: '2', output: '6', cacheRead: '0.5', cacheWrite: '1' }],
-    });
     const modelGrant = await admin({ action: 'modelGrant', kind: 'department', subject: departmentId, modelId, preferred: true });
     async function employee(id) {
         const credentialEnv = 'TESTLOOP_ENTERPRISE_MODEL_' + id;
@@ -375,13 +381,44 @@ try {
         return {
             root,
             grant,
+            probe: async (scenario) => {
+                const local = scenario === 'host';
+                const receiptFailure = scenario === 'receipt';
+                if (local) revokeEnterpriseModel(root, dotId, modelId);
+                current = { credential, denied: !receiptFailure, arrivals: 0, calls: 0, key: randomUUID(), root, lockMs: receiptFailure ? 4000 : 0 };
+                const text = receiptFailure ? '回执持续写锁探测' : local ? '宿主撤销后探测' : '企业撤销后探测';
+                await composer.fill(text);
+                await composer.press('Enter');
+                const directory = join(root, 'hosted-dots', dotId);
+                let row;
+                await waitFor(() => {
+                    row = readHostedDotJournal({ directory, dotId, sessionId: dot.sessionId }).inputs.find((i) => i.text === text);
+                    return row?.status === 'failed';
+                }, text);
+                console.log(text, '供应商收到', current.arrivals, '次，错误', row.error);
+                assert.equal(current.arrivals, local ? 0 : 1);
+                assert.equal(row.error, receiptFailure ? 'hosted_enterprise_usage_unconfirmed' : 'hosted_enterprise_denied');
+                const notice = receiptFailure ? '企业模型用量回执未确认' : '企业模型授权未通过';
+                await page.getByText(notice, { exact: false }).last().waitFor({ timeout: 8000 });
+                if (!local) await page.screenshot({ path: join(dir, scenario + '.png') });
+                if (receiptFailure) {
+                    const files = (await readdir(directory)).filter((name) => name.startsWith('usage-unconfirmed-'));
+                    assert.equal(files.length, 1);
+                    const pending = JSON.parse(await readFile(join(directory, files[0]), 'utf8'));
+                    assert.equal(pending.inputId, row.id);
+                    assert.equal(pending.result.usage.input, 76);
+                    assert(!secrets.some((val) => JSON.stringify(pending).includes(val)));
+                }
+            },
             deny: async () => {
                 await revokeEnterprise(root, dotId);
                 assert.equal(dotRuntimeStatus(root, dotId).running, false);
                 console.log('撤销宿主委托后，甲的对话进程已停止。');
             },
             ask: async (expected) => {
-                current = { key: randomUUID(), calls: 0, expected, id, credential, repeat: turn > 0 };
+                const transient = id === 'B' && turn === 0;
+                current = { key: randomUUID(), calls: 0, arrivals: 0, expected, id, credential, repeat: turn > 0, transient,
+                    root, lockMs: id === 'A' && turn === 0 ? 1400 : 0 };
                 const before = crm.events.length;
                 const prior = (await request('state')).audit[0]?.seq ?? 0;
                 await composer.fill(
@@ -391,6 +428,9 @@ try {
                 await waitFor(() => current.text && page.getByText(current.text, { exact: true }).isVisible(), 'reply');
                 await waitFor(() => dotRuntimeStatus(root, dotId).status === 'ready', 'turn completion');
                 assert.equal(current.calls, 3);
+                assert.equal(current.arrivals, transient ? 4 : 3);
+                if (transient) console.log('首次 503 后恢复，供应商收到 4 次，其中成功推理 3 次。');
+                if (current.lockMs) console.log('回执写锁超过单次超时后恢复，供应商仍只收到 3 次请求。');
                 assert.equal(await page.getByRole('alert').count(), 0);
                 if (turn === 2) await page.screenshot({ path: join(dir, id + '.png') });
                 assert.deepEqual(
@@ -413,10 +453,16 @@ try {
     await b.ask(200);
     await admin({ action: 'revoke', grantId: a.grant.id });
     await a.ask(null);
-    await a.deny();
     await b.ask(200);
+    await b.probe('receipt');
+    await admin({ action: 'modelRevoke', grantId: modelGrant.id });
+    const state = await request('state');
+    assert.deepEqual(effectiveModels(state, state.members.find((m) => m.id === 'A')).ids, []);
+    await a.probe('enterprise');
+    await a.probe('host');
+    await a.deny();
     const events = new Set();
-    let last;
+    let tokens = 0;
     for (const [memberId, host] of [
         ['A', a],
         ['B', b],
@@ -431,18 +477,13 @@ try {
             assert.deepEqual(receipt.usage, { input: 76, output: 8, cacheRead: 20, cacheWrite: 4 });
             assert(!events.has(receipt.eventId));
             events.add(receipt.eventId);
-            last = { action: 'receipt', ...receipt };
-            await admin(last);
+            tokens += Object.values(receipt.usage).reduce((sum, value) => sum + value, 0);
         }
     }
-    await request('admin', last, 409);
-    await admin({ action: 'modelRevoke', grantId: modelGrant.id });
-    await request('admin', { ...last, eventId: randomUUID() }, 403);
     const { summary } = await request('usage', { test: false });
-    assert.equal(summary.count, 12);
-    assert.equal(summary.tokens, 1296);
-    assert.equal(summary.totals[0].amount, '0.002568');
-    console.log('测试库管理员登记 12 笔，1296 Token，重复 409，撤销模型授权后 403。');
+    assert.equal(summary.count, 0);
+    assert.equal(tokens, 1296);
+    console.log('宿主自动回执', events.size, '笔，共', tokens, 'Token，Enterprise 自动入账 0 笔，无管理员代登记。');
     if (errors.length) throw errors[0];
     assert.deepEqual(browserErrors, []);
     console.log('浏览器无异常，截图目录', dir.split('/').at(-1));

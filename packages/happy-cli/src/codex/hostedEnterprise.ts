@@ -2,13 +2,39 @@ import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { dirname, isAbsolute, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { createParser } from 'eventsource-parser';
-import type { CodexHostedDotConfig } from './hostedDotState';
+import { savePrivate, type CodexHostedDotConfig } from './hostedDotState';
 
 type Route = { runner: 'codex'; provider: string; code: string; baseUrl: string };
-type Authorize = (root: string, request: Route & { sessionId: string; inputId: string; requestId: string }) =>
-    Promise<{ credentialEnv: string; record(result: Route & { kind: 'request'; at: number; usage: ReturnType<typeof responseCounts> }): unknown }>;
+type Result = Route & { kind: 'request'; at: number; usage: ReturnType<typeof responseCounts> };
+type Receipt = Pick<Result, 'at' | 'usage'> & { eventId: string; memberId: string; modelId: string };
+type Approval = { credentialEnv: string; record(result: Result): Receipt | Promise<Receipt> };
+type Authorize = (root: string, request: Route & { sessionId: string; inputId: string; requestId: string }) => Promise<Approval>;
+
+function temporary(error: unknown) {
+    return error instanceof Error && (error.message.startsWith('lock_held:')
+        || ['EBUSY', 'EAGAIN', 'ETIMEDOUT', 'EINTR', 'EIO', 'ECONNRESET'].includes((error as NodeJS.ErrnoException).code ?? ''));
+}
+
+// Reuse the host's original authorization and immutable result. Reauthorizing would
+// either reject an already written event or assign a second billable request ID.
+async function confirmReceipt(approval: Approval, requestId: string, result: Result) {
+    for (let attempt = 0; ; attempt++) {
+        try {
+            const receipt = await approval.record(result);
+            if (!receipt) throw Error('enterprise_usage_no_ack');
+            if (receipt.eventId !== 'dot_' + requestId || !receipt.memberId || !receipt.modelId
+                || receipt.at !== result.at || !isDeepStrictEqual(receipt.usage, result.usage)) throw Error('enterprise_usage_conflict');
+            return;
+        } catch (error) {
+            if (attempt === 2 || !(temporary(error) || (error instanceof Error && error.message === 'enterprise_usage_no_ack'))) throw error;
+            await delay(50 * (attempt + 1));
+        }
+    }
+}
 
 function count(value: unknown) {
     return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 1e9 ? value : null;
@@ -50,8 +76,22 @@ export async function hostedEnterprise(config: CodexHostedDotConfig, activeInput
     if (typeof authorizeEnterpriseRequest !== 'function') throw Error('enterprise_model_denied');
     const route: Route = { runner: 'codex', provider: config.provider, code: config.model, baseUrl };
     const localKey = randomUUID();
+    // Native Codex can POST the same input again even after a 403. A new input
+    // must go through normal authorization, including after a grant is restored.
+    let stopped: { inputId: string; code: string } | undefined;
+    let confirming: string | undefined;
     const server = createServer(async (req, res) => {
         let authorized = false;
+        let checking: string | undefined;
+        const fail = (code: string) => {
+            const error = { code, message: code, type: 'invalid_request_error' };
+            if (res.headersSent) {
+                res.end('\n\nevent: response.failed\ndata: ' + JSON.stringify({ type: 'response.failed', response: { status: 'failed', error } }) + '\n\n');
+            } else {
+                res.writeHead(code === 'enterprise_request_denied' ? 403 : 409, { 'content-type': 'application/json' })
+                    .end(JSON.stringify({ error }));
+            }
+        };
         const controller = new AbortController();
         res.once('close', () => controller.abort());
         try {
@@ -69,10 +109,19 @@ export async function hostedEnterprise(config: CodexHostedDotConfig, activeInput
             const payload = JSON.parse(body.toString());
             const inputId = activeInput();
             if (!inputId || payload.model !== route.code || payload.stream !== true) throw Error('enterprise_model_denied');
+            if (stopped?.inputId === inputId) return fail(stopped.code);
+            checking = inputId;
+            const requestId = randomUUID();
             const approval = await authorizeEnterpriseRequest(root, {
-                ...route, sessionId: config.sessionId, inputId, requestId: randomUUID(),
+                ...route, sessionId: config.sessionId, inputId, requestId,
             });
-            if (approval.credentialEnv !== key || inputId !== activeInput() || controller.signal.aborted) throw Error('enterprise_input_denied');
+            if (controller.signal.aborted) return;
+            if (approval.credentialEnv !== key || inputId !== activeInput()) throw Error('enterprise_input_denied');
+            if (stopped?.inputId === inputId) return fail(stopped.code);
+            if (confirming === inputId) {
+                res.writeHead(503).end('enterprise_usage_pending');
+                return;
+            }
             authorized = true;
             const at = Date.now();
             const upstream = await fetch(baseUrl.replace(/\/$/, '') + '/responses', {
@@ -80,34 +129,72 @@ export async function hostedEnterprise(config: CodexHostedDotConfig, activeInput
                 signal: AbortSignal.any([controller.signal, AbortSignal.timeout(600_000)]),
                 headers: { authorization: 'Bearer ' + credential, 'content-type': 'application/json', accept: 'text/event-stream' },
             });
+            if (upstream.status === 401 || upstream.status === 403) {
+                stopped = { inputId, code: 'enterprise_request_denied' };
+                fail(stopped.code);
+                await upstream.body?.cancel();
+                return;
+            }
             if (!upstream.ok || !upstream.body || !upstream.headers.get('content-type')?.startsWith('text/event-stream')) {
                 await upstream.body?.cancel();
                 res.writeHead(upstream.ok ? 502 : upstream.status).end();
                 return;
             }
-            let recorded = false;
-            const parser = createParser({ onEvent({ data }) {
+            // A chunk boundary can fall just before the final SSE newline. Never
+            // forward any part of a completion before its receipt is confirmed.
+            let result: Result | undefined, frames = '';
+            const parser = createParser({ onEvent({ data, event: name, id }) {
                 if (data === '[DONE]') return;
                 const event = JSON.parse(data);
+                if (event.type === 'response.failed' || event.type === 'error') {
+                    const code = event.response?.error?.code ?? event.error?.code ?? event.code;
+                    if (['permission_denied', 'invalid_api_key', 'unauthorized', 'forbidden'].includes(code))
+                        throw Error('enterprise_request_denied');
+                }
                 if (event.response?.model !== undefined && event.response.model !== route.code) throw Error('enterprise_response_invalid');
+                frames += (id ? 'id: ' + id + '\n' : '') + (name ? 'event: ' + name + '\n' : '')
+                    + 'data: ' + data.replaceAll('\n', '\ndata: ') + '\n\n';
                 if (event.type !== 'response.completed' && event.type !== 'response.incomplete') return;
-                if (recorded || event.response?.model !== route.code) throw Error('enterprise_response_invalid');
-                approval.record({ ...route, kind: 'request', at, usage: responseCounts(event.response.usage) });
-                recorded = true;
+                if (result || event.response?.model !== route.code) throw Error('enterprise_response_invalid');
+                result = { ...route, kind: 'request', at, usage: responseCounts(event.response.usage) };
             } });
             const decoder = new TextDecoder();
-            res.writeHead(200, { 'content-type': 'text/event-stream' });
+            res.setHeader('content-type', 'text/event-stream');
             for await (const chunk of upstream.body) {
                 parser.feed(decoder.decode(chunk, { stream: true }));
-                if (!res.write(chunk)) await once(res, 'drain', { signal: controller.signal });
+                if (result) {
+                    confirming = inputId;
+                    try {
+                        await confirmReceipt(approval, requestId, result);
+                    } catch (error) {
+                        const code = error instanceof Error && error.message === 'enterprise_usage_conflict'
+                            ? 'enterprise_usage_conflict' : 'enterprise_usage_unconfirmed';
+                        stopped = { inputId, code };
+                        console.error('[HostedDot]', code, requestId);
+                        try {
+                            savePrivate(join(config.directory, 'usage-unconfirmed-' + requestId + '.json'),
+                                { code, requestId, inputId, sessionId: config.sessionId, result });
+                        } catch { console.error('[HostedDot] enterprise_usage_evidence_write_failed', requestId); }
+                        return fail(code);
+                    } finally { confirming = undefined; }
+                    res.end(frames);
+                    return;
+                }
+                if (frames && !res.write(frames)) await once(res, 'drain', { signal: controller.signal });
+                frames = '';
             }
-            if (!recorded) throw Error('enterprise_receipt_missing');
-            res.end();
-        } catch {
+            throw Error('enterprise_receipt_missing');
+        } catch (error) {
+            if (checking && error instanceof Error && ['enterprise_request_denied', 'enterprise_model_denied',
+                'enterprise_input_denied', 'mcp_enterprise_binding_denied', 'enterprise_binding_missing'].includes(error.message)) {
+                stopped = { inputId: checking, code: 'enterprise_request_denied' };
+                return fail(stopped.code);
+            }
             if (authorized) console.error('[HostedDot] enterprise_response_or_receipt_unconfirmed');
             if (res.headersSent) res.destroy();
             else if (authorized) res.writeHead(502).end('enterprise_response_unconfirmed');
-            else res.writeHead(403).end('enterprise_request_denied');
+            else if (temporary(error)) res.writeHead(503).end('enterprise_authorization_unavailable');
+            else fail('enterprise_request_denied');
         }
     });
     server.listen(0, '127.0.0.1');
