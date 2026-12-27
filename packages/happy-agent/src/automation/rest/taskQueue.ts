@@ -464,7 +464,9 @@ export class TaskQueue {
             const key = payloadKey = this.payloadKey(!stored);
             const sealed = stored && typeof stored === 'object' && 'sealed' in stored && typeof (stored as { sealed?: unknown }).sealed === 'string'
                 ? (stored as { sealed: string }).sealed : undefined;
-            const signature = sealed ? hash(`${key.toString('hex')}\0${sealed}\0${canonicalBody(this.policy)}`) : undefined;
+            const signatureOf = (payload: string, policy: ConcurrencyPolicy) =>
+                hash(`${key.toString('hex')}\0${payload}\0${canonicalBody(policy)}`);
+            const signature = sealed ? signatureOf(sealed, this.policy) : undefined;
             const hit = signature && this.verifiedCache?.signature === signature ? this.verifiedCache : undefined;
             let migrated = false;
             let saved: unknown = null;
@@ -565,13 +567,20 @@ export class TaskQueue {
                 if (Buffer.byteLength(payloadJSON) > 40 * 1024 * 1024) throw new ApiError('QUEUE_CAPACITY_EXCEEDED',503);
                 const sealed = sealQueuePayload(payloadJSON, key);
                 try {
+                    let verified: State | undefined;
                     this.store.set('queue', sealed, staged => {
                         const { json, value } = openQueuePayload(staged, key);
                         validateQueueState(value);
                         decodeCandidates(value);
                         decodeDispatch(value);
                         if (json !== payloadJSON) throw new QueueLedgerError('content');
+                        verified = value;
                     });
+                    // Reuse the authenticated readback only after atomic publication.
+                    // The next transaction still compares the on-disk payload, key and policy.
+                    if (verified) this.verifiedCache = {
+                        signature: signatureOf(sealed.sealed, verified.policy), state: verified, canonicalJson: JSON.stringify(verified),
+                    };
                 } catch (error) {
                     if (error instanceof QueueLedgerError)
                         throw new QueueLedgerError(error.queuePhase, 'QUEUE_WRITE_REJECTED');

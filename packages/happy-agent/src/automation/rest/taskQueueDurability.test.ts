@@ -66,6 +66,20 @@ function corruptStagedWrite(f: ReturnType<typeof fixture>, matches: (clear: Buff
     return () => expect(injected).toBe(true);
 }
 
+it('reuses the verified write without retaining caller objects and sees another writer immediately', () => {
+    const f = fixture();
+    const other = new TaskQueue(f.directory);
+    const accepted = f.queue.enqueue(f.request);
+    const verified = f.queue['verifiedCache'];
+    expect(verified).toBeDefined();
+    accepted.text = 'changed by caller';
+    expect(f.queue.taskByRequest('grant', 'send')?.text).toBe('original');
+    expect(f.queue['verifiedCache']).toBe(verified);
+    other.enqueue({ ...f.request, requestID: 'second' });
+    expect(f.queue.taskByRequest('grant', 'second')?.text).toBe('original');
+    expect(f.queue['verifiedCache']).not.toBe(verified);
+});
+
 it('rejects authenticated bad UTF-8 even if a lossy decoder would parse it as JSON', () => {
     const f = fixture();
     f.queue.noteScheduler('fixture-scheduler');

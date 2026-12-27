@@ -935,7 +935,12 @@ export function createGateway(options: GatewayOptions) {
         // Serialize only supplements for the same original send. Re-offer its existing
         // claim first. The original running task and unrelated sessions stay independent.
         const steering = new Set<string>();
-        const job = [...jobs.values()].find(j => {
+        // A coalesced settings read can otherwise sit behind many background
+        // receipt reads. Only prioritize its first offer, never the receipt slot.
+        const waiting = [...jobs.values()];
+        const interactive = body.readSlot === 'receipt' ? undefined : waiting.find(j =>
+            j.workerID === registration.id && j.command.ownerCatalog === true && !j.delivered && j.deadline > now());
+        const job = interactive ?? waiting.find(j => {
             if (j.workerID !== registration.id || j.deadline <= now() || body.sendFence !== 1 && j.intent?.fingerprint.startsWith(fencedSend)) return false;
             if (body.readSlot && j.command.method !== 'requests.get'
                 && !(body.readSlot === 'status' && (j.command.method === 'sessions.status'

@@ -611,8 +611,14 @@ describe('REST option discovery and allowlisted task creation', () => {
         await poll('status');
         const response = r.client.request('GET', '/options?machineID=machineA', undefined, grant);
         expect((await poll('receipt')).data).toBeNull();
-        expect((await poll('status')).data?.command.method).toBe('options.list');
+        const editor = r.ownerRequest('/dispatch-catalog?machineID=machineA');
+        expect((await poll('receipt')).data).toBeNull();
+        expect((await poll('status')).data?.command.ownerCatalog).toBe(true);
+        const normal = (await poll('status')).data;
+        expect(normal.command.method).toBe('options.list');
+        expect(normal.command.ownerCatalog).toBeUndefined();
         expect((await response).error.code).toBe('CATALOG_TIMEOUT');
+        expect((await editor).body.error.code).toBe('CATALOG_TIMEOUT');
         expect(r.audit).toContainEqual(expect.objectContaining({ method: '/happy-control/v1/options',
             status: 503, claimWaitMs: expect.any(Number) }));
         expect(r.spawnCount).toBe(0);
