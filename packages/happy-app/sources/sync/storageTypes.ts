@@ -253,7 +253,7 @@ export const MetadataSchema = z.object({
     permissionMode: z.string().nullish(),
     hostedDotAgent: z.literal('agy').optional(),
     codexSpeed: z.object({ turnId: z.string(), requested: z.enum(['standard', 'fast']), sent: z.enum(['priority', 'default']), confirmed: z.string().optional() }).optional(),
-    hostedDotSettings: z.object({ speed: z.enum(['standard', 'fast']).optional(), agent: z.enum(['codex', 'claude']).optional(), model: z.string(), effort: z.string() }).optional(),
+    hostedDotSettings: z.object({ enterprise: z.literal(true).optional(), speed: z.enum(['standard', 'fast']).optional(), agent: z.enum(['codex', 'claude']).optional(), model: z.string(), effort: z.string() }).optional(),
     modelMode: z.string().nullish(),
     effortLevel: z.string().nullish(),
     // Passthrough so read-modify-write metadata updates from this app never

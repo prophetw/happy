@@ -154,7 +154,7 @@ function DotRow({ dot, projects, machineLabel, onOpen, onEdit, onClone, disabled
                 <Text style={{ color: session?.thinking ? theme.colors.textLink : theme.colors.textSecondary, fontSize: 12 }}>{status}{dot.settings ? ` · ${dot.settings.agent} / ${dot.settings.model} / ${dot.settings.effort}${dot.settings.speed === 'fast' ? ' / ⚡ Fast' : ''}` : ''}</Text>
             </View><Ionicons name="chevron-forward" size={17} color={theme.colors.textSecondary} />
         </Pressable>
-        {onClone && <Pressable accessibilityRole="button" accessibilityLabel={`复制 ${dot.name}`} disabled={disabled} onPress={onClone}
+        {onClone && !session?.metadata?.hostedDotSettings?.enterprise && <Pressable accessibilityRole="button" accessibilityLabel={`复制 ${dot.name}`} disabled={disabled} onPress={onClone}
             style={({ pressed }) => ({ padding: 12, opacity: disabled || pressed ? 0.5 : 1 })}>
             <Ionicons name="copy-outline" size={19} color={theme.colors.textSecondary} />
         </Pressable>}
@@ -318,7 +318,10 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     const launchValid = !invalidChanges.length && !(launchChanged && dispatchOptions.loading);
     const FOLLOW_MACHINE_MODEL = '__follow_machine__';
     const isLocalHost = Boolean(snapshot?.localDotHost);
-    const followMachine = isLocalHost && model === FOLLOW_MACHINE_MODEL;
+    // Session metadata only narrows the picker. The host checks every model request.
+    const hosted = useSession(editing?.sessionId ?? '')?.metadata?.hostedDotSettings;
+    const enterprise = hosted?.enterprise === true;
+    const followMachine = !enterprise && isLocalHost && model === FOLLOW_MACHINE_MODEL;
     const chatSettingsChanged = Boolean(editing && (
         editing.settings
             ? (!followMachine && (model !== editing.settings.model || effort !== editing.settings.effort || speed !== editing.settings.speed))
@@ -425,8 +428,9 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
         ...(agyAvailable ? [{ key: 'agy', label: 'AGY' }] : []),
     ];
     const agentLabel = { codex: 'Codex', claude: 'Claude Code', agy: 'AGY' }[activeAgent];
-    const modelOptions = chatCatalog(activeAgent).options;
-    const allowFollowOption = isLocalHost && !cloning && (!editing || !editing.settings);
+    const options = chatCatalog(activeAgent).options;
+    const modelOptions = enterprise ? options.filter(option => option.code === hosted.model) : options;
+    const allowFollowOption = !enterprise && isLocalHost && !cloning && (!editing || !editing.settings);
     const chatSettingsValid = (editing && !chatSettingsChanged) || followMachine || modelOptions.some(o => o.code === model && o.thinkingLevels.includes(effort)
         && (speed !== 'fast' || o.serviceTiers?.includes('priority')));
     const modelChoices = [
@@ -617,7 +621,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                                     ? 'Dot 对话：跟随本机当前模型配置 · 创建后生效'
                                     : `Dot 对话：${activeAgent} · 创建后生效`}
                     </Text>
-                    <Text style={s.muted}>模型</Text>
+                    <Text style={s.muted}>{enterprise ? '企业模型 · 由宿主授权' : '模型'}</Text>
                     <View style={s.choiceField}><DotChoicePicker title="对话模型" value={model} label={modelLabel} choices={modelChoices}
                         disabled={Boolean(formPending) || !modelChoices.length} onSelect={selectModel} /></View>
                     <Text style={s.muted}>推理强度</Text>
@@ -626,7 +630,9 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                     {activeAgent === 'codex' && !followMachine && <CodexSpeedPicker title="对话速度"
                         supported={!!selectedModel?.serviceTiers?.includes('priority')} value={speed}
                         disabled={Boolean(formPending)} onChange={setSpeed} />}
-                    {!modelOptions.length && <Text style={s.muted}>{isLocalHost
+                    {!modelOptions.length && <Text style={s.muted}>{enterprise
+                        ? '未找到可用的企业模型，请刷新或联系管理员核对授权。'
+                        : isLocalHost
                         ? '当前未读取到本机模型目录。已可用的本机 Codex 可直接使用，无需额外 API Key；如尚未连接模型，请从 Windows 本机配置控制台完成 Codex 登录或模型配置后刷新。'
                         : !preferences.value ? '正在等待账号模型设置。'
                         : nativeOptionsFor(activeAgent).length ? '账号可见选项与此宿主的模型、推理档位没有交集。请调整模型设置或选择其他后端。'

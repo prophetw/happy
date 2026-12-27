@@ -591,7 +591,9 @@ export const SessionView = React.memo((props: { id: string; dotExecution?: boole
                         ? worktree.workspaceName ?? headerGit.subtitle ?? worktree.projectName
                         : headerProps.title}
                 titleSegments={simple ? null : headerTitleSegments}
-                subtitle={simple || testloopDots?.kind === 'dot' ? undefined
+                subtitle={testloopDots?.kind === 'dot' && session?.metadata?.hostedDotSettings?.enterprise
+                    ? `企业模型 · ${session.metadata.hostedDotSettings.model}`
+                    : simple || testloopDots?.kind === 'dot' ? undefined
                     : gitUnavailable && isDataReady ? `Git · ${t('common.error')}`
                     : showTabStrip
                         ? t('sessionsFilter.worktreeTabs', { count: worktree.tabCount })

@@ -372,7 +372,7 @@ export type Metadata = {
   /** Saved choices read by the session composer. */
   hostedDotAgent?: 'agy',
   codexSpeed?: { turnId: string; requested: 'standard' | 'fast'; sent: 'priority' | 'default'; confirmed?: string },
-  hostedDotSettings?: { speed?: 'standard' | 'fast'; agent?: 'codex' | 'claude'; model: string; effort: string },
+  hostedDotSettings?: { enterprise?: true; speed?: 'standard' | 'fast'; agent?: 'codex' | 'claude'; model: string; effort: string },
   hostedDotThreadId?: string,
   modelMode?: string | null,
   effortLevel?: string | null,

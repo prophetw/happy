@@ -157,6 +157,8 @@ export function formatDotProjectSummary(project: DotMachineProject, machineLabel
     return [name, machineLabel, project.sourceLabel].filter(Boolean).join(' · ');
 }
 const projectErrors: Record<string, string> = {
+    enterprise_model_denied: '企业模型授权未通过，请刷新并核对宿主允许的对话模型。',
+    enterprise_requires_isolated_workspace: '企业工作台只允许使用已绑定的 Dot，无法新建或复制。',
     dot_edit_version_conflict: '其他设备已更新这个 Dot。请刷新并重新打开编辑，核对后再保存。',
     dot_project_catalog_unavailable: '暂时无法读取机器和项目。请确认项目执行器在线，然后刷新项目。',
     dot_project_catalog_invalid: '控制服务返回的机器或项目路径格式异常。请升级宿主或核对 Control 服务后重试。',

@@ -42,7 +42,7 @@ vi.mock('@/sync/storage', () => ({
         { id: '9c2c1c7e-28f3-4e9c-a77a-3064f31c3386', metadata: { host: '4090Wsl2' } },
     ],
     storage: { getState: () => ({ sessions: {} }) },
-    useSession: () => ({ presence: 'online', thinking: false }),
+    useSession: (id: string) => ({ presence: 'online', thinking: false, metadata: mocks.data?.sessions?.[id] }),
 }));
 vi.mock('@/sync/sync', () => ({ sync: { ensureSessionReady: vi.fn() } }));
 vi.mock('@/sync/serverConfig', () => ({ getServerUrl: () => 'http://test', isDotSetupWeb: () => false }));
@@ -324,6 +324,30 @@ it.each(['create', 'update', 'delete', 'clear'])('opens the editor with target-s
     await act(async () => renderer.unmount());
 });
 
+
+it('limits the enterprise picker to the bound session model and never submits an identity', async () => {
+    const settings = { agent: 'codex', model: 'approved', effort: 'high' };
+    const snapshot = { workspaceId: 'workspace-id', ok: true, dots: [{ ...dot, settings }], cloneDotEditor: 1,
+        modelOptions: ['other', 'approved'].map(code => ({ code, value: code, thinkingLevels: ['low', 'high'], defaultThinkingLevel: 'high' })) };
+    mocks.data = { projection: { snapshot, receipts: {} }, sessions: {
+        [dot.sessionId]: { hostedDotSettings: { ...settings, enterprise: true } },
+    } };
+    const props = { session: { id: 'workspace-session' } as any, workspaceId: 'workspace-id', active: true };
+    let renderer!: ReturnType<typeof create>;
+    await act(async () => { renderer = create(React.createElement(DotsWorkspacePanel, props)); });
+    expect(button(renderer, '复制 写作助理')).toBeUndefined();
+    await press(button(renderer, '管理 写作助理'));
+    const picker = renderer.root.findAllByType('NativeOptionsPicker').find((n: any) => n.props.title === '对话模型')!;
+    expect(picker.props.sections[0].options).toEqual([{ key: 'approved', label: 'approved' }]);
+    await pick(renderer, '对话模型', 'other');
+    await pick(renderer, '对话推理强度', 'low');
+    await press(button(renderer, '保存 Dot'));
+    const command = mocks.submit.mock.calls[0][0];
+    expect(command.settings).toEqual({ ...settings, effort: 'low' });
+    expect(command).not.toHaveProperty('enterprise');
+    expect(command).not.toHaveProperty('memberId');
+    await act(async () => renderer.unmount());
+});
 
 it('opens the native edit modal, loads settings, and saves effort through the workspace receipt flow', async () => {
     const configuredDot = { ...dot, settings: { agent: 'codex', model: 'gpt-6.1-sol', effort: 'xhigh' } };

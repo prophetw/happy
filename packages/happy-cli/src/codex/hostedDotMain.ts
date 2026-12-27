@@ -1,3 +1,4 @@
+import { hostedEnterprise } from './hostedEnterprise';
 import { hostedChildrenIdle } from './taskSleepProcesses';
 import { resolveIdleSleepMs } from '../daemon/sessionSleepPolicy';
 import { disabledTaskFeatures } from './restrictedTaskFeatures';
@@ -78,6 +79,8 @@ function describeInputFailure(error: unknown, phase: 'start' | 'steer' | 'model'
         : typeof data.message === 'string'
             ? data.message
             : '';
+    if (detailMessage.includes('enterprise_request_denied'))
+        return { code: 'hosted_enterprise_denied', reason: '企业模型授权未通过，请联系管理员核对当前会话和模型权限。' };
     if (/service[_ -]?tier|priority (?:tier|processing)|fast mode/i.test(detailMessage))
         return { code: 'hosted_codex_speed_denied', reason: '账号或服务商拒绝了所选速度，请检查 Fast 权限或改用标准速度。' };
     const classified = classifyCodexErrorInfo(data.codexErrorInfo, Date.now(), detailMessage)
@@ -145,6 +148,7 @@ function createCodexHostedBackend(
     host: HostedDotBackendHost,
     config: CodexHostedDotConfig,
     callbacks: {
+        localKey?: string;
         shouldStop: () => boolean;
         onTransportLost: () => void;
         onEventError: (shouldStop?: boolean) => void;
@@ -198,8 +202,8 @@ function createCodexHostedBackend(
     };
 
     if (existsSync(join(config.codexHome, 'config.toml'))) throw new Error('hosted_requires_isolated_codex_home');
-    validateHostedProviderConfig(config.provider, config.providerConfig);
     const env: Record<string, string> = { CODEX_HOME: config.codexHome };
+    if (callbacks.localKey) env.HAPPY_DOT_LOCAL_KEY = callbacks.localKey;
     for (const name of config.environment) if (process.env[name]) env[name] = process.env[name]!;
     env.CODEX_HOME = config.codexHome;
     env.LOG_FORMAT = 'json';
@@ -428,8 +432,9 @@ function createCodexHostedBackend(
         },
         async readModels() {
             const { options } = await readCodexModelCatalog(client!);
-            host.saveModelsCatalog(options);
-            return options;
+            const catalog = callbacks.localKey ? options.filter(option => option.code === config.model) : options;
+            host.saveModelsCatalog(catalog);
+            return catalog;
         },
         async reconcileNativeThread(allowTimeoutBlock = false) {
             if (!state.inputs.some(row => ['dispatching', 'accepted', 'unknown'].includes(row.status))) return;
@@ -568,7 +573,7 @@ function createCodexHostedBackend(
             return {
                 codexThreadId: state.threadId!,
                 hostedDotThreadId: state.threadId!,
-                hostedDotSettings: settings,
+                hostedDotSettings: callbacks.localKey ? { ...settings, enterprise: true } : settings,
                 modelMode: settings.model,
                 effortLevel: settings.effort,
                 codexCapabilities: { steering: true, asyncUserInput: false },
@@ -604,6 +609,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
             return;
         }
     } catch (error) { releaseRuntimeLock(); throw error; }
+    let enterprise: Awaited<ReturnType<typeof hostedEnterprise>>;
     let backend: HostedDotBackend | undefined, session: ApiSessionClient | undefined;
     let stop = false, active: Promise<void> | undefined, eventError = false, transportLost = false;
     let heartbeat: ReturnType<typeof setInterval> | undefined;
@@ -1119,7 +1125,18 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
             const { createClaudeHostedBackend } = await import('../claude/hostedClaudeRunner');
             backend = createClaudeHostedBackend(backendHost, config as Extract<HostedDotConfig, { runner: 'claude' }>);
         } else {
-            backend = createCodexHostedBackend(backendHost, config as CodexHostedDotConfig, {
+            const codex = config as CodexHostedDotConfig;
+            validateHostedProviderConfig(codex.provider, codex.providerConfig);
+            enterprise = await hostedEnterprise(codex, () => {
+                for (let i = state.inputs.length - 1; i >= 0; i--) {
+                    const row = state.inputs[i];
+                    if (row.epoch === state.epoch && row.origin !== 'task-result'
+                        && (row.status === 'accepted' || row.status === 'dispatching')) return row.id;
+                }
+                return undefined;
+            });
+            backend = createCodexHostedBackend(backendHost, enterprise?.native ?? codex, {
+                localKey: enterprise?.localKey,
                 shouldStop: () => stop,
                 onTransportLost: () => { transportLost = true; },
                 onEventError: (shouldStop = false) => { eventError = true; if (shouldStop) stop = true; },
@@ -1130,7 +1147,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
         const settingsFile = join(dir, 'settings.json');
         const settingsSchema = hostedDotSettingsSchema.strict();
         if (existsSync(settingsFile)) settings = settingsSchema.parse(readPrivate(settingsFile));
-        const supports = (value: typeof settings) => models.some(m => m.code === value.model && m.thinkingLevels.includes(value.effort)
+        const supports = (value: typeof settings) => (!enterprise || value.model === config.model) && models.some(m => m.code === value.model && m.thinkingLevels.includes(value.effort)
             && (value.speed !== 'fast' || m.serviceTiers?.includes('priority')));
         const validateSettings = (value: typeof settings) => {
             if (value.speed && (runner !== 'codex' || (value.speed === 'fast'
@@ -1623,6 +1640,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
         const detail = error instanceof Error ? error.message : String(error);
         throw new Error(detail === state.error ? detail : `${state.error}: ${detail}`);
     } finally {
+        enterprise?.close();
         publishStatus = false;
         clearTimeout(statusTimer);
         endRetryWait();

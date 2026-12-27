@@ -1,5 +1,27 @@
 # Dot MCP 工具连接
 
+## 企业托管对话
+
+企业员工从自己的工作台打开已绑定的 Dot。标题栏显示「企业模型 · 模型代码」，管理表单只列出当前宿主绑定的模型和账号可见档位。第一版支持一名员工、一个隔离工作台、一个托管 Codex Dot 和一条模型路由。个人工作台继续使用原目录。会话元数据中的 `hostedDotSettings.enterprise` 仅用于显示，客户端不提交企业身份、委托或计费信息。
+
+- 企业管理员为员工签发 `/mcp/<委托编号>` 和独立 Bearer。受信 testLoop 宿主通过 `configureEnterprise` 将委托与企业、员工、工作台账号摘要、Dot、会话及有效期绑定，托管凭据并限制工具。业务查询继续使用原有托管 MCP 网关。Enterprise 逐次验证委托与 CRM 身份。只保存普通 MCP 连接不会启用企业选模。
+- 管理员核验有效模型授权后，在宿主设置对应的 `modelId`、执行器、供应商、精确代码、地址、凭据引用和期限。Codex 使用独立目录，`args` 为空，`wire_api=responses`，`requires_openai_auth=false`。运行配置的 `environment` 只列出与 `env_key` 相同的 `TESTLOOP_ENTERPRISE_MODEL_*` 名称。模型凭据由宿主提供。禁止将 Enterprise 管理令牌、CRM 凭据或模型密钥填入对话或模型配置。
+- 在启动宿主的受信环境中将 `HAPPY_ENTERPRISE_USAGE_MODULE` 指向已核验的 testLoop `dist/assistant-enterprise-usage.js` 绝对路径。它在 Happy 托管进程内执行，应由宿主管理员控制。预留的企业模型引用缺少适配模块或密钥时拒绝启动。普通模型无此依赖。
+- Codex 每轮可能多次请求模型。Happy 仅对企业路由启动进程内随机回环端口，以临时密钥接收流式 Responses 请求。每次请求及重试调用宿主 `authorizeEnterpriseRequest` 校验当前输入、会话与路由，获准后才向固定 `baseUrl/responses` 发送。拒绝重定向。仅当结束事件给出匹配的实际模型代码时才调用宿主 `record`。断流、回执写入失败或模型不符需要核查，不能凭对话成功补账。
+- testLoop 在私有 `enterprise-usage` 目录保存逐请求回执。企业登记字段为 `eventId/memberId/modelId/at/usage`。按请求开始毫秒时间登记，`usage` 为普通输入、输出、缓存读、缓存写。兼容服务须明确返回 `input_tokens_details.cached_tokens` 和 `cache_write_tokens` 才能从总输入拆出普通输入。缺项保留 null。禁止使用累计通知、MCP 次数或对话估算量。
+
+Enterprise 当前只有管理员登记接口，需人工核实回执、供应商与模型映射。企业后台的 Chat/Messages 测试地址与 Codex Responses 路由需分别配置。企业模型变更未自动同步至宿主，撤权时须同时撤销宿主绑定和模型访问凭据。真实供应商、企业登录、手机及生产环境仍待独立验收。
+
+### 隔离复验
+
+准备本仓 Happy CLI 构建、Relay Prisma 客户端、Web 导出目录、Codex 和 Playwright。指定只读的 testLoop 与 Enterprise 构建目录。可设置 `HAPPY_E2E_CDP` 使用已授权的浏览器独立上下文。脚本使用临时账号、真实 Relay 和 Codex App Server、脚本化 Responses、回环 CRM 及 Enterprise 临时库。测试脚本独立持有临时管理员会话，模拟核验和登记。只保留关键截图。
+
+```sh
+TESTLOOP_DIST=/path/to/testLoop/dist HAPPY_ENTERPRISE_DIST=/path/to/happy-enterprise/dist \
+TSX_TSCONFIG_PATH=packages/happy-cli/tsconfig.json \
+timeout 180 node --import tsx packages/happy-app/scripts/enterprise-dot.e2e.mjs /path/to/web-export
+```
+
 ## 电脑访问范围和快捷项目
 
 项目选择、已选项目和派活目标显示「机器名 · 短 ID」。客户端优先使用当前账号已解密的机器别名，依次回退到主机名、可用的 Worker 注册名和短 ID。不同机器上的同名项目即使目录相同也可以单独选择。核对完整机器 ID 可展开连接或查看项目列表。

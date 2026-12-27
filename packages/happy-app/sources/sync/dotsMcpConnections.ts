@@ -30,6 +30,8 @@ export async function requestDotsMcp(sessionId: string, request: { action: 'list
 export function dotsMcpError(error: unknown) {
     const code = error instanceof Error ? error.message : '';
     return ({ mcp_revision_changed: '配置已变化，请刷新后重试。', mcp_environment_missing: '宿主缺少配置中引用的环境变量，请先配置并重启宿主。',
+        mcp_enterprise_host_managed: '企业连接由宿主管理，请联系管理员调整授权。',
+        mcp_enterprise_binding_denied: '企业委托无效或已到期，请联系管理员核对当前账号与 Dot。',
         mcp_connection_failed: 'MCP 连接或工具发现失败，请检查服务地址、启动命令、认证和网络。',
         mcp_tool_unavailable: '工具白名单含有服务未提供的工具，请检查 enabled_tools。',
         mcp_invalid_request: 'MCP 配置格式不正确，请核对字段。', mcp_catalog_limit: '工具目录超出上限（128 个）。',
