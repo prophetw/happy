@@ -486,7 +486,8 @@ export function DotSessionContent({ session, metadata, active, children, search,
         </Modal>;
     };
     const panelTab = wide ? sideTab : tab;
-    const sideTabs: SideTab[] = !simple && compactPanel ? ['work', 'todo', 'memory', 'activity', 'about'] : ['work', 'todo', 'memory', 'about'];
+    const sideTabs: SideTab[] = !simple && compactPanel && !desktop
+        ? ['work', 'todo', 'memory', 'activity', 'about'] : ['work', 'todo', 'memory', 'about'];
     const selectTab = (item: Tab) => {
         if (wide && item !== 'chat') setSideTab(item);
         else setTab(item);
@@ -612,13 +613,15 @@ export function DotSessionContent({ session, metadata, active, children, search,
                 ? '当前会话无法查看此 Dot 的资料。' : '正在读取此 Dot 的资料…'}
         </Text>;
     const tools = <>
+        {desktop && !simple && action(tabLabels.activity, () => selectTab('activity'))}
         {!compactPanel && workSelected && action('刷新工作项', () => void data.refresh(), data.refreshing, !wide)}
         {!simple && !compactPanel && action('诊断详情', () => setDiagnosticMode('activity'), !data.ready || !own, !wide)}
         {action(compactPanel ? '管理连接与授权' : '可用连接与项目', () => { setShowTools(false); setManagingConnections(true); }, compactPanel && !own, !wide)}
         {action('清空当前对话', () => { setShowTools(false); void clearConversation(); }, !data.ready || !own || Boolean(pending) || clearConfirming, !wide)}
     </>;
     const more = <Pressable accessibilityRole="button" accessibilityLabel="更多 Dot 操作" accessibilityState={{ expanded: showTools }}
-        onPress={() => setShowTools(value => !value)} style={[button, { alignItems: 'center', minWidth: 44 }]}>
+        aria-expanded={desktop ? showTools : undefined} onPress={() => setShowTools(value => !value)}
+        style={[button, { alignItems: 'center', minWidth: 44 }, desktop && panelTab === 'activity' && { backgroundColor: colors.surfaceSelected }]}>
         <Text style={body}>⋯</Text>
     </Pressable>;
     type Work = NonNullable<typeof detail>['tasks'][number];
@@ -925,8 +928,8 @@ export function DotSessionContent({ session, metadata, active, children, search,
     </>;
     const panel = <View testID="dot-side-panel" style={{ flex: 1, minHeight: 0, display: toolOpen ? 'none' : 'flex' }}>
         {(wide || !compactPanel || showTools) && <View style={{ paddingHorizontal: desktop ? 10 : 16, paddingTop: 10, paddingBottom: 6, flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
-            {wide && <View accessibilityRole="tablist" style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4 }}>
-                {sideTabs.map(item => tabButton(tabLabels[item], sideTab === item, () => selectTab(item)))}
+            {wide && <View accessibilityRole="tablist" style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4, flexGrow: desktop ? 1 : 0 }}>
+                {sideTabs.map(item => tabButton(tabLabels[item], sideTab === item, () => selectTab(item), desktop))}
             </View>}
             {wide && compactPanel && <View style={{ marginLeft: 'auto' }}>{more}</View>}
             {!compactPanel && tools}
@@ -953,6 +956,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
                 </View>}
             </>}
             {aboutSelected ? aboutPanel : todoSelected ? todoPanel : compactPanel && panelTab === 'activity' ? <>
+                {desktop && <Text accessibilityRole="header" style={heading}>{tabLabels.activity}</Text>}
                 {own ? observationPanel('activity') : !workError && <Text accessibilityLiveRegion="polite" style={muted}>正在读取此 Dot 的活动…</Text>}
             </> : !workSelected ? (!compactPanel || own ? observationPanel('memory') : !workError && <Text style={muted}>正在读取此 Dot 的记忆…</Text>) : workView ? workHome : compactPanel || page ? <>
                 <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>

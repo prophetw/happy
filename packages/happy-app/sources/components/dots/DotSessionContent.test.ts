@@ -175,8 +175,23 @@ it('shares one desktop column with tools and keeps the chat mounted and sized to
     expect(expanded).toBeGreaterThan(800);
     expect(renderer.root.findAllByType('Files')).toHaveLength(0);
     expect(renderer.root.findByType('Header').findByType('Pressable')).toBe(panelControl(renderer, '收起工作栏'));
-    await pressControl(renderer, '活动');
     const panel = view('dot-side-panel');
+    const tabs = () => panel.findAllByType('View').find((node: any) => node.props.accessibilityRole === 'tablist').findAllByType('Pressable');
+    expect(tabs().map((node: any) => node.findByType('Text').props.children)).toEqual(['工作', '待办', '记忆', '本 Dot']);
+    expect(panelControl(renderer, '活动')).toBeUndefined();
+    await pressControl(renderer, '更多 Dot 操作');
+    expect(panelControl(renderer, '活动').props.accessibilityRole).toBe('button');
+    expect(panelControl(renderer, '管理连接与授权')).toBeTruthy();
+    expect(panelControl(renderer, '清空当前对话')).toBeTruthy();
+    expect(panel.findAllByType('ObservationPanel')).toHaveLength(0);
+    await pressControl(renderer, '活动');
+    expect(panelControl(renderer, '更多 Dot 操作').props.accessibilityState.expanded).toBe(false);
+    expect(tabs().some((node: any) => node.props.accessibilityState.selected)).toBe(false);
+    const activity = panel.findByType('ObservationPanel');
+    expect(activity.props.mode).toBe('activity');
+    await pressControl(renderer, '更多 Dot 操作');
+    await pressControl(renderer, '活动');
+    expect(panel.findByType('ObservationPanel')).toBe(activity);
     await pressControl(renderer, '收起工作栏');
     expect(view('dot-work-column').props.style.display).toBe('none');
     expect(panelControl(renderer, '展开工作栏')).toBeTruthy();
@@ -195,7 +210,11 @@ it('shares one desktop column with tools and keeps the chat mounted and sized to
     await act(async () => renderer.update(render(false)));
     expect(renderer.root.findAllByType('Preview')).toHaveLength(0);
     expect(panel.props.style.display).toBe('flex');
-    expect(panelControl(renderer, '活动').props.accessibilityState.selected).toBe(true);
+    expect(panel.findByType('ObservationPanel')).toBe(activity);
+    expect(panel.findAllByType('Text').some((node: any) => node.props.accessibilityRole === 'header' && node.props.children === '活动')).toBe(true);
+    await pressControl(renderer, '工作');
+    expect(panelControl(renderer, '工作').props.accessibilityState.selected).toBe(true);
+    expect(panel.findAllByType('ObservationPanel')).toHaveLength(0);
     expect(mounts).toHaveBeenCalledTimes(1);
     await act(async () => renderer.unmount());
 });
@@ -1710,7 +1729,14 @@ it.each(['web', 'ios', 'android'])('switches menus on %s while keeping work and 
     await pressControl(renderer, '工作');
     await pressControl(renderer, '对话');
     await act(async () => renderer.update(React.createElement(DotSessionContent, props)));
-    expect(panelControl(renderer, '活动')).toBeTruthy();
+    expect(panelControl(renderer, '活动').props.accessibilityRole).toBe('tab');
+
+    await act(async () => renderer.root.findAllByType('View').find((node: any) => node.props.onLayout)
+        .props.onLayout({ nativeEvent: { layout: { width: 1200 } } }));
+    await pressControl(renderer, '更多 Dot 操作');
+    expect(panelControl(renderer, '活动').props.accessibilityRole).toBe(platform === 'web' ? 'button' : 'tab');
+    await act(async () => renderer.update(React.createElement(DotSessionContent, { ...props, simple: true })));
+    expect(panelControl(renderer, '活动')).toBeUndefined();
     expect(mounts).toBe(1);
     expect(mocks.submit).not.toHaveBeenCalled();
     await act(async () => renderer.unmount());
