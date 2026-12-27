@@ -39,6 +39,7 @@ import { AnimatedFade } from './AnimatedOverlay';
 import { BubblePressable } from './BubblePressable';
 import { resolveAgentInputPrimaryAction } from './agentInputPrimaryAction';
 import { NativeSettingsMenu, type NativeSettingsMenuGroup, type NativeSettingsMenuOption } from './NativeSettingsMenu';
+import { CodexSpeedPicker, speedReceiptLabel } from './dots/CodexSpeedPicker';
 import { ProviderIcon } from './ProviderIcon';
 import { PickerSheet, PickerSheetOption, PickerSheetSection } from './PickerSheet';
 import { isRigMetadata } from '@/sync/rig';
@@ -83,6 +84,7 @@ interface AgentInputProps {
     availableModes?: PermissionMode[];
     onPermissionModeChange?: (mode: PermissionMode) => void;
     modelMode?: ModelMode | null;
+    codexSpeed?: Pick<React.ComponentProps<typeof CodexSpeedPicker>, 'supported' | 'value' | 'onChange'>;
     availableModels?: ModelMode[];
     onModelModeChange?: (mode: ModelMode) => void;
     effortLevel?: EffortLevel | null;
@@ -1008,7 +1010,14 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
     // ellipsises only when the row really runs out of width.
     const modelLabel = truncateModelLabel(modelName);
     const effortLabel = props.effortLevel?.name;
-    const canOpenModelPicker = availableModels.length > 0 && !!props.onModelModeChange;
+    const speed = props.codexSpeed;
+    const receipt = speed && props.metadata?.codexSpeed;
+    const showSpeed = !!speed && (speed.supported || !!speed.value || !!receipt);
+    // Keep the one-turn setting reachable when model editing is hidden.
+    const separateModelMenu = !!speed && (showModelSettings || showSpeed);
+    // Use the existing scrollable sheet on iOS too. Its native menu only supports single-line choices.
+    const useModelSheet = separateModelMenu && (Platform.OS !== 'web' || screenWidth <= 700);
+    const canOpenModelPicker = showSpeed || (availableModels.length > 0 && !!props.onModelModeChange);
     const canOpenEffortPicker = availableEffortLevels.length > 0 && !!props.onEffortLevelChange;
     const isSandboxEnabled = React.useMemo(() => {
         const sandbox = props.metadata?.sandbox as unknown;
@@ -1572,10 +1581,39 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
     const modelProviderSettingsGroups = modelSettingsGroups.filter((group) => group.key.startsWith('model:'));
     const effortSettingsGroup = modelSettingsGroups.find((group) => group.key === 'effort');
 
-    const renderModelValue = () => (
-        <Text style={styles.mobileModeText} numberOfLines={1}>
-            {useNativeSettingsMenus ? modelLabel : modelName}
-        </Text>
+    const speedSection = showSpeed && (
+        <View style={{ paddingHorizontal: useModelSheet ? 24 : 16, paddingVertical: 8, gap: 4 }}>
+            <CodexSpeedPicker title="本次速度" {...speed} />
+            {receipt && <Text style={{ color: theme.colors.textSecondary, fontSize: 12, lineHeight: 18 }}>
+                {speedReceiptLabel(receipt)}
+            </Text>}
+        </View>
+    );
+
+    const showCombinedEffort = !compactMobileComposer && showModelSettings && canOpenEffortPicker;
+    const modelButton = (
+        <BubblePressable
+            onPress={handleModelPress}
+            disabled={!canOpenModelPicker}
+            hitSlop={6}
+            style={(p) => [
+                styles.mobileModeButton,
+                !compactMobileComposer && { height: 32, paddingRight: 4, gap: 4 },
+                { opacity: p.pressed && canOpenModelPicker ? 0.7 : canOpenModelPicker ? 1 : 0.58 },
+            ]}
+            accessibilityRole="button"
+            accessibilityState={{ expanded: openPicker === 'model', disabled: !canOpenModelPicker }}
+            accessibilityLabel={`${modelTitle}: ${modelName}${speed?.value === 'fast' ? '，本次 Fast' : ''}`}
+        >
+            <Text style={styles.mobileModeText} numberOfLines={1}>{modelName}</Text>
+            {speed?.value === 'fast' && (
+                <Ionicons name="flash" size={14} color={theme.colors.textLink} style={{ flexShrink: 0 }}
+                    accessibilityRole="image" accessibilityLabel="本次速度已选择 Fast" />
+            )}
+            {showCombinedEffort && effortLabel && !(immediateSendButton && screenWidth <= 420) && (
+                <Text style={styles.mobileModeSeparator} numberOfLines={1}>· {effortLabel}</Text>
+            )}
+        </BubblePressable>
     );
 
     const renderEffortValue = () => (
@@ -1679,12 +1717,16 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
             <View style={{ flexDirection: 'column', flex: 1, gap: 2 }}>
                 <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
                     {props.zenMode && <View style={{ flex: 1 }} />}
-                    {!props.zenMode && <View style={styles.actionButtonsLeft}>
+                    {!props.zenMode && <View style={[
+                        styles.actionButtonsLeft,
+                        // Only the model name may truncate. Keep attachment and permission actions reachable.
+                        separateModelMenu && { flexBasis: 'auto', flexShrink: 0, gap: screenWidth <= 700 ? 2 : 8 },
+                    ]}>
                         {props.onPermissionModeChange && (
                             useNativeSettingsMenus ? (
                                 <NativeSettingsMenu
                                     accessibilityLabel={t('settings.title')}
-                                    groups={showModelSettings ? [...permissionSettingsGroups, ...modelSettingsGroups] : permissionSettingsGroups}
+                                    groups={showModelSettings && !separateModelMenu ? [...permissionSettingsGroups, ...modelSettingsGroups] : permissionSettingsGroups}
                                     style={{ width: 40, height: 40 }}
                                 >
                                     <View style={{ width: 40, height: 40, alignItems: 'center', justifyContent: 'center' }}>
@@ -1708,7 +1750,9 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                                         opacity: p.pressed ? 0.7 : 1,
                                     })}
                                 >
-                                    <Octicons name="gear" size={16} color={theme.colors.button.secondary.tint} />
+                                    {separateModelMenu && permissionShortLabel ? renderPermissionValue() : (
+                                        <Octicons name="gear" size={16} color={theme.colors.button.secondary.tint} />
+                                    )}
                                 </Pressable>
                             )
                         )}
@@ -1807,6 +1851,7 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                         {fileButton}
                     </View>}
 
+                    {separateModelMenu && modelButton}
                     {immediateSendButton}
                     <View
                         style={[
@@ -1923,7 +1968,9 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
         </Pressable>
     );
 
-    const desktopSettingsOverlay = !useNativeSettingsMenus && !compactMobileComposer && openPicker === 'permission' ? (
+    const desktopModelOpen = separateModelMenu && !useModelSheet && openPicker === 'model';
+    const showDesktopModels = showModelSettings && (!separateModelMenu || desktopModelOpen);
+    const desktopSettingsOverlay = !useNativeSettingsMenus && !compactMobileComposer && (openPicker === 'permission' || desktopModelOpen) ? (
         <>
             <TouchableWithoutFeedback onPress={closePicker}>
                 <View style={styles.overlayBackdrop} />
@@ -1933,7 +1980,7 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                 { paddingHorizontal: screenWidth > 700 ? 0 : 8 },
             ]}>
                 <FloatingOverlay maxHeight={400} keyboardShouldPersistTaps="always">
-                    <View style={styles.overlaySection}>
+                    {desktopModelOpen ? speedSection : <View style={styles.overlaySection}>
                         <Text style={styles.overlaySectionTitle}>
                             {isCodex
                                 ? t('agentInput.codexPermissionMode.title')
@@ -1948,11 +1995,11 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                             mode.description,
                             () => handleSettingsSelect(mode),
                         ))}
-                    </View>
+                    </View>}
 
-                    {showModelSettings && <View style={{ height: 1, backgroundColor: theme.colors.divider, marginHorizontal: 16 }} />}
+                    {showDesktopModels && (!desktopModelOpen || showSpeed) && <View style={{ height: 1, backgroundColor: theme.colors.divider, marginHorizontal: 16 }} />}
 
-                    {showModelSettings && <View style={{ flexDirection: 'row' }}>
+                    {showDesktopModels && <View style={{ flexDirection: 'row' }}>
                         <View style={{ paddingVertical: 8, flex: 1 }}>
                             <Text style={{
                                 fontSize: 12,
@@ -2059,7 +2106,7 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                 {/* A full-window sheet rather than an overlay inside the
                     composer: Android clips an overlay to the composer's bounds,
                     which left its list unscrollable and taps outside it dead. */}
-                {compactMobileComposer && !useNativeSettingsMenus && openPicker && (
+                {openPicker && ((compactMobileComposer && !useNativeSettingsMenus) || (useModelSheet && openPicker === 'model')) && (
                     <PickerSheet
                         visible
                         title={openPicker === 'permission'
@@ -2086,12 +2133,13 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                                 onPress={() => handleSettingsSelect(mode)}
                             />
                         ))}
-                        {openPicker === 'model' && (availableModels.length > 0 ? availableModelProviderGroups.map((providerGroup, groupIndex) => (
+                        {openPicker === 'model' && speedSection}
+                        {openPicker === 'model' && showModelSettings && (availableModels.length > 0 ? availableModelProviderGroups.map((providerGroup, groupIndex) => (
                             <React.Fragment key={providerGroup.key}>
                                 {/* The provider is named once, with its icon,
                                     above its models. */}
                                 <PickerSheetSection
-                                    separated={groupIndex > 0}
+                                    separated={showSpeed || groupIndex > 0}
                                     title={providerGroup.title}
                                     icon={<ProviderIcon kind={providerGroup.models[0]?.providerKind} size={16} />}
                                 />
@@ -2115,7 +2163,10 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                                 {t('agentInput.model.configureInCli')}
                             </Text>
                         ))}
-                        {openPicker === 'effort' && props.onEffortLevelChange && availableEffortLevels.map((level) => (
+                        {openPicker === 'model' && showCombinedEffort && (
+                            <PickerSheetSection separated title={effortTitle} />
+                        )}
+                        {(openPicker === 'effort' || (openPicker === 'model' && showCombinedEffort)) && props.onEffortLevelChange && availableEffortLevels.map((level) => (
                             <PickerSheetOption
                                 key={level.key}
                                 label={level.name}
@@ -2351,13 +2402,13 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                             )
                         )}
 
-                        {showModelSettings ? (
+                        {showModelSettings || showSpeed ? (
                             <>
                                 {/* Pushes model/effort right, so the effort chip
                                     sits against the send button and the pair does
                                     not drift when either label changes width. */}
                                 <View style={{ flex: 1 }} />
-                                {useNativeSettingsMenus && modelProviderSettingsGroups.length > 0 ? (
+                                {useNativeSettingsMenus && !separateModelMenu && modelProviderSettingsGroups.length > 0 ? (
                                     <NativeSettingsMenu
                                         accessibilityLabel={`${modelTitle}: ${modelName}`}
                                         groups={modelProviderSettingsGroups}
@@ -2366,33 +2417,19 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                                         style={styles.mobileModelMenuFrame}
                                     >
                                         <View style={styles.mobileModelMenuContent}>
-                                            {renderModelValue()}
+                                            <Text style={styles.mobileModeText} numberOfLines={1}>{modelLabel}</Text>
                                         </View>
                                     </NativeSettingsMenu>
-                                ) : (
-                                    <BubblePressable
-                                        onPress={handleModelPress}
-                                        disabled={!canOpenModelPicker}
-                                        hitSlop={6}
-                                        style={(p) => [
-                                            styles.mobileModeButton,
-                                            { opacity: p.pressed && canOpenModelPicker ? 0.7 : canOpenModelPicker ? 1 : 0.58 },
-                                        ]}
-                                        accessibilityRole="button"
-                                        accessibilityLabel={`${modelTitle}: ${modelName}`}
-                                    >
-                                        {renderModelValue()}
-                                    </BubblePressable>
-                                )}
+                                ) : modelButton}
 
                                 {/* The separator lives between the two chips rather
                                     than inside the effort label, which would wrap
                                     it onto its own line in a narrow trigger. */}
-                                {effortSettingsGroup && (
+                                {showModelSettings && effortSettingsGroup && (
                                     <Text style={styles.mobileModeSeparator}>·</Text>
                                 )}
 
-                                {effortSettingsGroup && (
+                                {showModelSettings && effortSettingsGroup && (
                                     useNativeSettingsMenus ? (
                                         <NativeSettingsMenu
                                             accessibilityLabel={effortTitle}
@@ -2539,8 +2576,8 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                         sessionLabel={usageSessionLabel}
                         usageMenuOptions={usageMenuOptions}
                         onMenuOpen={onUsageMenuOpen}
-                        modelLabel={showModelSettings ? props.modelMode?.name : null}
-                        effortLabel={showModelSettings ? props.effortLevel?.name : null}
+                        modelLabel={showModelSettings && !separateModelMenu ? props.modelMode?.name : null}
+                        effortLabel={showModelSettings && !separateModelMenu ? props.effortLevel?.name : null}
                         executionLabel={execution && showModelSettings ? [t('workspaces.executionConfiguration'),
                             execution.model ?? t('workspaces.workerModelUnreported'),
                             ...(execution.effortUnsupported ? [] : [execution.effort ?? t('workspaces.workerEffortUnreported')])].join(' · ') : undefined}

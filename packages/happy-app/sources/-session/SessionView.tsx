@@ -1,4 +1,4 @@
-import { CodexSpeedPicker, speedReceiptLabel, type CodexSpeed } from '@/components/dots/CodexSpeedPicker';
+import type { CodexSpeed } from '@/components/dots/CodexSpeedPicker';
 import { AgentContentView } from '@/components/AgentContentView';
 import { MobileGlassBackdrop } from '@/components/MobileGlass';
 import { AgentGoalBar, type AgentGoalAction } from '@/components/AgentGoalBar';
@@ -1058,7 +1058,8 @@ export function SessionViewLoaded({
     const [speedPick, setSpeedPick] = React.useState<{ id: string; speed: CodexSpeed }>();
     const speed = speedPick && speedPick.id === sessionId ? speedPick.speed : undefined;
     const speedModel = modelMode?.key === 'default' ? session?.metadata?.currentModelCode : modelMode?.key ?? session?.metadata?.currentModelCode;
-    const supportsFast = flavor === 'codex' && !isRig && !isDotSession && !!session?.metadata?.codexCapabilities?.turnSpeed
+    const isCodexChat = flavor === 'codex' && !isRig && !isDotSession;
+    const supportsFast = isCodexChat && !!session?.metadata?.codexCapabilities?.turnSpeed
         && !!session.metadata.models?.some(row => row.code === speedModel && row.serviceTiers?.includes('priority'));
     React.useEffect(() => { setSpeedPick(undefined); }, [sessionId, speedModel, flavor]);
     const fileScope = sessionId && canUseAttachments
@@ -1508,15 +1509,6 @@ export function SessionViewLoaded({
                     <Text style={{ color: theme.colors.textSecondary, fontSize: 13 }}>{supplement ? '切换到普通消息' : mode === 'checking' ? '核对原任务' : mode === 'continue' ? '切换到继续原任务' : '切换到原任务补充'}</Text>
                 </Pressable>}
             </CenteredInputWidth>}
-            {!supplement && !isDotSession && sessionId && (supportsFast || speed || session?.metadata?.codexSpeed) && (
-                <CenteredInputWidth horizontalPadding={sessionInputHorizontalPadding}>
-                    <CodexSpeedPicker title="本次速度" compact supported={supportsFast} value={speed}
-                        onChange={next => setSpeedPick(next && supportsFast ? { id: sessionId, speed: next } : undefined)} />
-                    {session?.metadata?.codexSpeed && <Text style={{ color: theme.colors.textSecondary, fontSize: 11 }}>
-                        {speedReceiptLabel(session.metadata.codexSpeed)}
-                    </Text>}
-                </CenteredInputWidth>
-            )}
             {!supplement && dotDispatchBar && (
                 <CenteredInputWidth horizontalPadding={sessionInputHorizontalPadding}>
                     {dotDispatchBar}
@@ -1532,6 +1524,11 @@ export function SessionViewLoaded({
                 onPermissionModeChange={session && isRigPermissionSelectionEnabled(session.metadata) ? updatePermissionMode : undefined}
                 availableModes={availableModes}
                 modelMode={composerModelMode}
+                codexSpeed={!supplement && isCodexChat && sessionId ? {
+                    supported: supportsFast,
+                    value: speed,
+                    onChange: next => setSpeedPick(next && supportsFast ? { id: sessionId, speed: next } : undefined),
+                } : undefined}
                 availableModels={composerAvailableModels}
                 onModelModeChange={session && !session.metadata?.hostedDotSettings && isRigModelSelectionEnabled(session.metadata) ? updateModelMode : undefined}
                 effortLevel={composerEffortLevel}

@@ -134,6 +134,22 @@ describe('first message session hydration', () => {
         expect(await writer.getSessionEncryption('new-session')!.decryptRaw(batch[0].content))
             .toMatchObject({ role: 'user', content: { type: 'text', text: 'during relay switch' } });
     });
+    it('sends only the Codex speed selected for each message, independently of the previous receipt', async () => {
+        const target = await sessionRecord('codex-session', false, {
+            path: '/test', host: 'test', flavor: 'codex',
+            codexSpeed: { turnId: 'previous', requested: 'fast', sent: 'priority' },
+        });
+        fetchMock.mockResolvedValue({ ok: true, json: async () => ({ sessions: [target] }) });
+        for (const speed of ['fast', undefined, 'standard']) {
+            const onAccepted = vi.fn();
+            await expect(engine.sendMessage('codex-session', 'Next turn', { speed, onAccepted, awaitDelivery: true })).resolves.toBe(true);
+            expect(onAccepted).toHaveBeenCalledOnce();
+            const [message] = JSON.parse(mocks.request.mock.lastCall![1].body).messages;
+            const record = await writer.getSessionEncryption('codex-session')!.decryptRaw(message.content);
+            expect(record?.meta?.speed).toBe(speed);
+        }
+    });
+
     it('preserves the immediate delivery mode through the encrypted message outbox', async () => {
         const target = await sessionRecord('codex-session', false, { path: '/test', host: 'test', flavor: 'codex' });
         fetchMock.mockResolvedValue({ ok: true, json: async () => ({ sessions: [target] }) });
@@ -264,17 +280,25 @@ describe('first message session hydration', () => {
         expect(mocks.alert).not.toHaveBeenCalled();
     });
 
-    it('aborts timed-out refreshes and ignores their late snapshots', async () => {
-        const target = await sessionRecord('new-session');
+    it('aborts timed-out refreshes and ignores their late snapshots without consuming a one-turn speed pick', async () => {
+        const target = await sessionRecord('new-session', false, { path: '/test', host: 'test', flavor: 'codex' });
+        const onAccepted = vi.fn();
         const requests: { signal: AbortSignal; finish: (response: unknown) => void }[] = [];
-        fetchMock.mockImplementation((_url, options) => new Promise(resolve => {
+        fetchMock.mockImplementation((url, options) => new Promise((resolve, reject) => {
             requests.push({ signal: options.signal, finish: resolve });
+            // After three list refreshes the final by-ID lookup awaits fetch's abort rejection.
+            if (url.endsWith('/v1/sessions/new-session')) {
+                options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true });
+            }
         }));
         vi.useFakeTimers();
-        const sending = engine.sendMessage('new-session', 'keep this draft');
+        const sending = engine.sendMessage('new-session', 'keep this draft', { speed: 'fast', onAccepted });
         await vi.advanceTimersByTimeAsync(13_000);
+        expect(requests).toHaveLength(4);
+        expect(requests[3].signal.aborted).toBe(false);
+        await vi.advanceTimersByTimeAsync(8000);
         await expect(sending).resolves.toBe(false);
-        expect(requests).toHaveLength(3);
+        expect(onAccepted).not.toHaveBeenCalled();
         expect(requests.every(request => request.signal.aborted)).toBe(true);
         expect(mocks.alert).toHaveBeenCalledOnce();
         expect(mocks.request).not.toHaveBeenCalled();
