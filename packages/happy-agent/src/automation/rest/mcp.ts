@@ -74,7 +74,7 @@ export async function callControlTool(client: ControlClient, grantID: string, na
 }
 /** Create/send stay two durable operations, with deterministic child IDs visible on uncertainty. */
 export async function startTask(client: ControlClient, grantID: string, input: { requestID: string; machineID: string; projectID: string; text: string;
-    options?: { agent?: string; model?: string; permissionMode?: string; effort?: string } }) {
+    options?: { agent?: string; model?: string; permissionMode?: string; effort?: string; speed?: 'standard' | 'fast' } }) {
     identifier.parse(input.requestID);
     const requests = { create: hash(`${input.requestID}:create`), send: hash(`${input.requestID}:send`) };
     let created: any;

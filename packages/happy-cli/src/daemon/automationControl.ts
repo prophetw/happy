@@ -234,8 +234,9 @@ export function createAutomationControl(deps: Dependencies) {
                 // Older workers validate the keys-only shape strictly. The
                 // account policy is filtered by the worker per grant so hidden
                 // items do not leak through the raw catalog here.
-                const agents = catalog.map(({ codebuddy, modelEfforts, currentModel, ...entry }) => ({
+                const agents = catalog.map(({ codebuddy, modelEfforts, fastModels, currentModel, ...entry }) => ({
                     ...entry, ...(req.includeCodeBuddyDetails === true && codebuddy ? { codebuddy } : {}),
+                    ...(req.includeTurnSpeed === true && fastModels ? { fastModels } : {}),
                     ...(req.includeModelEfforts === true && modelEfforts ? { modelEfforts } : {}),
                     ...(req.includeModelEfforts === true && currentModel ? { currentModel } : {}),
                 }));
@@ -271,7 +272,7 @@ export function createAutomationControl(deps: Dependencies) {
                 catch (error) { if (error instanceof OptionsDenied) return { version: 1, errorCode: 'OPTION_DENIED' }; throw error; }
             } else if (Object.values(parsed.data).some(v => v !== undefined)) return { version: 1, errorCode: 'OPTION_DENIED' };
             // Fixed key order: idempotency is stable regardless of caller JSON order.
-            const requested = { agent: parsed.data.agent, model: parsed.data.model, permissionMode: parsed.data.permissionMode, effort: parsed.data.effort };
+            const requested = { agent: parsed.data.agent, model: parsed.data.model, permissionMode: parsed.data.permissionMode, effort: parsed.data.effort, speed: parsed.data.speed };
             const environment = req.taskEnvironment as Record<string, unknown> | undefined;
             if (environment && (typeof environment !== 'object' || Array.isArray(environment) || Object.entries(environment).some(([k,v]) => !['TMPDIR','TMP','TEMP','HAPPY_TASK_ID','HAPPY_TASK_PORT','HAPPY_TASK_ROOT','HAPPY_TASK_TITLE','HAPPY_TASK_RESTRICTION','HAPPY_CODEX_TASK_SLEEP'].includes(k) || typeof v !== 'string' || v.length > 4096))) throw new Error('INVALID_REQUEST');
             const taskTitle = environment?.HAPPY_TASK_TITLE as string | undefined, taskRoot = environment?.HAPPY_TASK_ROOT as string | undefined;

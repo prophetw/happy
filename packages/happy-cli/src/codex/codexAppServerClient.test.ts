@@ -61,6 +61,7 @@ function pushJsonLine(stdout: NodeJS.ReadableStream & { push: (chunk: string) =>
 // Mock child process with stdin/stdout/stderr
 function createMockProcess(opts?: {
     pid?: number;
+    userAgent?: string;
     initializeDelayMs?: number;
     onRequest?: (msg: MockRpcMessage, stdout: NodeJS.ReadableStream & { push: (chunk: string) => void }) => void;
 }) {
@@ -84,7 +85,7 @@ function createMockProcess(opts?: {
             if (msg.method === 'initialize' && msg.id != null) {
                 // Send response on next tick
                 setTimeout(() => {
-                    pushJsonLine(stdout, { id: msg.id, result: { userAgent: 'test' } });
+                    pushJsonLine(stdout, { id: msg.id, result: { userAgent: opts?.userAgent ?? 'test' } });
                 }, initializeDelayMs);
             }
             opts?.onRequest?.(msg, stdout);
@@ -242,6 +243,55 @@ describe('CodexAppServerClient sandbox integration', () => {
         const { CodexAppServerClient } = await import('./codexAppServerClient');
         return new CodexAppServerClient();
     }
+
+    it('requests a single tier independently from Max, restores standard, and never retries a denial', async () => {
+        const { CodexAppServerClient } = await import('./codexAppServerClient');
+        const turns: unknown[] = [];
+        const proc = createMockProcess({ userAgent: 'happy/0.177.4', onRequest(msg, stdout) {
+            if (msg.method === 'thread/start') pushJsonLine(stdout, { id: msg.id,
+                result: { thread: { id: 'parent' }, model: 'astra', modelProvider: 'openai' } });
+            if (msg.method === 'turn/start') {
+                turns.push(msg.params);
+                pushJsonLine(stdout, turns.length === 4 ? { id: msg.id, error: { code: -32600, message: 'priority tier denied' } }
+                    : { id: msg.id, result: { turn: { id: 'turn-' + turns.length } } });
+            }
+        } });
+        mockSpawn.mockReturnValue(proc);
+        const client = new CodexAppServerClient(undefined, { config: { model_provider: 'openai' } });
+        const report = vi.fn();
+        await client.connect();
+        await client.startThread({ cwd: '/fixture' });
+        await client.sendTurn('one', { speed: 'fast', effort: 'max', onSpeedSent: report });
+        expect(report.mock.calls).toEqual([[{ turnId: 'turn-1', requested: 'fast', sent: 'priority' }]]);
+        for (const [threadId, turnId, serviceTier] of [['child', 'turn-1', 'priority'], ['parent', 'old', 'priority'], ['parent', 'turn-1', 'default']]) {
+            pushJsonLine(proc.stdout, { method: 'thread/tokenUsage/updated', params: { threadId, turnId, tokenUsage: { serviceTier } } });
+        }
+        await waitFor(() => report.mock.calls.length === 2);
+        expect(report).toHaveBeenLastCalledWith({ turnId: 'turn-1', requested: 'fast', sent: 'priority', confirmed: 'default' });
+        await client.sendTurn('two');
+        await client.sendTurn('three', { speed: 'standard' });
+        await expect(client.sendTurn('four', { speed: 'fast' })).rejects.toThrow(/priority tier denied/);
+        expect(turns).toHaveLength(4);
+        expect(turns[0]).toMatchObject({ effort: 'max', serviceTierForTurn: 'priority' });
+        for (const turn of turns.slice(1, 3)) expect(turn).toMatchObject({ serviceTierForTurn: 'default' });
+        for (const turn of turns) expect(turn).not.toHaveProperty('serviceTier');
+        await client.disconnect();
+    });
+
+    it.each([['0.177.3', 'openai'], ['0.177.4', 'custom']])('blocks unsupported Fast in %s on %s', async (version, provider) => {
+        const { CodexAppServerClient } = await import('./codexAppServerClient');
+        const requests: string[] = [];
+        mockSpawn.mockReturnValue(createMockProcess({ userAgent: 'happy/' + version, onRequest(msg, stdout) {
+            if (msg.method === 'thread/start') pushJsonLine(stdout, { id: msg.id, result: { thread: { id: 'parent' }, modelProvider: provider } });
+            if (msg.method === 'turn/start') requests.push(msg.method);
+        } }));
+        const client = new CodexAppServerClient(undefined, { config: { model_provider: provider } });
+        await client.connect();
+        await client.startThread({ cwd: '/fixture' });
+        await expect(client.sendTurn('one', { speed: 'fast' })).rejects.toThrow(/不支持|未确认/);
+        expect(requests).toEqual([]);
+        await client.disconnect();
+    });
 
     it('reports goal action support for Codex versions with goal action requests', async () => {
         expect((await clientForVersion('0.140.0')).supportsGoalActions()).toBe(true);

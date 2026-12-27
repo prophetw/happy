@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { CodexSpeedPicker, type CodexSpeed } from './CodexSpeedPicker';
 import { Pressable, Text, TextInput, View } from 'react-native';
 import { useUnistyles } from 'react-native-unistyles';
 import { randomUUID } from 'expo-crypto';
@@ -56,7 +57,7 @@ const reasons: Record<string, string> = {
     continuation_unverified: '无法核实这轮来自独立手动输入，请核对原会话。',
     continuation_wake_unavailable: '原执行会话暂时无法恢复，请检查执行机连接、权限和可用资源后重试',
     continuation_already_requested: '已有续办请求，请刷新工作项核对原回执，勿重复发送',
-    continuation_model_denied: '所选模型不在当前执行器的授权目录内，未切换模型，请重新选择后继续',
+    continuation_model_denied: '所选模型或速度未获当前执行器授权，请核对模型和 Fast 支持后继续',
     steer_conflict: '请求与原记录不一致',
     assistant_dots_invalid_command: '此宿主尚不支持补充或参数无效',
     hosted_task_supplement_target_changed: '原任务已结束、取消或切换轮次',
@@ -130,6 +131,7 @@ export function DotWorkSupplement({ dotSessionId, dot, task, current, input, ref
     const enabled = canSupplement(task) && !submitted;
     const [inputTooLong, setInputTooLong] = React.useState(false);
     const [ignoreError, setIgnoreError] = React.useState(false);
+    const [speed, setSpeed] = React.useState<CodexSpeed>();
     const [selectedModel, setSelectedModel] = React.useState<string>('');
     const [autoError, setAutoError] = React.useState<string>('');
     const [clock, setClock] = React.useState(() => Date.now());
@@ -141,7 +143,7 @@ export function DotWorkSupplement({ dotSessionId, dot, task, current, input, ref
         return () => clearInterval(timer);
     }, [task.retryAt, retryMs]);
     const executionSession = storage.getState().sessions[task.executionSessionId ?? dotSessionId];
-    const { availableModels } = useComposerModes(executionSession, { established: true, dotExecution: true });
+    const { availableModels, modelMode } = useComposerModes(executionSession, { established: true, dotExecution: true });
     const ignoreTurn = async () => {
         const candidate = task.confirmableTurn;
         if (!candidate || !current() || lock.current) return;
@@ -187,7 +189,7 @@ export function DotWorkSupplement({ dotSessionId, dot, task, current, input, ref
             requestID, ...(turnID ? { turnID } : {}), ...(delivery === 'confirm'
                 ? { operation: 'supplement', delivery, text, executionSessionId: task.executionSessionId!, confirmTurnID: candidate!.turnID, confirmSeq: candidate!.seq }
                 : delivery === 'continue' ? { operation: 'supplement', delivery, text, executionSessionId: task.executionSessionId!,
-                    ...(selectedModel ? { model: selectedModel } : {}) }
+                    ...(speed ? { speed } : {}), ...(selectedModel ? { model: selectedModel } : {}) }
                 : delivery ? { operation: 'supplement', delivery, text } : { operation: 'supplement-receipt' }),
         }).catch((): Receipt => ({ requestID, turnID, status: 'pending' }));
         if (mounted.current && current()) {
@@ -195,7 +197,7 @@ export function DotWorkSupplement({ dotSessionId, dot, task, current, input, ref
             if (result.status === 'delivered' || result.status === 'queued') {
                 if (input?.composer.current?.getMessage() === sentText.current) input?.composer.current?.clearMessage();
                 setDraft(previous => previous === sentText.current ? '' : previous);
-                if (resume) refresh?.();
+                if (resume) { setSpeed(undefined); refresh?.(); }
             }
         }
         lock.current = false;
@@ -281,13 +283,13 @@ export function DotWorkSupplement({ dotSessionId, dot, task, current, input, ref
                 <Text style={muted} testID="dot-continue-model-hint">本次续办模型（仅作用于本次，不改默认值）：</Text>
                 <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
                     <Pressable accessibilityRole="button" accessibilityLabel="续办模型 跟随默认" disabled={busy}
-                        onPress={() => setSelectedModel('')} style={{ minHeight: 32, paddingHorizontal: 10, justifyContent: 'center', borderRadius: 8,
+                        onPress={() => { setSpeed(undefined); setSelectedModel(''); }} style={{ minHeight: 32, paddingHorizontal: 10, justifyContent: 'center', borderRadius: 8,
                             backgroundColor: selectedModel === '' ? colors.text : colors.surface }}>
                         <Text style={{ fontSize: 12, color: selectedModel === '' ? colors.surface : colors.text }}>跟随默认</Text>
                     </Pressable>
                     {availableModels.filter(m => !m.disabled).slice(0, 12).map(model => (
                         <Pressable key={model.key} accessibilityRole="button" accessibilityLabel={'续办模型 ' + (model.name || model.key)}
-                            disabled={busy} onPress={() => setSelectedModel(model.key === selectedModel ? '' : model.key)}
+                            disabled={busy} onPress={() => { setSpeed(undefined); setSelectedModel(model.key === selectedModel ? '' : model.key); }}
                             style={{ minHeight: 32, paddingHorizontal: 10, justifyContent: 'center', borderRadius: 8,
                                 backgroundColor: selectedModel === model.key ? colors.text : colors.surface }}>
                             <Text style={{ fontSize: 12, color: selectedModel === model.key ? colors.surface : colors.text }}>{model.name || model.key}</Text>
@@ -296,6 +298,9 @@ export function DotWorkSupplement({ dotSessionId, dot, task, current, input, ref
                 </View>
             </View>}
         </>}
+        {resume && <CodexSpeedPicker title="本次续办速度" disabled={busy || pending} value={speed} onChange={setSpeed}
+            supported={!!executionSession?.metadata?.codexCapabilities?.turnSpeed && !!executionSession.metadata.models?.some(row =>
+                row.code === (selectedModel || executionSession.metadata?.currentModelCode || modelMode?.key) && row.serviceTiers?.includes('priority'))} />}
         {resume && task.autoContinueEnabled && <Text testID="dot-auto-continue-enabled" style={muted}>
             已开启：到达可信恢复时间后将自动发送一次「继续执行」（仅本任务，重启保留，可随时取消）。
         </Text>}

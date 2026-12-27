@@ -305,7 +305,7 @@ export type DotSupplementBinding = {
 };
 type DotSupplementAction = DotSupplementBinding & { requestID: string } & (
     { operation: 'supplement'; delivery: 'immediate' | 'queue'; text: string }
-    | { operation: 'supplement'; delivery: 'continue'; text: string; executionSessionId: string; model?: string }
+    | { operation: 'supplement'; delivery: 'continue'; text: string; executionSessionId: string; model?: string; speed?: 'standard' | 'fast' }
     | { operation: 'supplement'; delivery: 'confirm'; text: string; executionSessionId: string; confirmTurnID: string; confirmSeq: number }
     | { operation: 'supplement-receipt' }
 );

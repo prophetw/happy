@@ -1,9 +1,10 @@
 import * as React from 'react';
+import { CodexSpeedPicker, speedLabel } from './CodexSpeedPicker';
 import { ActivityIndicator, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { useUnistyles } from 'react-native-unistyles';
 import type { DotDispatchOverride } from '@slopus/happy-wire';
 import type { DotDispatchConfig, DotDispatchMachineItem } from '@/sync/dotsWorkspaceRead';
-import { dispatchModelEfforts, dispatchModelLabel, resolveDispatchCatalogModel } from '@/sync/testloopDots';
+import { dispatchSupportsFast, dispatchModelEfforts, dispatchModelLabel, resolveDispatchCatalogModel } from '@/sync/testloopDots';
 import { machineLabels } from '@/sync/machineLabel';
 import { useAllMachines } from '@/sync/storage';
 import { dotPanelColors } from './dotPanelColors';
@@ -33,7 +34,7 @@ function unavailableMachineReason(machine: DotDispatchMachineItem): string | nul
 }
 
 export function hasActiveDotDispatchOverride(value: DotDispatchOverride | null | undefined): value is DotDispatchOverride {
-    return Boolean(value && (value.machineID || value.directory || value.agent || value.model || value.effort || value.workspace));
+    return Boolean(value && (value.machineID || value.directory || value.agent || value.model || value.effort || value.speed || value.workspace));
 }
 
 export function DotComposerDispatchBar({
@@ -99,7 +100,7 @@ export function DotComposerDispatchBar({
             const exec = [
                 activeOverride?.agent ? executorLabel(activeOverride.agent) : undefined,
                 activeOverride?.model ? dispatchModelLabel(mAgent, activeOverride.model) : undefined,
-                activeOverride?.effort,
+                activeOverride?.effort, speedLabel(activeOverride?.speed),
             ].filter(Boolean).join('/');
             if (exec) parts.push(exec);
             const permissionAgent = activeOverride?.agent ?? mAgent?.agent ?? selectedMachineForSummary?.defaultDispatch?.agent;
@@ -117,7 +118,7 @@ export function DotComposerDispatchBar({
                 ? [
                     executorLabel(saved.agent),
                     saved.model ? dispatchModelLabel(mAgent, saved.model) : undefined,
-                    saved.effort,
+                    saved.effort, speedLabel(saved.speed),
                     saved.permissionMode ? dotPermissionModeLabel(saved.agent, saved.permissionMode) : undefined,
                 ].filter(Boolean).join('/')
                 : '跟随 Worker';
@@ -135,7 +136,11 @@ export function DotComposerDispatchBar({
     const draftAgentEntry = draftAgents.find(a => a.agent === (draft.agent ?? draftMachine?.defaultDispatch?.agent ?? draftCatalog?.defaultAgent))
         ?? draftAgents[0];
     const draftModels = draftAgentEntry?.models ?? [];
-    const draftReasoning = dispatchModelEfforts(draftCatalog, draftAgentEntry, draft.model ?? draftMachine?.defaultDispatch?.model);
+    const saved = draftMachine?.defaultDispatch;
+    const inherited = saved?.agent === draftAgentEntry?.agent ? saved : undefined;
+    const draftModel = draft.model ?? inherited?.model;
+    const canFast = dispatchSupportsFast(draftAgentEntry, draftModel);
+    const draftReasoning = dispatchModelEfforts(draftCatalog, draftAgentEntry, draftModel);
     const rawDraftPermissionModes = draftAgentEntry?.permissionModes
         ?? (draftAgentEntry?.agent === 'codex' ? config?.localCodex?.permissionModes : undefined)
         ?? [];
@@ -153,6 +158,7 @@ export function DotComposerDispatchBar({
         : draftMachine && !draftAgents.length ? '此 Dot 没有可用执行器，请在「机器与派活」检查授权。'
         : draft.agent && !draftAgents.some(row => row.agent === draft.agent) ? '执行器不可用，请检查安装与 Dot 授权。'
         : draft.model && !draftModels.includes(draft.model) ? '模型不可用，请在「Dot 派发模型」核对。'
+        : (draft.speed ?? inherited?.speed) === 'fast' && !canFast ? '当前模型或执行端未确认支持 Fast，请选择标准速度。'
         : draft.effort && !draftReasoning.values.includes(draft.effort) ? '所选模型不支持该推理强度。'
         : draftPermission && !allowedDraftPermissions.has(draftPermission) ? '权限模式未授权，请在「机器与派活」核对或恢复继承。'
         : !draftPermission && savedDefaultPermissionInvalid ? '已保存的默认权限当前不可用或已撤销，请在「机器与派活」更新，或本轮显式选择可用权限（不会静默改用其他权限）。' : null;
@@ -164,6 +170,7 @@ export function DotComposerDispatchBar({
             ...(dir ? { directory: dir } : {}),
             ...(draft.agent ? { agent: draft.agent } : {}),
             ...(draft.model ? { model: draft.model } : {}),
+            ...(draft.speed ? { speed: draft.speed } : {}),
             ...(draft.effort ? { effort: draft.effort } : {}),
             ...(draft.workspace ? { workspace: draft.workspace } : {}),
         };
@@ -265,7 +272,7 @@ export function DotComposerDispatchBar({
                                 </View>
                                 <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
                                     {chip('沿用默认/消息指定', () => {
-                                        setDraft(prev => ({ ...prev, machineID: undefined, agent: undefined, model: undefined, effort: undefined }));
+                                        setDraft(prev => ({ ...prev, machineID: undefined, agent: undefined, model: undefined, effort: undefined, speed: undefined }));
                                     }, { selected: !draft.machineID, testID: 'dot-override-machine-default' })}
                                     {machines.map(m => {
                                         const reason = unavailableMachineReason(m);
@@ -277,7 +284,7 @@ export function DotComposerDispatchBar({
                                                 machineID: m.machineID,
                                                 agent: undefined,
                                                 model: undefined,
-                                                effort: undefined,
+                                                effort: undefined, speed: undefined,
                                             }));
                                         }, {
                                             key: m.machineID,
@@ -325,7 +332,7 @@ export function DotComposerDispatchBar({
                                 <View style={{ gap: 8 }}>
                                     <Text style={{ color: colors.text, fontSize: 13, fontWeight: '600' }}>执行 Agent（可选）</Text>
                                     <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
-                                        {chip('沿用默认', () => setDraft(prev => ({ ...prev, agent: undefined, model: undefined, effort: undefined })), {
+                                        {chip('沿用默认', () => setDraft(prev => ({ ...prev, agent: undefined, model: undefined, effort: undefined, speed: undefined })), {
                                             selected: !draft.agent,
                                             testID: 'dot-override-agent-default',
                                         })}
@@ -333,7 +340,7 @@ export function DotComposerDispatchBar({
                                             ...prev,
                                             agent: a.agent,
                                             model: undefined,
-                                            effort: undefined,
+                                            effort: undefined, speed: undefined,
                                         })), {
                                             key: a.agent,
                                             selected: draft.agent === a.agent,
@@ -390,6 +397,10 @@ export function DotComposerDispatchBar({
                                     </View>
                                 </View>
                             )}
+
+                            {!draftCatalog?.fixedAgent && <CodexSpeedPicker title="本次派活速度" supported={canFast}
+                                inherit={inherited?.speed ?? 'standard'} value={draft.speed}
+                                onChange={speed => setDraft(prev => ({ ...prev, speed }))} />}
 
                             {/* 6. Permission mode (single-turn override using real authorized capabilities only) */}
                             {onOncePermissionChange && draftPermissionModes.length > 0 && (

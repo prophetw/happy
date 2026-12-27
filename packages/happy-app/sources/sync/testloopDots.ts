@@ -20,7 +20,7 @@ export function readTestloopDotsMetadata(metadata: unknown): TestloopDotsMetadat
 
 const launchID = z.string().regex(/^[A-Za-z0-9_.:\[\]-]{1,128}$/);
 const launchModel = z.string().regex(/^[A-Za-z0-9_.:\[\]() -]{1,256}$/);
-export const dotDispatchDefaults = z.object({ agent: launchID, model: launchModel.optional(), effort: launchID.optional(),
+export const dotDispatchDefaults = z.object({ agent: launchID, model: launchModel.optional(), speed: z.enum(['standard', 'fast']).optional(), effort: launchID.optional(),
     permissionMode: launchID.optional() }).strict();
 const dispatchTargetID = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
 export const dotDispatchTarget = z.object({ connectionID: dispatchTargetID, machineID: dispatchTargetID }).strict();
@@ -86,6 +86,12 @@ export function dispatchModelLabel(agent: DispatchAgentCatalog | undefined, mode
     return opt?.label ?? model;
 }
 
+export function dispatchSupportsFast(agent: DispatchAgentCatalog | undefined, model?: string) {
+    if (agent?.agent !== 'codex') return false;
+    const resolved = resolveDispatchCatalogModel(agent, model ?? agent.defaultModel);
+    return resolved.status === 'matched' && !!agent.modelOptions?.some(row => row.model === resolved.model && row.supportsFast);
+}
+
 export function dispatchModelEfforts(catalog: DispatchCatalog | null | undefined, agent: DispatchAgentCatalog | undefined, model?: string) {
     if (!agent) return { values: [], defaultEffort: undefined, known: false };
     const targetModel = model ?? agent.defaultModel;
@@ -101,7 +107,7 @@ export function dispatchModelEfforts(catalog: DispatchCatalog | null | undefined
 const dispatchOptions = dotDispatchDefaults.partial().extend({ confirmed: z.boolean() });
 const dotAgentSchema = z.enum(['codex', 'claude', 'agy']);
 export type DotConversationAgent = z.infer<typeof dotAgentSchema>;
-const modelSettings = z.object({ agent: dotAgentSchema.default('codex'), model: z.string().min(1), effort: z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']) }).strict();
+const modelSettings = z.object({ agent: dotAgentSchema.default('codex'), model: z.string().min(1), speed: z.enum(['standard', 'fast']).optional(), effort: z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']) }).strict();
 export const dotCloneModuleSchema = z.enum(['instructions', 'dispatch', 'mcpAndProjects', 'memory', 'todos']);
 export type DotCloneModule = z.infer<typeof dotCloneModuleSchema>;
 export const dotCloneModulesSchema = z.object({
@@ -126,7 +132,7 @@ export const dotCloneResultSchema = z.object({
     warnings: z.array(dotCloneWarningSchema).max(16).optional(),
 }).strict();
 export type DotCloneResult = z.infer<typeof dotCloneResultSchema>;
-const modelOptionSchema = z.object({ code: z.string(), value: z.string(), description: z.string().nullable().optional(), thinkingLevels: z.array(z.string()), defaultThinkingLevel: z.string(), isDefault: z.boolean().optional(), resolvedCode: z.string().min(1).max(256).optional() });
+const modelOptionSchema = z.object({ serviceTiers: z.array(z.string()).optional(), code: z.string(), value: z.string(), description: z.string().nullable().optional(), thinkingLevels: z.array(z.string()), defaultThinkingLevel: z.string(), isDefault: z.boolean().optional(), resolvedCode: z.string().min(1).max(256).optional() });
 export const dotWorkspaceInstruction = z.string().trim().min(1).max(2000);
 export const dotWorkspaceWorkerInstruction = z.string().max(2000);
 export const dotProjectRevision = z.string().regex(/^sha256:[a-f0-9]{64}$/);

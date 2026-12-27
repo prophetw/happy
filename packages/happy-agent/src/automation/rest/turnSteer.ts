@@ -29,7 +29,7 @@ export class TurnSteering {
     constructor(private queue: TaskQueue, private transport: Transport, private grant: Connection,
         private authorization: string, private check: () => Promise<void>,
         private session: (id: string) => Promise<TransportSession>, private checking: () => readonly LegacyCheck[],
-        private validateContinuationModel?: (agent: string, model: string) => Promise<boolean>) {
+        private validateContinuationModel?: (agent: string, model: string, speed?: 'standard' | 'fast') => Promise<boolean>) {
         this.journal = new Journal(join(queue.directory, 'turn-steer', hash(grant.clientID + '\n' + grant.id)));
     }
 
@@ -209,7 +209,11 @@ export class TurnSteering {
         if (meta.path !== workspace.cwd || meta.happyTask && obj(meta.happyTask).taskId !== workspace.id
             || workspace.resolvedOptions && meta.flavor !== obj(workspace.resolvedOptions).agent) return reject();
         const agent = typeof meta.flavor === 'string' ? meta.flavor : undefined;
-        if (body.model && (!agent || !this.validateContinuationModel || !await this.validateContinuationModel(agent, body.model).catch(() => false)))
+        if (body.speed && (agent !== 'codex' || obj(meta.codexCapabilities).turnSpeed !== true))
+            return reject('continuation_model_denied');
+        const targetModel = body.model ?? meta.currentModelCode ?? obj(workspace?.resolvedOptions).model;
+        if ((body.model || body.speed) && (typeof targetModel !== 'string' || !agent || !this.validateContinuationModel
+            || !await this.validateContinuationModel(agent, targetModel, body.speed).catch(() => false)))
             return reject('continuation_model_denied');
         const confirmed = body.delivery === 'confirm' ? { turnID: body.confirmTurnID!, seq: body.confirmSeq! } : undefined;
         if (confirmed) {
@@ -248,7 +252,7 @@ export class TurnSteering {
                 const sendText = appendTaskCloseoutInstruction(body.text, {
                     skip: Boolean(workspace?.permanentReclaim || workspace?.execution.candidate || (workspace && !['legacy', 'worktree'].includes(workspace.execution.mode))),
                 });
-                const sent = await this.transport.send(current, link.localID!, sendText, body.model);
+                const sent = await this.transport.send(current, link.localID!, sendText, body.model, body.speed);
                 if (sent.seq > task.cursor && sent.id) return this.save(entry, 'delivered', 'continuation_submitted');
             } catch { /* Only the persisted Relay localId can resolve a lost response. */ }
             return this.receipt(entry);

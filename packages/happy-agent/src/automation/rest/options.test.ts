@@ -452,6 +452,35 @@ describe('REST option discovery and allowlisted task creation', () => {
     const buddy: OptionCatalogEntry = { agent: 'codebuddy', models: ['default', 'native'], efforts: [],
         defaultEffort: '', defaultModel: 'default', defaultPermissionMode: 'default', permissionModes: ['default', 'fullAccess', 'bypassPermissions'] };
 
+    it('sends Fast only on the first queued request and checks the live session for subsequent overrides', async () => {
+        const live = { ...catalog[0], fastModels: ['gpt-6-sol'], efforts: ['high', 'max'] };
+        const r = await setup({ launchOptions: policy, catalog: () => [live, catalog[1]], executeText: () => 'ok' });
+        const grant = await r.connect();
+        const sent: unknown[] = [];
+        const send = r.transport.send;
+        r.transport.send = (...args: unknown[]) => { sent.push(args[4]); return send(...args); };
+        await r.startWorker();
+        const options = { agent: 'codex', model: 'gpt-6-sol', effort: 'max', speed: 'fast' };
+        const list = await r.client.request('GET', '/options?machineID=machineA', undefined, grant);
+        expect(list.data.modelOptions).toContainEqual(expect.objectContaining({ model: options.model, supportsFast: true }));
+        expect((await create(r, grant, 'wrong', { agent: 'claude', speed: 'fast' })).error.code).toBe('OPTION_DENIED');
+        const task = await create(r, grant, 'speed', options);
+        expect(task.data?.options).toMatchObject(options);
+        const post = (requestID: string, speed?: string) => r.client.request('POST',
+            '/sessions/' + task.data.sessionID + '/messages', { requestID, text: 'test', ...(speed ? { speed } : {}) }, grant);
+        const first = await post('first');
+        await r.waitForSubmitted(grant, 'first');
+        expect((await post('first')).data.queueID).toBe(first.data.queueID);
+        await post('second');
+        await r.waitForSubmitted(grant, 'second');
+        expect(sent).toEqual(['fast', undefined]);
+        expect((await post('old', 'fast')).error.code).toBe('SPEED_UNSUPPORTED');
+        const session = (await r.transport.sessions()).sessions.find((s: { id: string }) => s.id === task.data.sessionID);
+        Object.assign(session.metadata, { flavor: 'codex', currentModelCode: options.model, codexCapabilities: { turnSpeed: true } });
+        await post('third', 'standard');
+        await r.waitForSubmitted(grant, 'third');
+        expect(sent).toEqual(['fast', undefined, 'standard']);
+    }, 15000);
     it('limits machine approval to discovered modes and checks fresh consent at launch', async () => {
         let approved = false, disabled = false;
         const r = await setup({ launchOptions: automatic, catalog: () => [buddy],

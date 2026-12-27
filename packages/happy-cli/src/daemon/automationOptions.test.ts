@@ -11,6 +11,14 @@ describe('automation catalog parity with published Happy machine models', () => 
         claudeModels: { options: [{ code: 'host-claude', value: 'Host Claude' }] },
         agyModels: { options: [{ code: 'Gemini Future (High)', value: 'Gemini Future (High)' }], currentCode: null },
     } as any;
+    it('does not carry the OpenAI priority tier to a configured provider with the same model ID', () => {
+        const source = { ...metadata, codexModels: { options: [
+            { ...metadata.codexModels.options[0], serviceTiers: ['priority'] },
+        ] } };
+        expect(buildAutomationCatalog(source).find(a => a.agent === 'codex')?.fastModels).toEqual(['host-codex']);
+        const byok = { codex: { defaultModel: 'host-codex', models: ['host-codex'] } };
+        expect(buildAutomationCatalog(source, undefined, byok).find(a => a.agent === 'codex')?.fastModels).toBeUndefined();
+    });
     it('offers only supported AGY modes without changing the ambient permission', () => {
         const agy = buildAutomationCatalog(metadata).find(a => a.agent === 'agy')!;
         expect(agy.defaultPermissionMode).toBe('default');

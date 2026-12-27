@@ -23,6 +23,7 @@ export type AutomationAgentCatalog = {
     /** Empty string = no effort flag passed to the CLI. */
     defaultEffort: string;
     modelEfforts?: Record<string, string[]>;
+    fastModels?: string[];
     modelLabels?: Record<string, string>;
     currentModel?: string;
     codebuddy?: CodeBuddyOptionsDetails;
@@ -94,6 +95,9 @@ export function buildAutomationCatalog(
     const reportedDefault = metadata.codexModels?.options.find(m => m.code === defaultCodexModel);
     const defaultCodexEffort = effectiveCodexDefault ? '' : reportedDefault?.thinkingLevels.includes(CODEX_AUTOMATION_DEFAULTS.effort)
         ? CODEX_AUTOMATION_DEFAULTS.effort : reportedDefault?.defaultThinkingLevel ?? '';
+    // A configured provider may reuse the exact slug of a built-in OpenAI model.
+    const fastModels = hasCodexByok || providerOverrides?.codex ? [] : (metadata?.codexModels?.options ?? [])
+        .filter(model => model.serviceTiers?.includes('priority')).map(model => model.code);
     const codexEfforts = new Set<string>();
     for (const m of metadata?.codexModels?.options ?? []) {
         if (hasCodexByok && !codexModels.some(cm => cm.key === m.code)) continue;
@@ -113,6 +117,7 @@ export function buildAutomationCatalog(
     const effectiveClaudeCurrent = providerOverrides?.claude?.defaultModel ?? metadata?.claudeModels?.currentCode;
     const agents: AutomationAgentCatalog[] = [
         { agent: 'codex', models: codexModels, permissionModes: CODEX_PERMISSION_MODES, efforts: [...codexEfforts],
+            ...(fastModels.length ? { fastModels } : {}),
             modelEfforts: Object.fromEntries((metadata?.codexModels?.options ?? []).map(model => [model.code, model.thinkingLevels])),
             defaultModel: defaultCodexModel ?? CODEX_AUTOMATION_DEFAULTS.model, defaultPermissionMode: CODEX_AUTOMATION_DEFAULTS.permissionMode,
             defaultEffort: defaultCodexEffort },

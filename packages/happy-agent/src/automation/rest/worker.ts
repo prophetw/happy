@@ -818,7 +818,7 @@ export class ScopedWorker {
                 const capabilities = await this.transport.rpc(machine, { version: 1, operation: 'capabilities' });
                 if (capabilities.version !== 1 || !Array.isArray(capabilities.operations)
                     || !(capabilities.operations as unknown[]).includes('options')) throw new ApiError('UNSUPPORTED_VERSION', 426);
-                const reply = await this.transport.rpc(machine, { version: 1, operation: 'options', includeCodeBuddyDetails: true, includeModelEfforts: true });
+                const reply = await this.transport.rpc(machine, { version: 1, operation: 'options', includeCodeBuddyDetails: true, includeModelEfforts: true, includeTurnSpeed: true });
                 const parsed = optionCatalogSchema.safeParse(reply);
                 if (!parsed.success) throw new ApiError('UNSUPPORTED_VERSION', 426);
                 const available = parsed.data;
@@ -1478,7 +1478,7 @@ export class ScopedWorker {
         if (capabilities.version !== 1 || !Array.isArray(capabilities.operations)
             || !['create', 'request', 'status', 'cancel', 'options'].every(op => (capabilities.operations as unknown[]).includes(op)))
             throw new ApiError('UNSUPPORTED_VERSION', 426);
-        const reply = await this.transport.rpc(machine, { version: 1, operation: 'options', includeCodeBuddyDetails: true, includeModelEfforts: true });
+        const reply = await this.transport.rpc(machine, { version: 1, operation: 'options', includeCodeBuddyDetails: true, includeModelEfforts: true, includeTurnSpeed: true });
         const catalog = optionCatalogSchema.safeParse(reply);
         if (!catalog.success) throw new ApiError('UNSUPPORTED_VERSION', 426);
         const policy = await this.transport.dispatchModels?.(true);
@@ -1552,17 +1552,17 @@ export class ScopedWorker {
         };
         const { live, projects } = await check();
         const launchPolicy = policyForCodeBuddyApproval(this.registration.launchOptions, live.codebuddyLaunch);
-        const validateContinuationModel = async (agent: string, model: string) => {
+        const validateContinuationModel = async (agent: string, model: string, speed?: ResolvedTaskOptions['speed']) => {
             const parsed = taskOptionsSchema.safeParse({ agent, model });
             if (!parsed.success || !launchPolicy) return false;
             try {
                 const machine = (await this.transport.machines()).find(m => m.id === live.machineID);
                 if (!machine) return false;
                 const reply = await this.transport.rpc(machine, { version: 1, operation: 'options',
-                    includeDiscoveryStatus: true, includeCodeBuddyDetails: true, includeModelEfforts: true });
+                    includeDiscoveryStatus: true, includeCodeBuddyDetails: true, includeModelEfforts: true, includeTurnSpeed: true });
                 const catalog = optionCatalogSchema.safeParse(reply);
                 if (!catalog.success) return false;
-                const resolved = resolveTaskOptions({ agent: parsed.data.agent, model }, launchPolicy, live.options,
+                const resolved = resolveTaskOptions({ agent: parsed.data.agent, model, speed }, launchPolicy, live.options,
                     catalog.data.defaultAgent, catalog.data.agents);
                 return resolved.agent === agent && resolved.model === model;
             } catch { return false; }
@@ -1589,7 +1589,7 @@ export class ScopedWorker {
             const machine = (await this.transport.machines()).find(m => m.id === live.machineID);
             if (!machine) throw new ApiError('MACHINE_UNAVAILABLE', 503);
             const reply = await this.transport.rpc(machine, { version: 1, operation: 'options',
-                includeDiscoveryStatus: true, includeCodeBuddyDetails: true, includeModelEfforts: true });
+                includeDiscoveryStatus: true, includeCodeBuddyDetails: true, includeModelEfforts: true, includeTurnSpeed: true });
             const parsed = optionCatalogSchema.safeParse(reply);
             if (!parsed.success) throw new ApiError('UNSUPPORTED_VERSION', 426);
             await check(true);
@@ -1789,7 +1789,8 @@ export class ScopedWorker {
                 const body = appendTaskCloseoutInstruction(rawBody, {
                     skip: Boolean(w?.permanentReclaim || w?.execution.candidate || (w && !['legacy', 'worktree'].includes(w.execution.mode))),
                 });
-                const send = () => launch.dispatch(() => this.transport.send(s, localID, body));
+                const send = () => launch.dispatch(() => this.transport.send(s, localID, body, undefined,
+                    this.queue.turnSpeed(live.id, id, w)));
                 return w ? withWorkspaceAccess(this.queue,w.id,send) : send();
             },
             rpc: async (m, input) => {
@@ -1858,7 +1859,7 @@ export class ScopedWorker {
         };
         const catalog = async (): Promise<OptionCatalog> => {
             if (!(capabilities.operations as unknown[]).includes('options')) throw new ApiError('UNSUPPORTED_VERSION', 426);
-            const reply = await wrapped.rpc(machine, { version: 1, operation: 'options', includeDiscoveryStatus: true, includeCodeBuddyDetails: true, includeModelEfforts: true });
+            const reply = await wrapped.rpc(machine, { version: 1, operation: 'options', includeDiscoveryStatus: true, includeCodeBuddyDetails: true, includeModelEfforts: true, includeTurnSpeed: true });
             const parsed = optionCatalogSchema.safeParse(reply);
             if (!parsed.success) throw new ApiError('UNSUPPORTED_VERSION', 426);
             return parsed.data;
@@ -2185,8 +2186,14 @@ export class ScopedWorker {
             if (job.sendAttempt && job.sendAttempt.id !== job.id) throw new ApiError('REQUEST_ID_CONFLICT', 409);
             const authorization = leaseFingerprint(live);
             if (live.dotBinding && live.dotAccessRevision) this.queue.rememberDotRevision(authorization, live.dotAccessRevision);
+            if (!accepted && parsed.data.speed) {
+                const meta = obj((session ?? await this.localSession(sessionID)).metadata);
+                const model = meta.currentModelCode ?? obj(w?.resolvedOptions).model;
+                if (meta.flavor !== 'codex' || obj(meta.codexCapabilities).turnSpeed !== true || typeof model !== 'string'
+                    || !await validateContinuationModel('codex', model, parsed.data.speed)) throw new ApiError('SPEED_UNSUPPORTED', 403);
+            }
             const task = this.queue.enqueue({ requestID: command.requestID, grantID: live.id, workerID: this.registration.id, sessionID: String(command.sessionID),
-                workspaceID: w?.id, authorization, text: command.text, resources: accepted?.resources ?? workspaceResources(binding, String(command.sessionID), !!w) }, job.sendAttempt);
+                workspaceID: w?.id, authorization, text: command.text, resources: accepted?.resources ?? workspaceResources(binding, String(command.sessionID), !!w) }, job.sendAttempt, undefined, parsed.data.speed);
             await check(true); return reply(this.queue.receipt(task, this.checking()));
         }
         let sessionCancelTarget: { sessionID: string; requestID: string } | undefined;
@@ -2267,6 +2274,8 @@ export class ScopedWorker {
                             || (w.sessionID && w.sessionID !== data.sessionID)
                             || (w.resolvedOptions && canonicalBody(w.resolvedOptions) !== canonicalBody(data.options)))
                             throw new ApiError('OPTION_DENIED', 403);
+                    } else if (w.options?.speed !== data.options?.speed) {
+                        throw new ApiError('OPTION_DENIED', 403);
                     } else if (w.resolvedOptions && data.options && canonicalBody(w.resolvedOptions) !== canonicalBody(data.options)) {
                         throw new ApiError('REQUEST_ID_CONFLICT', 409);
                     }

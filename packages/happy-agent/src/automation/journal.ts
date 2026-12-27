@@ -12,7 +12,7 @@ export type RecordEntry = {
     sessionID?: string; directory?: string; state: string; messageID?: string; seq?: number;
     cursor?: number;
     /** Raw requested launch options (tasks.create only); never credentials or prompts. */
-    options?: { agent?: string; model?: string; permissionMode?: string; effort?: string };
+    options?: { agent?: string; model?: string; permissionMode?: string; effort?: string; speed?: 'standard' | 'fast' };
 };
 export const hash = (s: string) => createHash('sha256').update(s).digest('hex');
 /** Single-writer claim across processes; no prompt, credential or plaintext log persistence. */

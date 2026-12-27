@@ -11,6 +11,7 @@ export const DotDispatchOverrideSchema = z.object({
   agent: dispatchOverrideOptionSchema.optional(),
   model: dispatchOverrideModelSchema.optional(),
   effort: dispatchOverrideOptionSchema.optional(),
+  speed: z.enum(['standard', 'fast']).optional(),
   workspace: z.enum(['keep', 'reclaim', 'deliver']).optional(),
 }).strict();
 export type DotDispatchOverride = z.infer<typeof DotDispatchOverrideSchema>;
@@ -34,6 +35,7 @@ export const MessageMetaSchema = z.object({
   model: z.string().nullable().optional(),
   /** When true, `model` overrides only this turn and restores the session's active model afterward. */
   modelOneShot: z.boolean().optional(),
+  speed: z.enum(['standard', 'fast']).optional(),
   modelProviderId: z.string().optional(),
   fallbackModel: z.string().nullable().optional(),
   customSystemPrompt: z.string().nullable().optional(),

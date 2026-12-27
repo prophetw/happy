@@ -91,6 +91,13 @@ describe('stripHappySystemBlocks', () => {
 });
 
 describe('hashCodexEnhancedMode', () => {
+    it('keeps queued one-shot speed choices separate at the same effort', () => {
+        const base: CodexEnhancedMode = { permissionMode: 'default', effort: 'max' };
+        expect(new Set([hashCodexEnhancedMode(base), hashCodexEnhancedMode({ ...base, speed: 'fast' }),
+            hashCodexEnhancedMode({ ...base, speed: 'standard' })]).size).toBe(3);
+    });
+
+
     it('separates queued Codex messages with different append system prompts', () => {
         const baseMode: CodexEnhancedMode = {
             permissionMode: 'default',

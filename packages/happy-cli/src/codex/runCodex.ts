@@ -485,6 +485,7 @@ export async function runCodex(opts: {
             ...(message.meta?.modelOneShot === true && modeResolution.model ? { modelOneShot: true } : {}),
             appendSystemPrompt: messageAppendSystemPrompt,
             effort: modeResolution.effort,
+            speed: message.meta?.speed,
         };
         const enqueueResult = await deliverCodexUserInput({
             text: message.content.text,
@@ -492,7 +493,8 @@ export async function runCodex(opts: {
             queue: messageQueue,
             attachments: attachmentsForThisMessage,
             seq: message.seq,
-            immediately: message.meta?.deliveryMode === 'steer' || communicationHandler?.hasBlockingRequests() === true,
+            // A steer joins an existing turn and cannot change its service tier.
+            immediately: !message.meta?.speed && (message.meta?.deliveryMode === 'steer' || communicationHandler?.hasBlockingRequests() === true),
             trySteer: (text, attachments) => trySteer(text, attachments, message.seq),
         });
         if (enqueueResult === 'clear') {
@@ -1257,9 +1259,12 @@ export async function runCodex(opts: {
         logger.debug('[codex]: client.connect done');
         // Catalog failure must not stop a session. The daemon also publishes
         // its catalog for pre-spawn pickers and sessions created by older CLIs.
+        let modelCatalog: ReturnType<typeof readCodexModelCatalog> | undefined;
         const publishModelCatalog = () => {
-            void readCodexModelCatalog(client).then(catalog => {
-                session.updateMetadata(meta => ({ ...meta, models: catalog.options }));
+            modelCatalog = readCodexModelCatalog(client);
+            void modelCatalog.then(catalog => {
+                session.updateMetadata(meta => ({ ...meta, models: catalog.options,
+                    codexCapabilities: { ...metadata.codexCapabilities!, turnSpeed: client.supportsTurnSpeed } }));
             }).catch(error => logger.debug('[codex] Model catalog unavailable:', error));
         };
         if (wakeAfterSeq === undefined) publishModelCatalog();
@@ -1554,7 +1559,16 @@ export async function runCodex(opts: {
 
                 const input: TurnInput = { originalSeq: message.seq, afterSeq: message.seq };
                 activeTurnInput = input;
+                if (message.mode.speed === 'fast') {
+                    const model = message.mode.model ?? threadMode?.model;
+                    const catalog = await modelCatalog?.catch(() => undefined);
+                    if (!catalog?.options.some(row => row.code === model && row.serviceTiers?.includes('priority'))) {
+                        throw Error('当前 Codex 模型或服务商未确认支持 Fast，请选择标准速度');
+                    }
+                }
                 const result = await client.sendTurnAndWait(turnPrompt, {
+                    speed: message.mode.speed,
+                    onSpeedSent: codexSpeed => session.updateMetadata(meta => ({ ...meta, codexSpeed })),
                     model: message.mode.model,
                     approvalPolicy: executionPolicy.approvalPolicy,
                     sandbox: executionPolicy.sandbox,
@@ -1579,7 +1593,9 @@ export async function runCodex(opts: {
             } catch (error) {
                 // Only actual errors reach here (process crash, connection failure, etc.)
                 logger.warn('Error in codex session:', error);
-                const errorMessage = error instanceof Error ? error.message : String(error);
+                const detail = error instanceof Error ? error.message : String(error);
+                const errorMessage = message.mode.speed && /service[_ -]?tier|priority|fast mode/i.test(detail)
+                    ? '所选速度请求失败，请核对账号与服务商权限或改用标准速度。' + detail : detail;
                 messageBuffer.addMessage(`Codex error: ${errorMessage}`, 'status');
                 session.sendSessionEvent({ type: 'message', message: `Codex error: ${errorMessage}` });
                 const classified = classifyExecutorServiceError(errorMessage)

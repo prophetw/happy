@@ -2306,6 +2306,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
                 efforts: entry.efforts, defaultModel: entry.defaultModel, defaultPermissionMode: entry.defaultPermissionMode,
                 defaultEffort: entry.defaultEffort,
                 ...(entry.modelEfforts ? { modelEfforts: entry.modelEfforts } : {}),
+                ...(entry.fastModels ? { fastModels: entry.fastModels } : {}),
                 ...(entry.modelLabels ? { modelLabels: entry.modelLabels } : {}),
                 ...(entry.currentModel ? { currentModel: entry.currentModel } : {}),
                 ...(entry.codebuddy ? { codebuddy: entry.codebuddy } : {}),

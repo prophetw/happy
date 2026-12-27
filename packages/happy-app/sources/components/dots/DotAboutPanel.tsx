@@ -48,6 +48,9 @@ function dispatchSaveError(code: string | null | undefined) {
             return '所选执行器在目标机器上不可用或已被锁定。请刷新派活选项后重新选择。';
         case 'hosted_task_dispatch_model_unavailable':
             return '所选模型在目标机器上不可用。请刷新派活选项后重新选择。';
+        case 'dot_model_speed_unsupported':
+        case 'SPEED_UNSUPPORTED':
+        case 'hosted_task_dispatch_speed_unavailable': return '当前模型或执行端不支持所选速度，请核对目录或选择标准。';
         case 'hosted_task_dispatch_effort_unavailable':
             return '所选推理强度在目标机器上不可用。请刷新派活选项后重新选择。';
         case 'hosted_task_dispatch_permission_unavailable':
@@ -259,6 +262,7 @@ export function DotAboutPanel({ simple = false, dot, editor, global, workerGloba
             const latest = savedDotDispatchDefaults(dot, machineDefaults, change.machineID).savedDispatch;
             return !(change.defaults?.agent === latest?.agent
                 && change.defaults?.model === latest?.model
+                && change.defaults?.speed === latest?.speed
                 && change.defaults?.effort === latest?.effort
                 && change.defaults?.permissionMode === latest?.permissionMode);
         });
@@ -305,6 +309,7 @@ export function DotAboutPanel({ simple = false, dot, editor, global, workerGloba
                 <View style={{ flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', columnGap: 12, rowGap: 2 }}>
                     <Text style={muted}>推理强度</Text>
                     <Text style={value?.effort ? valueText : muted}>{value ? (value.effort ?? '沿用执行器默认推理强度') : '沿用执行端默认'}</Text>
+                    {value?.speed && <Text style={valueText}>{value.speed === 'fast' ? '⚡ Fast' : '标准'}</Text>}
                 </View>
                 <View style={{ flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', columnGap: 12, rowGap: 2 }}>
                     <Text style={muted}>默认权限</Text>

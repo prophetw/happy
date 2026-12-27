@@ -429,7 +429,7 @@ export class AutomationControl {
             const parsed = taskOptionsSchema.safeParse(req.options ?? {});
             if (!parsed.success) throw new ControlError('INVALID_REQUEST');
             // Fixed key order keeps the idempotency fingerprint stable across callers.
-            const options = { agent: parsed.data.agent, model: parsed.data.model, permissionMode: parsed.data.permissionMode, effort: parsed.data.effort };
+            const options = { agent: parsed.data.agent, model: parsed.data.model, permissionMode: parsed.data.permissionMode, effort: parsed.data.effort, speed: parsed.data.speed };
             entry = { requestID, method, machineID, directory, options, createAttempt: this.createAttempt,
                 fingerprint: hash(JSON.stringify({ method, machineID, directory, options })), state: 'unknown' };
         } else {

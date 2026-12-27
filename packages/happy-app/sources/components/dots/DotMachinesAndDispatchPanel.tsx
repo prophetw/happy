@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { CodexSpeedPicker, speedLabel } from './CodexSpeedPicker';
 import { ActivityIndicator, Pressable, StyleSheet, Switch, Text, TextInput, View } from 'react-native';
 import { useUnistyles } from 'react-native-unistyles';
 import { randomUUID } from 'expo-crypto';
@@ -13,7 +14,7 @@ import type { DotDispatchConfig, DotDispatchMachineItem, ReadDotDispatchConfig }
 import { machineLabels } from '@/sync/machineLabel';
 import { useAllMachines, useMachine } from '@/sync/storage';
 import {
-    dispatchModelEfforts,
+    dispatchModelEfforts, dispatchSupportsFast,
     dispatchModelLabel,
     dotProjectError,
     resolveDispatchCatalogModel,
@@ -91,7 +92,7 @@ function sameStringArray(a: readonly string[] | null | undefined, b: readonly st
 function sameDispatchValue(a: DotDispatchValue | undefined, b: DotDispatchValue | undefined): boolean {
     if (!a && !b) return true;
     if (!a || !b) return false;
-    return a.agent === b.agent && (a.model ?? undefined) === (b.model ?? undefined)
+    return a.speed === b.speed && a.agent === b.agent && (a.model ?? undefined) === (b.model ?? undefined)
         && (a.effort ?? undefined) === (b.effort ?? undefined)
         && (a.permissionMode ?? undefined) === (b.permissionMode ?? undefined);
 }
@@ -109,7 +110,7 @@ function formatDispatchSummary(value: DotDispatchValue | null | undefined, catal
     const agentEntry = catalog?.agents.find(a => a.agent === value.agent);
     const modelText = value.model ? dispatchModelLabel(agentEntry, value.model) : undefined;
     const permissionText = value.permissionMode ? dotPermissionModeLabel(value.agent, value.permissionMode) : undefined;
-    return [executorLabel(value.agent), modelText, value.effort, permissionText].filter(Boolean).join(' / ');
+    return [executorLabel(value.agent), modelText, value.effort, speedLabel(value.speed), permissionText].filter(Boolean).join(' / ');
 }
 
 /** Effective permission modes for one machine/executor, narrowed by the Dot's existing scope. */
@@ -921,6 +922,7 @@ export function DotMachinesAndDispatchPanel({
                                                                                 agent: machineDefault?.agent ?? selectedAgentEntry.agent,
                                                                                 ...(machineDefault?.model ? { model: machineDefault.model } : {}),
                                                                                 ...(effortKey ? { effort: effortKey } : {}),
+                                                                                ...(machineDefault?.speed ? { speed: machineDefault.speed } : {}),
                                                                                 ...(machineDefault?.permissionMode ? { permissionMode: machineDefault.permissionMode } : {}),
                                                                             });
                                                                         }
@@ -928,6 +930,12 @@ export function DotMachinesAndDispatchPanel({
                                                                 />
                                                             </View>
 
+                                                            <CodexSpeedPicker title="默认派活速度" disabled={busy || !enabled}
+                                                                supported={dispatchSupportsFast(selectedAgentEntry, machineDefault?.model)}
+                                                                value={machineDefault?.speed}
+                                                                onChange={speed => updateMachineDispatch(machine.machineID, {
+                                                                    ...machineDefault, agent: selectedAgentEntry.agent, speed,
+                                                                })} />
                                                             <Text style={muted}>默认权限</Text>
                                                             <View style={[styles.field, { borderColor: colors.divider }]}>
                                                                 <DotChoicePicker
@@ -953,6 +961,7 @@ export function DotMachinesAndDispatchPanel({
                                                                                 agent: machineDefault?.agent ?? selectedAgentEntry.agent,
                                                                                 ...(machineDefault?.model ? { model: machineDefault.model } : {}),
                                                                                 ...(machineDefault?.effort ? { effort: machineDefault.effort } : {}),
+                                                                                ...(machineDefault?.speed ? { speed: machineDefault.speed } : {}),
                                                                                 permissionMode: permissionKey,
                                                                             });
                                                                         }
@@ -1117,6 +1126,7 @@ export function DotMachinesAndDispatchPanel({
                             if (activeModelDraft?.agent || activeModelDraft?.effort || activeModelDraft?.permissionMode) {
                                 updateMachineDispatch(activeModelMachine.machineID, {
                                     agent: activeModelDraft?.agent ?? activeSelectedAgent.agent,
+                                    ...(activeModelDraft?.speed ? { speed: activeModelDraft.speed } : {}),
                                     ...(activeModelDraft?.effort ? { effort: activeModelDraft.effort } : {}),
                                     ...(activeModelDraft?.permissionMode ? { permissionMode: activeModelDraft.permissionMode } : {}),
                                 });
@@ -1138,6 +1148,7 @@ export function DotMachinesAndDispatchPanel({
                                     updateMachineDispatch(activeModelMachine.machineID, {
                                         agent: activeModelDraft?.agent ?? activeSelectedAgent.agent,
                                         model: modelId,
+                                        ...(activeModelDraft?.speed ? { speed: activeModelDraft.speed } : {}),
                                         ...(activeModelDraft?.effort ? { effort: activeModelDraft.effort } : {}),
                                         ...(activeModelDraft?.permissionMode ? { permissionMode: activeModelDraft.permissionMode } : {}),
                                     });

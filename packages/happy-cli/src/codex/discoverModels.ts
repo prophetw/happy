@@ -10,17 +10,19 @@ const ModelListSchema = z.object({
         supportedReasoningEfforts: z.array(z.object({ reasoningEffort: z.string() })),
         defaultReasoningEffort: z.string(),
         isDefault: z.boolean(),
+        serviceTiers: z.array(z.object({ id: z.string() })).nullish(),
     })),
     nextCursor: z.string().nullish(),
 });
 
 /** Read the installed Codex's catalog without creating a thread or a turn. */
-export async function readCodexModelCatalog(client: Pick<CodexAppServerClient, 'listModels'>) {
+export async function readCodexModelCatalog(client: Pick<CodexAppServerClient, 'listModels'> & Partial<Pick<CodexAppServerClient, 'supportsTurnSpeed'>>) {
     const options: Array<{
         code: string;
         value: string;
         description: string;
         thinkingLevels: string[];
+        serviceTiers?: string[];
         defaultThinkingLevel: string;
     }> = [];
     let currentCode: string | null = null;
@@ -34,6 +36,8 @@ export async function readCodexModelCatalog(client: Pick<CodexAppServerClient, '
             models.add(model.model);
             options.push({
                 code: model.model,
+                ...(client.supportsTurnSpeed && model.serviceTiers?.some(tier => tier.id === 'priority')
+                    ? { serviceTiers: ['priority'] } : {}),
                 value: model.displayName || model.model,
                 description: model.description,
                 thinkingLevels: model.supportedReasoningEfforts.map(level => level.reasoningEffort),

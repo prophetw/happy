@@ -9,6 +9,7 @@ export const MessageMetaSchema = z.object({
     dotTaskId: z.string().min(1).max(128).optional(),
     dotSendRequestId: z.string().min(1).max(128).optional(),
     dispatchOverride: DotDispatchOverrideSchema.optional(),
+    speed: z.enum(['standard', 'fast']).optional(),
     dotConfirmation: DotConfirmationCardSchema.optional(),
     dotConfirmationAction: DotConfirmationActionSchema.optional(),
     // Capability at send time, inside the encrypted payload. New history can

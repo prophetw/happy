@@ -185,6 +185,7 @@ export const MachineMetadataSchema = z.object({
       code: z.string(),
       value: z.string(),
       description: z.string().nullable().optional(),
+      serviceTiers: z.array(z.string()).optional(),
       thinkingLevels: z.array(z.string()),
       defaultThinkingLevel: z.string(),
     })),
@@ -271,6 +272,7 @@ export const MessageMetaSchema = z.object({
   permissionMode: z.string().optional(), // Permission mode for this message
   model: z.string().nullable().optional(), // Model name for this message (null = reset)
   modelOneShot: z.boolean().optional(), // One-turn model override (restores prior model afterward)
+  speed: z.enum(['standard', 'fast']).optional(),
   fallbackModel: z.string().nullable().optional(), // Fallback model for this message (null = reset)
   customSystemPrompt: z.string().nullable().optional(), // Custom system prompt for this message (null = reset)
   appendSystemPrompt: z.string().nullable().optional(), // Append to system prompt for this message (null = reset)
@@ -366,10 +368,11 @@ export type MessageContent = z.infer<typeof MessageContentSchema>
 export type Metadata = {
   /** Encrypted, receipt-bearing Dot RPC with a strict active-turn target. */
   dotSteerVersion?: 1,
-  codexCapabilities?: { steering: boolean; asyncUserInput: boolean },
+  codexCapabilities?: { steering: boolean; asyncUserInput: boolean; turnSpeed?: boolean },
   /** Saved choices read by the session composer. */
   hostedDotAgent?: 'agy',
-  hostedDotSettings?: { agent?: 'codex' | 'claude'; model: string; effort: string },
+  codexSpeed?: { turnId: string; requested: 'standard' | 'fast'; sent: 'priority' | 'default'; confirmed?: string },
+  hostedDotSettings?: { speed?: 'standard' | 'fast'; agent?: 'codex' | 'claude'; model: string; effort: string },
   hostedDotThreadId?: string,
   modelMode?: string | null,
   effortLevel?: string | null,
@@ -378,7 +381,7 @@ export type Metadata = {
    * ACP session config option value (normalized for UI metadata consumers).
    */
   // `code` = protocol value ID, `value` = human label
-  models?: Array<{ code: string; value: string; description?: string | null; thinkingLevels?: string[]; defaultThinkingLevel?: string; resolvedCode?: string }>,
+  models?: Array<{ code: string; value: string; description?: string | null; serviceTiers?: string[]; thinkingLevels?: string[]; defaultThinkingLevel?: string; resolvedCode?: string }>,
   currentModelCode?: string,
   operatingModes?: Array<{ code: string; value: string; description?: string | null }>,
   currentOperatingModeCode?: string,

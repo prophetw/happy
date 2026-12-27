@@ -104,6 +104,7 @@ export const taskOptionsSchema = z.object({
     model: launchModelValue.optional(),
     permissionMode: launchOptionValue.optional(),
     effort: launchOptionValue.optional(),
+    speed: z.enum(['standard', 'fast']).optional(),
 }).strict();
 export type TaskOptions = z.infer<typeof taskOptionsSchema>;
 
@@ -147,6 +148,7 @@ export type OptionCatalogEntry = {
     /** Empty string = no effort flag passed to the CLI. */
     defaultEffort: string;
     modelEfforts?: Record<string, string[]>;
+    fastModels?: string[];
     modelLabels?: Record<string, string>;
     currentModel?: string;
     codebuddy?: CodeBuddyOptionsDetails;
@@ -155,7 +157,7 @@ export type OptionCatalogEntry = {
 export class OptionsDenied extends Error {
     readonly code = 'OPTION_DENIED';
     constructor(readonly reason: 'AGENT_UNAUTHORIZED' | 'CATALOG_REFRESH_REQUIRED' | 'MODEL_UNAVAILABLE'
-        | 'EFFORT_UNSUPPORTED' | 'PERMISSION_UNAUTHORIZED' = 'AGENT_UNAUTHORIZED') { super('OPTION_DENIED'); }
+        | 'SPEED_UNSUPPORTED' | 'EFFORT_UNSUPPORTED' | 'PERMISSION_UNAUTHORIZED' = 'AGENT_UNAUTHORIZED') { super('OPTION_DENIED'); }
 }
 
 /** Wire shape of the daemon's `options` RPC reply. It carries IDs and typed native observations. */
@@ -167,6 +169,7 @@ export const optionCatalogEntrySchema = z.object({
     defaultModel: launchModelValue,
     defaultPermissionMode: launchOptionValue,
     defaultEffort: z.union([launchOptionValue, z.literal('')]),
+    fastModels: z.array(launchModelValue).max(256).optional(),
     modelEfforts: z.record(launchModelValue, z.array(launchOptionValue).max(32)).optional(),
     modelLabels: z.record(launchModelValue, z.string().min(1).max(256)).optional(),
     currentModel: launchModelValue.optional(),
@@ -206,7 +209,7 @@ function expandModelSet(
 ): Set<string> {
     return expandDispatchPolicyModelSet(entry.agent, entryIdentityCandidates(entry), values);
 }
-export const confirmedAgyOptionsSchema = taskOptionsSchema.required().extend({
+export const confirmedAgyOptionsSchema = taskOptionsSchema.omit({ speed: true }).required().extend({
     agent: z.literal('agy'),
     effort: optionCatalogEntrySchema.shape.defaultEffort,
 });
@@ -290,7 +293,7 @@ export function filterCatalogForGrant(catalog: OptionCatalog, workerPolicy: Laun
     return { defaultAgent: catalog.defaultAgent, agents, ...(codebuddy ? { codebuddy } : {}) };
 }
 
-export type ResolvedTaskOptions = { agent: string; model: string; permissionMode: string; effort: string };
+export type ResolvedTaskOptions = { agent: string; model: string; permissionMode: string; effort: string; speed?: TaskOptions['speed'] };
 
 export type DispatchCatalogView = {
     defaultAgent: string;
@@ -505,7 +508,7 @@ export function resolveTaskOptions(requested: TaskOptions, workerPolicy: LaunchO
     };
     const agent = requested.agent ?? dispatchDefaultAgent(dispatchPolicy, defaultAgent, catalog);
     const anyOverride = requested.agent !== undefined || requested.model !== undefined
-        || requested.permissionMode !== undefined || requested.effort !== undefined;
+        || requested.permissionMode !== undefined || requested.effort !== undefined || requested.speed !== undefined;
     // Legacy workers without an allowlist keep the old fixed-launch behaviour.
     if (!workerPolicy) {
         if (anyOverride) throw new OptionsDenied();
@@ -539,7 +542,9 @@ export function resolveTaskOptions(requested: TaskOptions, workerPolicy: LaunchO
     }
     const model = requestedModel ?? defaultModel;
     if (model === undefined) throw new OptionsDenied('MODEL_UNAVAILABLE');
-    const resolved: ResolvedTaskOptions = { agent, model,
+    if (requested.speed && (agent !== 'codex' || (requested.speed === 'fast'
+        && !c.fastModels?.includes(model === 'default' ? c.currentModel ?? model : model)))) throw new OptionsDenied('SPEED_UNSUPPORTED');
+    const resolved: ResolvedTaskOptions = { agent, model, ...(requested.speed ? { speed: requested.speed } : {}),
         permissionMode: requested.permissionMode ?? defaultPermission,
         effort: requested.effort ?? ambientDispatchEffort(dispatchPolicy, c, model, defaultModel) };
     // A stream-only AGY has no implicit approval mode. Only a permitted explicit
@@ -618,11 +623,13 @@ export function dispatchOptionCatalog(catalog: OptionCatalog, worker: LaunchOpti
             const native = entry.agent === 'codebuddy';
             const levels = native ? codeBuddyModelEfforts(view.codebuddy, model) : entry.efforts;
             const fallback = native ? defaultCodeBuddyEffort(levels) ?? '' : entry.defaultEffort;
-            if (!hasLabel && selectable && defaultEffort === fallback && efforts?.length === levels?.length
+            const supportsFast = entry.agent === 'codex' && source.fastModels?.includes(actual);
+            if (!supportsFast && !hasLabel && selectable && defaultEffort === fallback && efforts?.length === levels?.length
                 && (!efforts || efforts.every((level, i) => level === levels?.[i]))) return [];
             return [{
                 agent: entry.agent,
                 model,
+                ...(supportsFast ? { supportsFast: true as const } : {}),
                 ...(hasLabel ? { label } : {}),
                 ...(aliases ? { aliases } : {}),
                 efforts,

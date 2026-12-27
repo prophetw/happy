@@ -8,6 +8,17 @@ const terra = {
 };
 
 describe('readCodexModelCatalog', () => {
+    it('requires a compatible provider and the model priority tier, without inferring support from effort', async () => {
+        const listModels = vi.fn().mockResolvedValue({ data: [
+            { ...terra, serviceTiers: [{ id: 'priority' }] },
+            { ...terra, model: 'legacy', additionalSpeedTiers: ['fast'] },
+        ] });
+        for (const supportsTurnSpeed of [false, true]) {
+            const catalog = await readCodexModelCatalog({ listModels, supportsTurnSpeed });
+            expect(catalog.options.map(x => x.serviceTiers)).toEqual([supportsTurnSpeed ? ['priority'] : undefined, undefined]);
+        }
+    });
+
     it('reads all pages, using model IDs and host effort levels, excluding hidden and duplicate rows', async () => {
         const listModels = vi.fn()
             .mockResolvedValueOnce({ data: [terra, { ...terra, model: 'hidden', hidden: true }], nextCursor: 'page2' })

@@ -136,6 +136,7 @@ type SendMessageOptions = {
     source?: MessageSentSource;
     dotExecution?: boolean;
     dispatchOverride?: DotDispatchOverride;
+    speed?: DotDispatchOverride['speed'];
     oncePermission?: string;
     dotConfirmationAction?: DotConfirmationAction;
     confirmationSeq?: number;
@@ -1389,6 +1390,7 @@ class Sync {
             meta: {
                 sentFrom,
                 ...(options?.deliveryMode ? { deliveryMode: options.deliveryMode } : {}),
+                ...(!isDot && options?.speed ? { speed: options.speed } : {}),
                 ...(isDot && options?.dispatchOverride ? { dispatchOverride: options.dispatchOverride } : {}),
                 ...(isDot && options?.dotConfirmationAction ? { dotConfirmationAction: options.dotConfirmationAction } : {}),
                 ...resolveMessageDeliveryMeta(sendingSession, source === 'new_session', hasPendingUserMessage),

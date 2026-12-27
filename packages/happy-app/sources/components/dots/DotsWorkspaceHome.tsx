@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { CodexSpeedPicker, type CodexSpeed } from './CodexSpeedPicker';
 import { ActivityIndicator, Modal as RNModal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { Modal as GlobalModal } from '@/modal';
 import { randomUUID } from 'expo-crypto';
@@ -150,7 +151,7 @@ function DotRow({ dot, projects, machineLabel, onOpen, onEdit, onClone, disabled
                 {projects && <Text numberOfLines={3} style={{ color: theme.colors.textSecondary, fontSize: 13 }}>
                     {projects.length ? projects.map(p => formatDotProjectSummary(p, machineLabel(p.machineID))).join('\n') : '未添加快捷项目'}
                 </Text>}
-                <Text style={{ color: session?.thinking ? theme.colors.textLink : theme.colors.textSecondary, fontSize: 12 }}>{status}{dot.settings ? ` · ${dot.settings.agent} / ${dot.settings.model} / ${dot.settings.effort}` : ''}</Text>
+                <Text style={{ color: session?.thinking ? theme.colors.textLink : theme.colors.textSecondary, fontSize: 12 }}>{status}{dot.settings ? ` · ${dot.settings.agent} / ${dot.settings.model} / ${dot.settings.effort}${dot.settings.speed === 'fast' ? ' / ⚡ Fast' : ''}` : ''}</Text>
             </View><Ionicons name="chevron-forward" size={17} color={theme.colors.textSecondary} />
         </Pressable>
         {onClone && <Pressable accessibilityRole="button" accessibilityLabel={`复制 ${dot.name}`} disabled={disabled} onPress={onClone}
@@ -186,6 +187,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     const [width, setWidth] = React.useState(0), [creating, setCreating] = React.useState(false);
     const [name, setName] = React.useState(''), [instruction, setInstruction] = React.useState(''), [workerInstruction, setWorkerInstruction] = React.useState('');
     const [agent, setAgent] = React.useState<DotConversationAgent>('codex');
+    const [speed, setSpeed] = React.useState<CodexSpeed>();
     const [model, setModel] = React.useState('gpt-6.1-sol'), [effort, setEffort] = React.useState('xhigh');
     const [dispatchChanges, setDispatchChanges] = React.useState<DotDispatchChange[]>([]);
     const [editing, setEditing] = React.useState<TestloopDot | null>(null);
@@ -269,6 +271,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
             setEffort('');
         } else {
             setAgent(dot.settings?.agent ?? 'codex');
+            setSpeed(dot.settings?.speed);
             setModel(dot.settings?.model ?? 'gpt-6.1-sol'); setEffort(dot.settings?.effort ?? 'xhigh');
         }
         setDispatchChanges([]);
@@ -318,7 +321,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     const followMachine = isLocalHost && model === FOLLOW_MACHINE_MODEL;
     const chatSettingsChanged = Boolean(editing && (
         editing.settings
-            ? (!followMachine && (model !== editing.settings.model || effort !== editing.settings.effort))
+            ? (!followMachine && (model !== editing.settings.model || effort !== editing.settings.effort || speed !== editing.settings.speed))
             : (isLocalHost && !followMachine && Boolean(model) && Boolean(effort))
     ));
     const supportsWorkerInstruction = Boolean(snapshot?.workerInstructionEditor);
@@ -345,7 +348,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                         ...(editInstruction !== editing.instruction ? { instruction: editInstruction.trim() } : {}),
                     } : { name: editName.trim(), instruction: editInstruction.trim() }),
                     ...(workerInstructionChanged ? { workerInstruction: normalizedEditWorkerInstruction || null } : {}),
-                    ...(chatSettingsChanged ? { settings: { agent: lockedAgent, model, effort: effort as NonNullable<TestloopDot['settings']>['effort'] } } : {}),
+                    ...(chatSettingsChanged ? { settings: { agent: lockedAgent, model, ...(speed ? { speed } : {}), effort: effort as NonNullable<TestloopDot['settings']>['effort'] } } : {}),
                     ...(projects.selection ? { projectSelection: projects.selection } : {}),
                     ...(launchChanged ? buildDotDispatchUpdatePayload(scoped, dispatchChanges, dispatchOptions.target) : {}) });
             } else if (cloning) {
@@ -356,7 +359,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                     action: 'clone',
                     sourceDotId: cloning.id,
                     name: cloneName.trim(),
-                    settings: { agent, model, effort: effort as NonNullable<TestloopDot['settings']>['effort'] },
+                    settings: { agent, model, ...(speed ? { speed } : {}), effort: effort as NonNullable<TestloopDot['settings']>['effort'] },
                     copyModules: {
                         instructions: true,
                         dispatch: true,
@@ -370,7 +373,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                 await currentData.current.submit({ schemaVersion: 1, requestId, action: 'create', name: name.trim(), instruction: instruction.trim(),
                     ...(supportsWorkerInstruction && workerInstruction.trim() ? { workerInstruction } : {}),
                     ...(supportsProjectSelection ? { projectSelection: projects.selection ?? { projects: [] } } : {}),
-                    ...(!followMachine ? { settings: { agent, model, effort: effort as NonNullable<TestloopDot['settings']>['effort'] } } : {}) });
+                    ...(!followMachine ? { settings: { agent, model, ...(speed ? { speed } : {}), effort: effort as NonNullable<TestloopDot['settings']>['effort'] } } : {}) });
             }
         } finally { formSubmitting.current.delete(target); }
     };
@@ -424,7 +427,8 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     const agentLabel = { codex: 'Codex', claude: 'Claude Code', agy: 'AGY' }[activeAgent];
     const modelOptions = chatCatalog(activeAgent).options;
     const allowFollowOption = isLocalHost && !cloning && (!editing || !editing.settings);
-    const chatSettingsValid = (editing && !chatSettingsChanged) || followMachine || modelOptions.some(o => o.code === model && o.thinkingLevels.includes(effort));
+    const chatSettingsValid = (editing && !chatSettingsChanged) || followMachine || modelOptions.some(o => o.code === model && o.thinkingLevels.includes(effort)
+        && (speed !== 'fast' || o.serviceTiers?.includes('priority')));
     const modelChoices = [
         ...(allowFollowOption ? [{ key: FOLLOW_MACHINE_MODEL, label: '跟随本机当前模型配置' }] : []),
         ...modelOptions.map(option => ({ key: option.code, label: option.value })),
@@ -438,6 +442,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
         ? '当前宿主会使用首次配置时授权的项目。升级宿主后可在此选择执行项目或仅聊天。'
         : '当前宿主尚未支持在此选择执行项目。新建 Dot 后可以聊天。';
     const selectAgent = (nextAgent: DotConversationAgent) => {
+        setSpeed(undefined);
         setAgent(nextAgent);
         const choice = chatCatalog(nextAgent);
         setModel(choice.model);
@@ -445,6 +450,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     };
     const selectModel = (code: string) => {
         if (code === FOLLOW_MACHINE_MODEL) {
+            setSpeed(undefined);
             setModel(FOLLOW_MACHINE_MODEL);
             setEffort('');
             return;
@@ -455,6 +461,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
         if (!option.thinkingLevels.includes(effort)) setEffort(option.defaultThinkingLevel);
     };
     const openCreate = () => {
+        setSpeed(undefined);
         closeEdit();
         closeClone();
         if (isLocalHost) {
@@ -476,6 +483,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
             .filter(item => !(item === 'agy' && snapshot?.hostedAgentBlocks?.agy));
         const resolved = resolveClonedChatSettings(dot.settings, availableAgents, chatCatalog);
         setCloneName(suggestClonedDotName(dot.name, existingNames));
+        setSpeed(undefined);
         setAgent(resolved.agent);
         setModel(resolved.model);
         setEffort(resolved.effort);
@@ -615,6 +623,9 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                     <Text style={s.muted}>推理强度</Text>
                     <View style={s.choiceField}><DotChoicePicker title="对话推理强度" value={effort} label={effortLabel} choices={effortChoices}
                         disabled={Boolean(formPending) || !effortChoices.length} onSelect={setEffort} /></View>
+                    {activeAgent === 'codex' && !followMachine && <CodexSpeedPicker title="对话速度"
+                        supported={!!selectedModel?.serviceTiers?.includes('priority')} value={speed}
+                        disabled={Boolean(formPending)} onChange={setSpeed} />}
                     {!modelOptions.length && <Text style={s.muted}>{isLocalHost
                         ? '当前未读取到本机模型目录。已可用的本机 Codex 可直接使用，无需额外 API Key；如尚未连接模型，请从 Windows 本机配置控制台完成 Codex 登录或模型配置后刷新。'
                         : !preferences.value ? '正在等待账号模型设置。'

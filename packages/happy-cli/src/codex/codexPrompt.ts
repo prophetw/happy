@@ -15,6 +15,7 @@ export interface CodexEnhancedMode {
     model?: string;
     /** Apply `model` to this turn only without mutating the session's active default model. */
     modelOneShot?: boolean;
+    speed?: 'standard' | 'fast';
     /** Happy app instructions appended to the first Codex prompt for option chips. */
     appendSystemPrompt?: string;
     /** Reasoning effort passed through to Codex's sendTurnAndWait. */
@@ -26,6 +27,7 @@ export function hashCodexEnhancedMode(mode: CodexEnhancedMode): string {
         permissionMode: mode.permissionMode,
         model: mode.model,
         modelOneShot: mode.modelOneShot,
+        speed: mode.speed,
         appendSystemPrompt: mode.appendSystemPrompt,
         effort: mode.effort,
     });

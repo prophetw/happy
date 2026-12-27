@@ -1,6 +1,6 @@
 import * as React from 'react';
 import type { DotDispatchCatalog, DotDispatchConnection, ReadDotDispatchOptions } from '@/sync/dotsWorkspaceRead';
-import { dispatchModelEfforts, type DotDispatchChange, type DotDispatchTarget, type DotDispatchValue, type DotMachineProject, type TestloopDot } from '@/sync/testloopDots';
+import { dispatchSupportsFast, dispatchModelEfforts, type DotDispatchChange, type DotDispatchTarget, type DotDispatchValue, type DotMachineProject, type TestloopDot } from '@/sync/testloopDots';
 
 export type DotMachineDispatchDefault = { machineID: string; defaults: DotDispatchValue };
 
@@ -21,6 +21,7 @@ export function updateDotDispatchChanges(
 ): DotDispatchChange[] {
     const unchanged = defaults?.agent === savedDispatch?.agent
         && defaults?.model === savedDispatch?.model
+        && defaults?.speed === savedDispatch?.speed
         && defaults?.effort === savedDispatch?.effort
         && defaults?.permissionMode === savedDispatch?.permissionMode;
     const rest = rows.filter(row => row.machineID !== target.machineID);
@@ -54,6 +55,7 @@ export function invalidDotDispatchChanges(
             return candidates.some(mode => allowed.has(mode));
         })();
         return catalog.fixedAgent || !agent || (value.model !== undefined && !agent.models.includes(value.model))
+            || (value.speed === 'fast' && !dispatchSupportsFast(agent, value.model))
             || (value.effort !== undefined && !dispatchModelEfforts(catalog, agent, value.model).values.includes(value.effort))
             || !permissionAllowed;
     });

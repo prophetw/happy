@@ -52,17 +52,21 @@ import type {
     ToolRequestUserInputParams,
     ToolRequestUserInputResponse,
 } from './codexAppServerTypes';
+import type { Metadata } from '../api/types';
 import type { SandboxConfig } from '@/persistence';
 import { initializeSandbox, wrapForMcpTransport } from '@/sandbox/manager';
 import type { ProcessProbe } from './taskSleepProcesses';
 import packageJson from '../../package.json';
 
+type SpeedReceipt = NonNullable<Metadata['codexSpeed']>;
 type PendingRequest = {
     resolve: (result: unknown) => void;
     reject: (error: Error) => void;
     method: string;
     epoch: number;
 };
+
+export class CodexTurnSpeedError extends Error {}
 
 export class CodexRpcError extends Error {
     constructor(readonly method: string, readonly rpcMessage: string, readonly code: number, readonly data?: unknown) {
@@ -246,6 +250,16 @@ export class CodexAppServerClient {
     // Session state
     private _threadId: string | null = null;
     private _turnId: string | null = null;
+    // 0.177.4 is the oldest protocol verified here. Older servers can silently
+    // ignore unknown fields. Never advertise a tier on that basis alone.
+    private turnSpeedProtocol = false;
+    private providerSupportsSpeed = false;
+    private threadProvider?: string;
+    private speedReceipt?: { thread: string; receipt: SpeedReceipt; report: (receipt: SpeedReceipt) => void };
+    get supportsTurnSpeed() {
+        return this.turnSpeedProtocol && this.providerSupportsSpeed
+            && (!this.threadProvider || this.threadProvider === 'openai');
+    }
     private threadDefaults: {
         model?: string;
         cwd?: string;
@@ -929,9 +943,27 @@ export class CodexAppServerClient {
                 experimentalApi: true,
             },
         };
-        await this.request('initialize', initParams);
+        const init = await this.request('initialize', initParams) as { userAgent?: string };
+        const version = init?.userAgent?.match(/\/(\d+)\.(\d+)\.(\d+)\b/);
+        this.turnSpeedProtocol = !!version && (+version[1] > 0 || +version[2] > 177 || (+version[2] === 177 && +version[3] >= 4));
+        this.threadProvider = undefined;
+        this.speedReceipt = undefined;
+        this.providerSupportsSpeed = false;
         this.notify('initialized');
         this.connected = true;
+        if (this.turnSpeedProtocol) {
+            const provider = this.host?.config?.model_provider;
+            if (provider) {
+                this.providerSupportsSpeed = provider === 'openai' && !this.host?.config?.['model_providers.openai.base_url'];
+            } else {
+                // Read only the effective provider once per connection, including profile overrides.
+                const reply = await this.request('config/read', {}, 5000).catch(() => null) as
+                    { config?: { model_provider?: string; openai_base_url?: string } } | null;
+                const config = reply?.config;
+                this.providerSupportsSpeed = !!config && (!config.model_provider || config.model_provider === 'openai')
+                    && !config.openai_base_url && !process.env.OPENAI_BASE_URL;
+            }
+        }
         logger.debug('[CodexAppServer] Connected and initialized');
     }
 
@@ -1066,6 +1098,7 @@ export class CodexAppServerClient {
         this._threadId = result.thread.id;
         this._turnId = null;
         this.rawSubagentActivitySignaturesByItemId.clear();
+        this.threadProvider = result.modelProvider;
         this.rememberThreadDefaults(opts);
         logger.debug('[CodexAppServer] Thread started:', this._threadId);
         return { threadId: result.thread.id, model: result.model, ...(result.reasoningEffort && { effort: result.reasoningEffort }) };
@@ -1116,6 +1149,7 @@ export class CodexAppServerClient {
             sandbox: opts?.sandbox ?? defaults.sandbox,
             mcpServers: opts?.mcpServers ?? defaults.mcpServers,
         });
+        this.threadProvider = result.modelProvider;
         logger.debug('[CodexAppServer] Thread resumed:', this._threadId);
         return { threadId: result.thread.id, model: result.model, ...(result.reasoningEffort && { effort: result.reasoningEffort }) };
     }
@@ -1144,6 +1178,7 @@ export class CodexAppServerClient {
         };
 
         const result = await this.request('thread/fork', params) as ForkConversationResponse;
+        this.threadProvider = result.modelProvider;
         this._threadId = result.thread.id;
         this._turnId = null;
         this.rememberThreadDefaults({
@@ -1387,6 +1422,8 @@ export class CodexAppServerClient {
         approvalPolicy?: ApprovalPolicy;
         sandbox?: SandboxMode;
         effort?: ReasoningEffort;
+        speed?: 'standard' | 'fast';
+        onSpeedSent?: (receipt: SpeedReceipt) => void;
         developerInstructions?: string;
         extraInputItems?: InputItem[];
         beforeStart?: (threadId: string | null) => void;
@@ -1408,6 +1445,11 @@ export class CodexAppServerClient {
         if (opts?.approvalPolicy) params.approvalPolicy = opts.approvalPolicy;
         if (opts?.model) params.model = opts.model;
         if (opts?.effort) params.effort = opts.effort;
+        if (opts?.speed && !this.turnSpeedProtocol) throw new CodexTurnSpeedError('当前 Codex 版本不支持单轮速度，请升级后重试');
+        if (opts?.speed === 'fast' && !this.supportsTurnSpeed) throw new CodexTurnSpeedError('当前服务商未确认支持 Fast，请切换标准速度');
+        const sent = opts?.speed === 'fast' ? 'priority' : 'default';
+        // Never mutate the thread's tier, including on resume and model switches.
+        if (this.turnSpeedProtocol) params.serviceTierForTurn = sent;
         if (opts?.developerInstructions !== undefined) {
             // Thread resume can retain the original rollout's instruction. The
             // per-turn override applies the saved instruction on the same thread.
@@ -1448,6 +1490,11 @@ export class CodexAppServerClient {
             if (this.pendingTurnCompletion) {
                 this.pendingTurnCompletion.turnId = turnId;
             }
+            if (this.turnSpeedProtocol && opts?.onSpeedSent) {
+                const receipt: SpeedReceipt = { turnId, requested: opts.speed ?? 'standard', sent };
+                this.speedReceipt = { thread: this._threadId, receipt, report: opts.onSpeedSent };
+                opts.onSpeedSent(receipt);
+            }
             opts?.onAcceptedTurnId?.(turnId);
         }
     }
@@ -1462,6 +1509,8 @@ export class CodexAppServerClient {
         approvalPolicy?: ApprovalPolicy;
         sandbox?: SandboxMode;
         effort?: ReasoningEffort;
+        speed?: 'standard' | 'fast';
+        onSpeedSent?: (receipt: SpeedReceipt) => void;
         developerInstructions?: string;
         extraInputItems?: InputItem[];
         beforeStart?: (threadId: string | null) => void;
@@ -1904,6 +1953,19 @@ export class CodexAppServerClient {
             || !this.isCurrentTurn(this.extractTurnId(params)
                 ?? stringOrNull(params?.msg?.turn_id) ?? stringOrNull(params?.msg?.turnId)))) {
             return;
+        }
+        // Only a reported usage tier for this specific turn is evidence. Neither
+        // the requested value nor a successful turn/start confirms the provider tier.
+        if (isUsage && this.speedReceipt) {
+            const { thread, receipt, report } = this.speedReceipt;
+            const turn = this.extractTurnId(params) ?? params?.msg?.turn_id ?? params?.msg?.turnId;
+            const usage = params?.tokenUsage ?? params?.msg;
+            const tier = usage?.serviceTier ?? usage?.service_tier;
+            if (thread === this._threadId && turn === receipt.turnId && typeof tier === 'string' &&
+                ['priority', 'default', 'flex', 'scale', 'auto'].includes(tier)) {
+                this.speedReceipt = undefined;
+                report({ ...receipt, confirmed: tier });
+            }
         }
         const isTurnLifecycle = method === 'turn/started' || method === 'turn/completed'
             || method === 'thread/status/changed'

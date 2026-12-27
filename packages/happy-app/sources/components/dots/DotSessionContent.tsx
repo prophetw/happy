@@ -1,4 +1,5 @@
 import { DotSearch } from './DotSearch';
+import { speedLabel } from './CodexSpeedPicker';
 import { DotTaskTiming } from './DotTaskTiming';
 import { canSupplement, DotWorkSupplement } from './DotWorkSupplement';
 import { DotWorkReport } from './DotWorkReport';
@@ -903,6 +904,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
                 selectedTask.dispatchOptions.agent,
                 selectedTask.dispatchOptions.model,
                 selectedTask.dispatchOptions.effort,
+                selectedTask.dispatchOptions.speed && `所选速度 ${speedLabel(selectedTask.dispatchOptions.speed)}`,
                 selectedTask.dispatchOptions.permissionMode
                     ? dotPermissionModeLabel(selectedTask.dispatchOptions.agent, selectedTask.dispatchOptions.permissionMode)
                     : undefined,
@@ -1109,6 +1111,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
                     selectedTask.dispatchOptions.agent,
                     selectedTask.dispatchOptions.model,
                     selectedTask.dispatchOptions.effort,
+                    selectedTask.dispatchOptions.speed && `所选速度 ${speedLabel(selectedTask.dispatchOptions.speed)}`,
                     selectedTask.dispatchOptions.permissionMode
                         ? dotPermissionModeLabel(selectedTask.dispatchOptions.agent, selectedTask.dispatchOptions.permissionMode)
                         : undefined,

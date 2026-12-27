@@ -16,7 +16,7 @@ import { mkdirSync, existsSync, lstatSync, realpathSync, readFileSync } from 'no
 import { join } from 'node:path';
 import { classifyCodexErrorInfo, classifyExecutorServiceError, createEnvelope, executorFailureWire, readDotGlobalInstructions, type DotGlobalInstructions } from '@slopus/happy-wire';
 import { readCodexModelCatalog } from './discoverModels';
-import { CodexAppServerClient, CodexRpcError } from './codexAppServerClient';
+import { CodexAppServerClient, CodexRpcError, CodexTurnSpeedError } from './codexAppServerClient';
 import { ApiClient } from '../api/api';
 import { ApiSessionClient, type ReceivedSessionMessage } from '../api/apiSession';
 import { FileEventMessageSchema, UserMessageSchema } from '../api/types';
@@ -77,6 +77,8 @@ function describeInputFailure(error: unknown, phase: 'start' | 'steer' | 'model'
         : typeof data.message === 'string'
             ? data.message
             : '';
+    if (/service[_ -]?tier|priority (?:tier|processing)|fast mode/i.test(detailMessage))
+        return { code: 'hosted_codex_speed_denied', reason: '账号或服务商拒绝了所选速度，请检查 Fast 权限或改用标准速度。' };
     const classified = classifyCodexErrorInfo(data.codexErrorInfo, Date.now(), detailMessage)
         ?? classifyExecutorServiceError(detailMessage);
     if (data.codexErrorInfo === 'usageLimitExceeded' || classified?.failureKind === 'quota') {
@@ -528,6 +530,7 @@ function createCodexHostedBackend(
                     params.row.beforeTurns = state.inputs.filter(r => r.epoch === state.epoch).flatMap(r => r.turnId ? [r.turnId] : []);
                     params.row.status = 'dispatching'; state.status = 'running'; host.persist();
                 },
+                speed: params.settings.speed, onSpeedSent: host.reportSpeed,
                 model: params.settings.model, effort: params.settings.effort, sandbox: 'read-only', approvalPolicy: 'never',
                 ...(params.inputItems.length ? { extraInputItems: params.inputItems } : {}),
                 onAcceptedTurnId: turnId => {
@@ -1067,6 +1070,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
             config,
             state,
             getSettings: () => settings,
+            reportSpeed: codexSpeed => { void session?.updateMetadata(value => ({ ...value, codexSpeed })); },
             getRunningInput: () => runningInput,
             isStopping: () => stop || !!signal?.aborted || controlPending(false),
             hasActiveTurn: () => Boolean(active),
@@ -1123,8 +1127,12 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
         const settingsFile = join(dir, 'settings.json');
         const settingsSchema = hostedDotSettingsSchema.strict();
         if (existsSync(settingsFile)) settings = settingsSchema.parse(readPrivate(settingsFile));
-        const supports = (value: typeof settings) => models.some(m => m.code === value.model && m.thinkingLevels.includes(value.effort));
+        const supports = (value: typeof settings) => models.some(m => m.code === value.model && m.thinkingLevels.includes(value.effort)
+            && (value.speed !== 'fast' || m.serviceTiers?.includes('priority')));
         const validateSettings = (value: typeof settings) => {
+            if (value.speed && (runner !== 'codex' || (value.speed === 'fast'
+                && !models.some(m => m.code === value.model && m.serviceTiers?.includes('priority')))))
+                throw Error('hosted_codex_speed_unavailable');
             if (!supports(value))
                 throw new Error('hosted_model_effort_unsupported');
         };
@@ -1142,7 +1150,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
             await backend.connect(taskServers);
             models = await backend.readModels();
             validateSettings(settings);
-            if (runner !== 'agy' && (settings.model !== startupSettings.model || settings.effort !== startupSettings.effort)) {
+            if (runner !== 'agy' && (settings.model !== startupSettings.model || settings.effort !== startupSettings.effort || settings.speed !== startupSettings.speed)) {
                 await backend.applySettings(settings);
             }
             if (!deferredNativeRecovery) await backend.recoverNativeThread(taskServers);
@@ -1363,13 +1371,13 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
             if (stop) break;
             if (!active && taskServersDigest !== undefined && existsSync(settingsFile)) {
                 const next = settingsSchema.parse(readPrivate(settingsFile));
-                if (next.model !== settings.model || next.effort !== settings.effort) {
+                if (next.model !== settings.model || next.effort !== settings.effort || next.speed !== settings.speed) {
                     if (!supports(next)) {
                         models = await backend.readModels();
                         // A second edit or stop may have arrived while the native runtime was listing models.
                         if (stop || signal?.aborted || controlPending()) continue;
                         const latest = settingsSchema.parse(readPrivate(settingsFile));
-                        if (latest.model !== next.model || latest.effort !== next.effort) continue;
+                        if (latest.model !== next.model || latest.effort !== next.effort || latest.speed !== next.speed) continue;
                     }
                     validateSettings(next);
                     settings = next;
@@ -1516,7 +1524,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                             let changed = false;
                             try {
                                 const latest = settingsSchema.parse(readPrivate(settingsFile));
-                                changed = latest.model !== settings.model || latest.effort !== settings.effort;
+                                changed = latest.model !== settings.model || latest.effort !== settings.effort || latest.speed !== settings.speed;
                             } catch { changed = true; }
                             if (changed) continue;
                         }
@@ -1541,7 +1549,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                             let changed = false;
                             try {
                                 const latest = settingsSchema.parse(readPrivate(settingsFile));
-                                changed = latest.model !== settings.model || latest.effort !== settings.effort;
+                                changed = latest.model !== settings.model || latest.effort !== settings.effort || latest.speed !== settings.speed;
                             } catch { changed = true; }
                             if (changed) {
                                 persist();
@@ -1564,7 +1572,9 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                                 completionCheck = { row, at: Date.now() + HEARTBEAT_MS };
                             }
                         }).catch(error => {
-                            const described = row.status === 'dispatching' ? backend!.describeInputFailure?.(error, 'start') : null;
+                            const described = error instanceof CodexTurnSpeedError
+                                ? { code: 'hosted_codex_speed_unavailable', reason: error.message }
+                                : row.status === 'dispatching' ? backend!.describeInputFailure?.(error, 'start') : null;
                             if (described) {
                                 rejectInput(row, described);
                             } else if (['dispatching', 'accepted'].includes(row.status)) markUnconfirmed(row, 'hosted_input_unconfirmed');

@@ -25,7 +25,7 @@ export type RigComposerDraft = z.infer<typeof RigComposerDraftSchema>;
 
 export const MetadataSchema = z.object({
     testloopDots: TestloopDotsMetadataSchema.optional().catch(undefined),
-    codexCapabilities: z.object({ steering: z.boolean(), asyncUserInput: z.boolean() }).optional(),
+    codexCapabilities: z.object({ steering: z.boolean(), asyncUserInput: z.boolean(), turnSpeed: z.boolean().optional() }).optional(),
     claudeCapabilities: z.object({ steering: z.boolean() }).optional(),
     bot: RigBotSchema.optional(),
     models: z.array(z.object({
@@ -252,7 +252,8 @@ export const MetadataSchema = z.object({
      */
     permissionMode: z.string().nullish(),
     hostedDotAgent: z.literal('agy').optional(),
-    hostedDotSettings: z.object({ agent: z.enum(['codex', 'claude']).optional(), model: z.string(), effort: z.string() }).optional(),
+    codexSpeed: z.object({ turnId: z.string(), requested: z.enum(['standard', 'fast']), sent: z.enum(['priority', 'default']), confirmed: z.string().optional() }).optional(),
+    hostedDotSettings: z.object({ speed: z.enum(['standard', 'fast']).optional(), agent: z.enum(['codex', 'claude']).optional(), model: z.string(), effort: z.string() }).optional(),
     modelMode: z.string().nullish(),
     effortLevel: z.string().nullish(),
     // Passthrough so read-modify-write metadata updates from this app never
@@ -664,6 +665,7 @@ export const MachineMetadataSchema = z.object({
             code: z.string(),
             value: z.string(),
             description: z.string().nullish(),
+            serviceTiers: z.array(z.string()).optional(),
             thinkingLevels: z.array(z.string()),
             defaultThinkingLevel: z.string(),
         }).passthrough()),

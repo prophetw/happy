@@ -65,6 +65,7 @@ export function formatHostedDispatchOverridePrefix(override?: DotDispatchOverrid
         override.agent ? `agent=${override.agent}` : null,
         override.model ? `model=${override.model}` : null,
         override.effort ? `effort=${override.effort}` : null,
+        override.speed ? `speed=${override.speed}` : null,
         override.workspace ? `workspace=${override.workspace}` : null,
     ].filter(Boolean);
     if (!parts.length) return '';

@@ -49,7 +49,7 @@ const failure = (code: string) => ({ version: 1, ok: false, error: { code, retry
 // These refusals occur before enqueue (or inside its transaction before insertion).
 // Authorization, storage, and transport errors may also occur after the queue commit.
 const sendPreAdmissionRefusals = new Set(['INVALID_REQUEST', 'REQUEST_ID_CONFLICT', 'WORKSPACE_RETIRED', 'WORKTREE_BINDING_CHANGED',
-    'TEST_CHECKOUT_SETTLED', 'QUEUE_CAPACITY_EXCEEDED',
+    'TEST_CHECKOUT_SETTLED', 'QUEUE_CAPACITY_EXCEEDED', 'SPEED_UNSUPPORTED',
     retiredTextError, retiredReadOnlyError, retiredInspectError, retiredIntegrationError]);
 function isDeterministicPreCreateNotSent(command: Record<string, unknown>, result: Record<string, unknown>) {
     if (command.method !== 'tasks.create' || result.ok !== false) return false;

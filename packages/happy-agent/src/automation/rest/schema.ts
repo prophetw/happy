@@ -122,12 +122,14 @@ export const sendSchema = mutationSchema.extend({
     confirmTurnID: identifier.optional(), confirmSeq: z.number().int().positive().optional(),
     /** Explicit user-selected model for this continuation only; never changes defaults. */
     model: launchModelValue.optional(),
+    speed: z.enum(['standard', 'fast']).optional(),
 }).strict().refine(v => (v.delivery === 'answer' ? !!v.answer && v.text === 'form' : !v.answer)
     && (v.delivery !== 'answer' && v.delivery !== 'turn-only' || !!v.turnID && !!v.sendRequestID))
 .refine(v => v.delivery === 'confirm'
     ? !!v.confirmTurnID && !!v.confirmSeq && !!v.turnID && v.confirmTurnID !== v.turnID
     : v.confirmTurnID === undefined && v.confirmSeq === undefined && (v.delivery !== 'continue' || !!v.turnID)
 ).refine(v => v.model === undefined || v.delivery === 'continue', 'continuation_model_only')
+.refine(v => v.speed === undefined || (v.sendRequestID ? v.delivery === 'continue' : v.delivery === undefined), 'speed_requires_new_turn')
 .refine(v => v.sendRequestID !== undefined
     ? v.requestID !== v.sendRequestID : v.turnID === undefined && v.delivery !== 'immediate');
 export const taskOptionsQuerySchema = z.object({ machineID: identifier }).strict();

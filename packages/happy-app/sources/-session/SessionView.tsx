@@ -1,3 +1,4 @@
+import { CodexSpeedPicker, type CodexSpeed } from '@/components/dots/CodexSpeedPicker';
 import { AgentContentView } from '@/components/AgentContentView';
 import { MobileGlassBackdrop } from '@/components/MobileGlass';
 import { AgentGoalBar, type AgentGoalAction } from '@/components/AgentGoalBar';
@@ -1054,6 +1055,12 @@ export function SessionViewLoaded({
         ? rigCanUseAttachments(session.metadata)
         : supportsImageAttachmentsForFlavor(session.metadata?.flavor));
     const isDotSession = readTestloopDotsMetadata(session?.metadata)?.kind === 'dot';
+    const [speedPick, setSpeedPick] = React.useState<{ id: string; speed: CodexSpeed }>();
+    const speed = speedPick && speedPick.id === sessionId ? speedPick.speed : undefined;
+    const speedModel = modelMode?.key === 'default' ? session?.metadata?.currentModelCode : modelMode?.key ?? session?.metadata?.currentModelCode;
+    const supportsFast = flavor === 'codex' && !isRig && !isDotSession && !!session?.metadata?.codexCapabilities?.turnSpeed
+        && !!session.metadata.models?.some(row => row.code === speedModel && row.serviceTiers?.includes('priority'));
+    React.useEffect(() => { setSpeedPick(undefined); }, [sessionId, speedModel, flavor]);
     const fileScope = sessionId && canUseAttachments
         ? JSON.stringify([getServerUrl(), sync.encryption?.anonID, sessionId]) : null;
     const {
@@ -1249,9 +1256,14 @@ export function SessionViewLoaded({
                     const activeDotDispatchOverride = dotDispatchOverride && (
                         dotDispatchOverride.machineID || dotDispatchOverride.directory
                         || dotDispatchOverride.agent || dotDispatchOverride.model
-                        || dotDispatchOverride.effort || dotDispatchOverride.workspace
+                        || dotDispatchOverride.effort || dotDispatchOverride.speed || dotDispatchOverride.workspace
                     ) ? dotDispatchOverride : undefined;
+                    if (speed && (!supportsFast || deliveryMode === 'steer')) {
+                        Modal.alert('无法切换速度', '请确认当前模型支持 Fast，并使用新回合发送。追加到进行中的回合无法改速。');
+                        return;
+                    }
                     const accepted = await sync.sendMessage(sessionId, message.text, {
+                        speed,
                         displayText: message.displayText,
                         deliveryMode,
                         source: 'chat',
@@ -1269,6 +1281,7 @@ export function SessionViewLoaded({
                                 if (unchanged && composerHandleRef.current === composer && composer?.getMessage() === liveMessage) {
                                     composer.clearMessage();
                                 }
+                                if (speedPick) setSpeedPick(current => current === speedPick ? undefined : current);
                                 if (activeDotDispatchOverride || oncePermission) onClearDotDispatchOverride?.();
                                 if (filesToSend.length > 0) clearFiles();
                                 for (const attachment of attachments ?? []) removeImage(attachment.id);
@@ -1295,7 +1308,7 @@ export function SessionViewLoaded({
                 }
             })();
         }
-    }, [sessionId, pendingChatId, selectedImages, removeImage, selectedFiles, clearFiles, uploadSingleFile, isDotSession, pendingCommunications, flavor, dotExecution, dotDispatchOverride, oncePermission, onClearDotDispatchOverride]);
+    }, [sessionId, pendingChatId, selectedImages, removeImage, selectedFiles, clearFiles, uploadSingleFile, isDotSession, pendingCommunications, flavor, dotExecution, dotDispatchOverride, oncePermission, onClearDotDispatchOverride, speed, speedPick, supportsFast]);
 
     const [stopEpoch, refreshAfterStop] = React.useReducer(n => n + 1, 0);
     const handleAbort = React.useCallback(() => {
@@ -1495,6 +1508,16 @@ export function SessionViewLoaded({
                     <Text style={{ color: theme.colors.textSecondary, fontSize: 13 }}>{supplement ? '切换到普通消息' : mode === 'checking' ? '核对原任务' : mode === 'continue' ? '切换到继续原任务' : '切换到原任务补充'}</Text>
                 </Pressable>}
             </CenteredInputWidth>}
+            {!supplement && sessionId && (supportsFast || speed || session?.metadata?.codexSpeed) && (
+                <CenteredInputWidth horizontalPadding={sessionInputHorizontalPadding}>
+                    <CodexSpeedPicker title="本次速度" compact supported={supportsFast} value={speed}
+                        onChange={next => setSpeedPick(next && supportsFast ? { id: sessionId, speed: next } : undefined)} />
+                    {session?.metadata?.codexSpeed && <Text style={{ color: theme.colors.textSecondary, fontSize: 11 }}>
+                        上轮选择 {session.metadata.codexSpeed.requested === 'fast' ? 'Fast' : '标准'} · 已发 {session.metadata.codexSpeed.sent} · 服务端{session.metadata.codexSpeed.confirmed
+                            ? `确认 ${session.metadata.codexSpeed.confirmed}` : '未确认'}
+                    </Text>}
+                </CenteredInputWidth>
+            )}
             {!supplement && dotDispatchBar && (
                 <CenteredInputWidth horizontalPadding={sessionInputHorizontalPadding}>
                     {dotDispatchBar}

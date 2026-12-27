@@ -698,19 +698,20 @@ export class TaskQueue {
             return true;
         });
     }
-    enqueue(input: Omit<QueueTask, 'id' | 'fingerprint' | 'order' | 'state' | 'dispatched' | 'cursor' | 'createdAt' | 'sleepLease'>, attempt?: SendAttempt, original?: QueueTask) {
+    enqueue(input: Omit<QueueTask, 'id' | 'fingerprint' | 'order' | 'state' | 'dispatched' | 'cursor' | 'createdAt' | 'sleepLease'>, attempt?: SendAttempt, original?: QueueTask, speed?: 'standard' | 'fast') {
         const fingerprint = taskFingerprint(input), id = hash(`${input.grantID}\n${input.requestID}`);
         return this.transaction((s, cold) => {
             if (s.workspaces.some(w => w.id === id) || s.cancellations.some(c => c.grantID === input.grantID && c.requestID === input.requestID)
                 || cold!.cancellation(input.grantID, input.requestID)) throw new ApiError('REQUEST_ID_CONFLICT', 409);
             const previous = s.tasks.find(t => t.id === id) ?? cold!.task(id);
+            if (previous && (this.store.get('turn-speed:' + id) ?? undefined) !== speed) throw new ApiError('REQUEST_ID_CONFLICT', 409);
             if (previous) { if (previous.fingerprint !== fingerprint) throw new ApiError('REQUEST_ID_CONFLICT', 409); return previous; }
             const closed = this.store.get<string>('closed-send:' + id);
             if (closed !== null || attempt) {
                 const { sessionID, requestID, text } = input;
                 if (!attempt || attempt.sessionID !== sessionID || attempt.previous === attempt.id
                     || closed !== sendFence(id, attempt, attempt.previous)
-                    || hash(canonicalBody({ method: 'sessions.send', sessionID, requestID, text })) !== attempt.digest)
+                    || hash(canonicalBody({ method: 'sessions.send', sessionID, requestID, text, ...(speed ? { speed } : {}) })) !== attempt.digest)
                     throw new ApiError('REQUEST_ID_CONFLICT', 409);
             }
             if (original) {
@@ -726,8 +727,22 @@ export class TaskQueue {
             if (s.workspaces.find(w => w.id === input.workspaceID)?.execution.candidate?.kind === 'test'
                 && s.tasks.some(t => t.workspaceID === input.workspaceID)) throw new ApiError('TEST_CHECKOUT_SETTLED', 409);
             const task: QueueTask = { ...input, id, fingerprint, order: s.nextOrder++, state: 'queued', reason: 'scheduler-ready', dispatched: false, cursor: 0, createdAt: Date.now() };
+            // Reserve launch speed for one durable send ID under the existing queue lock.
+            // Retries keep that ID, even after a Worker handoff or task archival.
+            const workspace = input.workspaceID && s.workspaces.find(w => w.id === input.workspaceID);
+            if (workspace && workspace.options?.speed && this.store.get('launch-speed:' + workspace.id) === null)
+                this.store.set('launch-speed:' + workspace.id, id);
+            if (speed) this.store.set('turn-speed:' + id, speed);
             s.tasks.push(task); return task;
         });
+    }
+    turnSpeed(grantID: string, requestID: string, workspace?: Workspace) {
+        const id = hash(`${grantID}\n${requestID}`);
+        const explicit = this.store.get('turn-speed:' + id);
+        if (explicit !== null) return z.enum(['standard', 'fast']).parse(explicit);
+        if (workspace?.options?.speed && this.store.get('launch-speed:' + workspace.id) === id)
+            return z.enum(['standard', 'fast']).parse(workspace.options.speed);
+        return undefined;
     }
     // Keep the strict queue format readable by previous Workers. One revision
     // per distinct Dot lease, never per tick. Original registrations start at 0.

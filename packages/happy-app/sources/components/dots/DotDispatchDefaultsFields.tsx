@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { CodexSpeedPicker } from './CodexSpeedPicker';
 import { ActivityIndicator, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useUnistyles } from 'react-native-unistyles';
@@ -6,7 +7,7 @@ import { NativeOptionsPicker, type NativeOptionsPickerOption } from '@/component
 import { PickerSheet, PickerSheetOption } from '@/components/PickerSheet';
 import { useAllMachines } from '@/sync/storage';
 import { machineLabels, machineShortID } from '@/sync/machineLabel';
-import { dispatchModelEfforts, type DotDispatchChange, type DotDispatchValue, type DotMachineProject } from '@/sync/testloopDots';
+import { dispatchSupportsFast, dispatchModelEfforts, type DotDispatchChange, type DotDispatchValue, type DotMachineProject } from '@/sync/testloopDots';
 import type { useDotDispatchOptions } from './useDotDispatchOptions';
 import { dotExplicitPermissionLabel, dotInheritPermissionLabel } from './dotPermissionLabels';
 
@@ -114,7 +115,7 @@ export function DotDispatchDefaultsFields({ value, onChange, options, disabled, 
     const chooseAgent = (id: string) => {
         if (!id) return onChange(null);
         if (value?.agent === id) return onChange({ ...value, agent: id });
-        const { permissionMode: _permissionMode, ...rest } = value ?? {};
+        const { permissionMode: _permissionMode, speed: _speed, ...rest } = value ?? {};
         onChange({ ...rest, agent: id });
     };
     const chooseModel = (id?: string) => { if (agent && (value || id)) onChange({ ...value, agent: agent.agent, model: id }); };
@@ -228,6 +229,9 @@ export function DotDispatchDefaultsFields({ value, onChange, options, disabled, 
                             disabled={locked || (!efforts.length && !value?.effort)} />
                     </View>
                 </>}
+                <CodexSpeedPicker title="默认派活速度" value={value?.speed} disabled={locked}
+                    supported={dispatchSupportsFast(agent, value?.model)}
+                    onChange={speed => onChange({ ...value, agent: agent.agent, speed })} />
                 <Text style={text}>默认权限{value?.permissionMode ? ' · ' + source : ''}</Text>
                 <View style={field}>
                     <DotChoicePicker title="默认权限" source={catalogSource} value={value?.permissionMode ?? ''} {...permissionState}

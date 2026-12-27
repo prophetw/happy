@@ -9,6 +9,7 @@ export type HostedModelOption = {
     code: string;
     value: string;
     description?: string;
+    serviceTiers?: string[];
     thinkingLevels: string[];
     defaultThinkingLevel: string;
     isDefault?: boolean;
@@ -18,7 +19,7 @@ export type HostedModelOption = {
 
 export type HostedDotInputFailure = { code: string; reason: string; failureKind?: string; retryable?: boolean; retryAt?: string; failureActions?: string[] };
 export type HostedDotTerminalTurn = { status: 'completed' | 'failed' | 'interrupted'; failure?: HostedDotInputFailure };
-export type HostedDotSettings = { model: string; effort: HostedDotConfig['effort'] };
+export type HostedDotSettings = { model: string; effort: HostedDotConfig['effort']; speed?: 'standard' | 'fast' };
 export type HostedDotInputRow = HostedState['inputs'][number];
 
 export type HostedDotRetryUpdate = {
@@ -33,6 +34,7 @@ export interface HostedDotBackendHost {
     readonly config: HostedDotConfig;
     readonly state: HostedState;
     getSettings(): HostedDotSettings;
+    reportSpeed?(receipt: NonNullable<Metadata['codexSpeed']>): void;
     getRunningInput(): HostedDotInputRow | undefined;
     isStopping(): boolean;
     hasActiveTurn(): boolean;

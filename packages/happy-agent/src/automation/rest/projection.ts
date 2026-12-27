@@ -38,7 +38,7 @@ const fields = new Set(['version','ok','requestID','data','error','code','retrya
     'charOffset','nextCharOffset','totalChars','hasMoreChars','textLength','textMode','textItemID','textOffset','phase','lastToolSeq',
     // Launch-option discovery and the resolved tasks.create selection. Keys only.
     'options','agents','agent','models','permissionModes','efforts','defaultAgent','defaultModel','defaultPermissionMode','defaultEffort',
-    'model','permissionMode','effort','execution','executionState','executionDispatched','queueID','queueReason','blockers','resource','resourceName','since','canCancel','recovery','mode','directory','branch','baseCommit','projectID','port','resources','resultCommit','dirty','workspaceState','retainedRef','retainedCommit',
+    'model','permissionMode','effort','speed','supportsFast','execution','executionState','executionDispatched','queueID','queueReason','blockers','resource','resourceName','since','canCancel','recovery','mode','directory','branch','baseCommit','projectID','port','resources','resultCommit','dirty','workspaceState','retainedRef','retainedCommit',
     'source','time','timing','admittedAt','resourceAt','startedAt','endedAt','checkoutDigest','reviewPending','candidateCommit','candidateTree','testResult','testCleanup','command','exitCode',
     'preparationBlocker','workspaceID','createRequestID','closeoutChoice','closeoutHeld','workspaceMachineID','admissionPolicy','deliveryPhase','deliveryOperationID','deliveryTarget','deliveryRemote','deliveryBlocker','mergedTarget','reclaimState','reclaimReason','reclaimOperationID','reclaimPolicy','releaseKind','retainedBranch',
     'serviceError','errorCode','failureKind','retryAt','failureActions']);
@@ -116,7 +116,7 @@ export function projectResponse(input: unknown, remoteRef = false): Record<strin
         if (depth === 1 && key === 'error' && projected.code === 'OPTION_DENIED') {
             const reason = (value as Record<string, unknown>).reason;
             if (typeof reason === 'string' && ['AGENT_UNAUTHORIZED', 'AGENT_NOT_INSTALLED', 'CATALOG_REFRESH_REQUIRED',
-                'MODEL_UNAVAILABLE', 'EFFORT_UNSUPPORTED', 'PERMISSION_UNAUTHORIZED'].includes(reason)) projected.reason = reason;
+                'MODEL_UNAVAILABLE', 'SPEED_UNSUPPORTED', 'EFFORT_UNSUPPORTED', 'PERMISSION_UNAUTHORIZED'].includes(reason)) projected.reason = reason;
         }
         if (depth === 1 && key === 'data' && Array.isArray(projected.agents)) {
             const data = value as Record<string, unknown>;

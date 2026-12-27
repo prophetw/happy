@@ -12,7 +12,7 @@ export const hostedDotIdSchema = z.string().uuid();
 export const hostedSessionIdSchema = z.string().min(1);
 export const hostedDotEffortSchema = z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
 export const hostedDotProviderConfigSchema = z.record(z.string(), z.union([z.string(), z.boolean()])).default({});
-export const hostedDotSettingsSchema = z.object({ model: z.string().min(1), effort: hostedDotEffortSchema });
+export const hostedDotSettingsSchema = z.object({ model: z.string().min(1), effort: hostedDotEffortSchema, speed: z.enum(['standard', 'fast']).optional() });
 
 const codexEnvSchema = z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/).refine(s => !['CODEX_HOME', 'HOME', 'HAPPY_HOME_DIR', 'NODE_OPTIONS'].includes(s), 'reserved_environment')).default([]);
 const claudeEnvSchema = z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/).refine(s => !['CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_ENTRYPOINT', 'HOME', 'HAPPY_HOME_DIR', 'NODE_OPTIONS'].includes(s), 'reserved_environment')).default([]);

@@ -34,6 +34,7 @@ export const dispatchModelOptionSchema = z.object({
     label: z.string().min(1).max(256).optional(),
     aliases: z.array(launchModel).max(16).optional(),
     efforts: z.array(launchID).max(32).optional(),
+    supportsFast: z.literal(true).optional(),
     defaultEffort: launchID.or(z.literal('')),
     selectable: z.literal(false).optional(),
 }).strict();
