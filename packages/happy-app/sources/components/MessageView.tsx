@@ -13,6 +13,7 @@ import { AgentEvent, SessionAuthor } from "@/sync/typesRaw";
 import { sync } from '@/sync/sync';
 import { storage, useSetting } from '@/sync/storage';
 import { Option } from './markdown/MarkdownView';
+import { ChatContentWidthContext } from '@/components/ChatContentWidthContext';
 import { layout } from "./layout";
 import { Typography } from '@/constants/Typography';
 import { parseLocalCommandMessage, isUserSlashCommandEcho } from './parseLocalCommandMessage';
@@ -35,12 +36,13 @@ export const MessageView = React.memo((props: {
   turnCompletedAt?: number;
   previewState?: PreviewState;
 }) => {
+  const maxWidth = React.useContext(ChatContentWidthContext) ?? layout.maxWidth;
   return (
     <View
       style={styles.messageContainer}
       renderToHardwareTextureAndroid={Platform.OS !== 'web'}
     >
-      <View style={styles.messageContent}>
+      <View style={[styles.messageContent, { maxWidth }]}>
         <RenderBlock
           message={props.message}
           metadata={props.metadata}
@@ -489,7 +491,6 @@ const styles = StyleSheet.create((theme) => ({
     flexGrow: 1,
     flexBasis: 0,
     minWidth: 0,
-    maxWidth: layout.maxWidth,
     overflow: 'hidden',
   },
   userMessageContainer: {

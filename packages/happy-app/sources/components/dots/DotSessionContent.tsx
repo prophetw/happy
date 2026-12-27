@@ -12,8 +12,8 @@ import { useRouter, type Href } from 'expo-router';
 import { useFocusEffect } from '@react-navigation/native';
 import { useUnistyles } from 'react-native-unistyles';
 import { useNavigateToSession } from '@/hooks/useNavigateToSession';
-import { useSessionVisibility } from '@/hooks/useSessionVisibility';
-import { storage, useRealtimeStatus, useSession, useMachine } from '@/sync/storage';
+import { ChatContentWidthContext } from '@/components/ChatContentWidthContext';
+import { storage, useSession, useMachine } from '@/sync/storage';
 import { formatMachineLabel } from '@/sync/machineLabel';
 import { sync } from '@/sync/sync';
 import type { Session } from '@/sync/storageTypes';
@@ -47,6 +47,7 @@ import { dotMemoryHint, type DotMemoryTarget } from '@/utils/dotMemoryTool';
 type DotMetadata = Extract<TestloopDotsMetadata, { kind: 'dot' }>;
 type SideTab = 'work' | 'todo' | 'memory' | 'activity' | 'about';
 type Tab = 'chat' | SideTab;
+const SIDE_WIDTH = 320;
 const tabLabels = { chat: '对话', work: '工作', todo: '待办', memory: '记忆', activity: '活动', about: '本 Dot' };
 const finishedWork = new Set(['completed', 'succeeded', 'failed', 'canceled', 'cancelled', 'unscheduled']);
 const workNeedingAttention = new Set(['blocked', 'paused', 'awaiting_user', 'awaiting_approval']);
@@ -106,7 +107,8 @@ export type DotComposerDispatchBridge = {
 };
 
 /** Keep Happy's real conversation mounted while its host-backed work/memory panel changes. */
-export function DotSessionContent({ session, metadata, active, children, search, topInset = 0, retired = false, simple = false }: {
+export function DotSessionContent({ session, metadata, active, children, search, desktopTools, topInset = 0, retired = false, simple = false }: {
+    desktopTools?: { sidebar: React.ReactNode; open: boolean; overlay: React.ReactNode; onReturn: () => void };
     search?: { close: () => void; workspaceLink: React.ReactNode };
     simple?: boolean;
     session: Pick<Session, 'id' | 'presence'>; metadata: DotMetadata; active: boolean; retired?: boolean;
@@ -116,8 +118,6 @@ export function DotSessionContent({ session, metadata, active, children, search,
     const { credentials, isAuthenticated } = useAuth(), server = getServerUrl();
     const colors = theme.colors;
     const panelColors = dotPanelColors(theme);
-    const realtime = useRealtimeStatus();
-    useSessionVisibility(session.id, active && !retired, false, realtime);
     const navigate = useNavigateToSession(), router=useRouter();
     const navigation = React.useMemo(createTestloopDotsNavigationGuard, []);
     const [width, setWidth] = React.useState(0), [tab, setTab] = React.useState<Tab>('chat');
@@ -155,7 +155,16 @@ export function DotSessionContent({ session, metadata, active, children, search,
     const [dispatchConfig, setDispatchConfig] = React.useState<DotDispatchConfig | null>(null);
     const [dispatchConfigLoading, setDispatchConfigLoading] = React.useState(false);
     const [dispatchConfigUnsupported, setDispatchConfigUnsupported] = React.useState(false);
-    const wide = width >= 920;
+    // The desktop file picker is offered from 1100px window width. Measure
+    // the space after the session list, before subtracting the single column.
+    const wide = width >= 920 || !!desktopTools;
+    const desktop = wide && Platform.OS === 'web';
+    const toolOpen = !!desktopTools?.open;
+    const columnVisible = wide ? expanded || toolOpen : tab !== 'chat';
+    const chatWidth = width - (columnVisible ? SIDE_WIDTH : 0);
+    // Let long lines grow more slowly than the viewport on large monitors.
+    const contentWidth = desktop && chatWidth > 800 ? Math.min(1280, Math.round(800 + (chatWidth - 800) / 3)) : undefined;
+    const returnToDot = desktopTools?.onReturn;
     React.useEffect(() => {
         if (simple) {
             setTab(current => current === 'activity' ? 'chat' : current);
@@ -163,7 +172,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
             setDiagnosticMode(null);
         }
     }, [simple]);
-    const workVisible = !retired && Boolean(taskId || (wide ? expanded && sideTab === 'work' : tab === 'work'));
+    const workVisible = !retired && Boolean(taskId || (wide ? expanded && !toolOpen && sideTab === 'work' : tab === 'work'));
     const data = useDotsWorkspace(metadata.workspaceSessionId, metadata.workspaceId, active, metadata.dotId, workVisible);
     const loadDispatchConfig = typeof data.loadDispatchConfig === 'function' ? data.loadDispatchConfig : undefined;
     const pending = data.pendingFor(metadata.dotId);
@@ -207,8 +216,9 @@ export function DotSessionContent({ session, metadata, active, children, search,
     const openMemory = React.useCallback((target: DotMemoryTarget) => {
         setMemoryTarget({ keyDigest: target.keyDigest, scope: target.scope, nonce: ++memoryNonce.current });
         setMemoryOpen(false); setDiagnosticMode(null); setTaskId(null); setShowTools(false);
+        returnToDot?.();
         if (wideRef.current) { setSideTab('memory'); setExpanded(true); } else setTab('memory');
-    }, []);
+    }, [returnToDot]);
     const renderDotMemoryTool = React.useCallback<ToolCallRenderer>(({ tool }) => {
         const hint = dotMemoryHint(tool);
         return hint ? <DotMemoryToolHint hint={hint} onOpen={openMemory} /> : undefined;
@@ -398,7 +408,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
     // mistaken for the page or another tab: weight and color move with it too.
     const tabButton = (label: string, selected: boolean, onPress: () => void, grow = false, disabled = false) => <Pressable key={label}
         accessibilityRole="tab" aria-selected={selected} accessibilityState={{ selected, disabled }} onPress={onPress} disabled={disabled}
-        style={[button, { paddingHorizontal: grow && width < 380 ? 4 : 10, paddingVertical: 8, alignItems: 'center',
+        style={[button, { paddingHorizontal: grow && width < 380 ? 4 : desktop ? 7 : 10, paddingVertical: 8, alignItems: 'center',
             backgroundColor: selected ? colors.surfaceSelected : 'transparent' }, grow && { flexGrow: 1 }]}>
         <Text style={selected ? [body, { fontWeight: '600' as const }] : [body, { color: colors.textSecondary }]}>{label}</Text></Pressable>;
     const toConversation = (text: string) => {
@@ -504,7 +514,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
         dotId: metadata.dotId, dotSessionId: session.id, encryption,
     } : null, [encryption, server, metadata.workspaceSessionId, metadata.workspaceId, metadata.dotId, session.id]);
     const todoPanel = own && !retired && isAuthenticated && credentials?.token && todoScope
-        ? active && (!wide || expanded) && <DotTodoPanel
+        ? active && (desktop || !wide || expanded) && <DotTodoPanel
             key={JSON.stringify([server, todoScope.encryption.anonID, metadata.workspaceSessionId, metadata.dotId, session.id])}
             scope={todoScope}
             openSource={id => {
@@ -909,8 +919,8 @@ export function DotSessionContent({ session, metadata, active, children, search,
             {selectedTask.execution?.source && <Text style={muted}>{selectedTask.execution.source === 'baseline' ? '固定的已提交基线' : '执行时取得的 checkout 快照'}</Text>}
         </>}
     </>;
-    const panel = <View testID="dot-side-panel" style={{ flex: 1, minHeight: 0 }}>
-        {(wide || !compactPanel || showTools) && <View style={{ paddingHorizontal: 16, paddingTop: 10, paddingBottom: 6, flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+    const panel = <View testID="dot-side-panel" style={{ flex: 1, minHeight: 0, display: toolOpen ? 'none' : 'flex' }}>
+        {(wide || !compactPanel || showTools) && <View style={{ paddingHorizontal: desktop ? 10 : 16, paddingTop: 10, paddingBottom: 6, flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
             {wide && <View accessibilityRole="tablist" style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4 }}>
                 {sideTabs.map(item => tabButton(tabLabels[item], sideTab === item, () => selectTab(item)))}
             </View>}
@@ -1007,7 +1017,15 @@ export function DotSessionContent({ session, metadata, active, children, search,
             }}>{search.workspaceLink}</DotSearch>}
         <View style={{ flex: 1, minHeight: 0, display: searching ? 'none' : 'flex' }}>
         {managingConnections && active && <DotsConnectionsPanel key={`${session.id}:${metadata.dotId}`} sessionId={metadata.workspaceSessionId} workspaceId={metadata.workspaceId} dotId={metadata.dotId} onClose={() => setManagingConnections(false)} />}
-        {wide ? <View style={{ alignItems: 'flex-end', paddingHorizontal: 16 }}>{action(expanded ? '收起工作栏' : '展开工作栏', () => setExpanded(value => !value))}</View>
+        {wide ? <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 8, paddingHorizontal: 12 }}>
+                {toolOpen
+                    ? action('返回工作栏', () => { returnToDot?.(); setExpanded(true); }, false, true)
+                    : desktopTools?.sidebar}
+                {action(columnVisible ? '收起工作栏' : '展开工作栏', () => {
+                    returnToDot?.();
+                    setExpanded(!columnVisible);
+                }, false, desktop)}
+            </View>
             : <View accessibilityRole="tablist" style={{ flexDirection: 'row', flexWrap: 'wrap', padding: 8, gap: 4 }}>
                 {(['chat', ...sideTabs] as Tab[]).map(item => tabButton(tabLabels[item], tab === item, () => selectTab(item), true))}
                 {compactPanel && tab !== 'chat' && more}
@@ -1016,30 +1034,38 @@ export function DotSessionContent({ session, metadata, active, children, search,
             <Text accessibilityLiveRegion="polite" style={[muted, { color: colors.textSecondary }]}>{notice || data.notice}</Text>
         </View>}
         <View style={{ flex: 1, minHeight: 0, flexDirection: 'row' }}>
-            <View style={{ flex: 1, display: wide || tab === 'chat' ? 'flex' : 'none', minWidth: 0 }}>
+            <View testID="dot-conversation" style={{ flex: 1, display: wide || tab === 'chat' ? 'flex' : 'none', minWidth: 0 }}>
                 <DotRecoveryNotice key={session.id} workspaceId={metadata.workspaceId} dotId={metadata.dotId} sessionId={session.id} online={session.presence === 'online'} />
-                <ToolCallRendererContext.Provider value={renderDotMemoryTool}>
-                    {children(composeRequest, !retired && loadDispatchConfig && !dispatchConfigUnsupported ? {
-                        dispatchBar: <DotComposerDispatchBar
-                            config={dispatchConfig}
-                            loading={dispatchConfigLoading}
-                            override={dispatchOverride}
-                            onChange={setDispatchOverride}
-                            oncePermission={oncePermission}
-                            onOncePermissionChange={setOncePermission}
-                            onRefreshConfig={() => void refreshDispatchConfig()}
-                            onOpenSettings={() => {
-                                selectTab('about');
-                                if (wide) setExpanded(true);
-                            }}
-                        />,
-                        dispatchOverride,
-                        oncePermission,
-                        onClearDispatchOverride: () => { setDispatchOverride(null); setOncePermission(undefined); },
-                    } : undefined)}
-                </ToolCallRendererContext.Provider>
+                <ChatContentWidthContext.Provider value={contentWidth}>
+                    <ToolCallRendererContext.Provider value={renderDotMemoryTool}>
+                        {children(composeRequest, !retired && loadDispatchConfig && !dispatchConfigUnsupported ? {
+                            dispatchBar: <DotComposerDispatchBar
+                                config={dispatchConfig}
+                                loading={dispatchConfigLoading}
+                                override={dispatchOverride}
+                                onChange={setDispatchOverride}
+                                oncePermission={oncePermission}
+                                onOncePermissionChange={setOncePermission}
+                                onRefreshConfig={() => void refreshDispatchConfig()}
+                                onOpenSettings={() => {
+                                    returnToDot?.();
+                                    selectTab('about');
+                                    if (wide) setExpanded(true);
+                                }}
+                            />,
+                            dispatchOverride,
+                            oncePermission,
+                            onClearDispatchOverride: () => { setDispatchOverride(null); setOncePermission(undefined); },
+                        } : undefined)}
+                    </ToolCallRendererContext.Provider>
+                </ChatContentWidthContext.Provider>
+                {toolOpen && desktopTools.overlay}
             </View>
-            <View style={{ width: wide ? 320 : '100%', display: wide ? expanded ? 'flex' : 'none' : tab === 'chat' ? 'none' : 'flex', borderLeftWidth: wide ? 1 : 0, borderLeftColor: colors.divider }}>{panel}</View>
+            <View testID="dot-work-column" style={{ width: wide ? SIDE_WIDTH : '100%', display: columnVisible ? 'flex' : 'none',
+                borderLeftWidth: wide && !toolOpen ? 1 : 0, borderLeftColor: colors.divider }}>
+                {panel}
+                {toolOpen && desktopTools.sidebar}
+            </View>
         </View>
         </View>
         {diagnosticMode && active && own && sheet(compactPanel ? '本轮依据' : '诊断详情', () => setDiagnosticMode(null), <>

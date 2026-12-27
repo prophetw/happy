@@ -101,6 +101,7 @@ vi.mock('./useDotsWorkspace', () => ({ useDotsWorkspace: () => ({ ready: true, r
 }) }));
 import { DotExecutionSupplement } from './DotWorkSupplement';
 import { DotSessionContent } from './DotSessionContent';
+import { ChatContentWidthContext } from '../ChatContentWidthContext';
 beforeAll(() => {
     (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     const original = console.error;
@@ -141,6 +142,54 @@ const pressControl = async (renderer: ReturnType<typeof create>, label: string) 
     expect(control, label).toBeTruthy();
     await act(async () => { control.props.onPress(); });
 };
+
+it('shares one desktop column with tools and keeps the chat mounted and sized to the remaining space', async () => {
+    const mounts = vi.fn();
+    function Chat() {
+        React.useEffect(() => { mounts(); }, []);
+        return React.createElement('Chat', { width: React.useContext(ChatContentWidthContext) });
+    }
+    const onReturn = vi.fn();
+    const render = (open: boolean) => React.createElement(DotSessionContent, {
+        session: { id: 'dot-session', presence: 'online' }, active: true,
+        metadata: { schemaVersion: 1, kind: 'dot', workspaceId: '11111111-1111-4111-8111-111111111111',
+            workspaceSessionId: 'workspace', dotId: '22222222-2222-4222-8222-222222222222' },
+        children: () => React.createElement(Chat),
+        desktopTools: { open, sidebar: React.createElement('Files'), overlay: React.createElement('Preview'), onReturn },
+    });
+    let renderer!: ReturnType<typeof create>;
+    await act(async () => { renderer = create(render(false)); });
+    const view = (id: string) => renderer.root.findAllByType('View').find((node: any) => node.props.testID === id);
+    const resize = async (width: number) => act(async () => {
+        renderer.root.findAllByType('View').find((node: any) => node.props.onLayout)
+            .props.onLayout({ nativeEvent: { layout: { width } } });
+    });
+    await resize(2200);
+    const chatWidth = () => renderer.root.findByType('Chat').props.width;
+    const expanded = chatWidth();
+    expect(expanded).toBeGreaterThan(800);
+    await pressControl(renderer, '活动');
+    const panel = view('dot-side-panel');
+    await pressControl(renderer, '收起工作栏');
+    expect(view('dot-work-column').props.style.display).toBe('none');
+    expect(chatWidth()).toBeGreaterThan(expanded);
+    expect(chatWidth()).toBeLessThanOrEqual(1280);
+    await act(async () => renderer.update(render(true)));
+    expect(chatWidth()).toBe(expanded);
+    expect(view('dot-work-column').findByType('Files')).toBeTruthy();
+    expect(renderer.root.findAllByType('Files')).toHaveLength(1);
+    expect(view('dot-side-panel')).toBe(panel);
+    expect(panel.props.style.display).toBe('none');
+    expect(view('dot-conversation').findByType('Preview')).toBeTruthy();
+    await pressControl(renderer, '返回工作栏');
+    expect(onReturn).toHaveBeenCalled();
+    await act(async () => renderer.update(render(false)));
+    expect(renderer.root.findAllByType('Preview')).toHaveLength(0);
+    expect(panel.props.style.display).toBe('flex');
+    expect(panelControl(renderer, '活动').props.accessibilityState.selected).toBe(true);
+    expect(mounts).toHaveBeenCalledTimes(1);
+    await act(async () => renderer.unmount());
+});
 
 it.each(['web', 'ios'])('reads only the bound Dot in the shared detail tab on %s', async platform => {
     mocks.platform = platform;

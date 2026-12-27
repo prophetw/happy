@@ -8,6 +8,7 @@ import type { AttachmentPreview } from '@/sync/attachmentTypes';
 import type { SelectedDotFile } from '@/hooks/useDotFilePicker';
 import { formatAttachmentSize } from '@/utils/dotFile';
 import { generateThumbhash } from '@/utils/thumbhash';
+import { ChatContentWidthContext } from '@/components/ChatContentWidthContext';
 import { layout } from './layout';
 import { MultiTextInput, KeyPressEvent } from './MultiTextInput';
 import { Typography } from '@/constants/Typography';
@@ -938,6 +939,7 @@ const AgentInputContextChips = React.memo(function AgentInputContextChips(p: Con
 });
 
 export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, AgentInputProps>((props, ref) => {
+    const maxWidth = React.useContext(ChatContentWidthContext) ?? layout.maxWidth;
     const styles = stylesheet;
     const { theme } = useUnistyles();
     const { width: screenWidth } = useLayoutDimensions();
@@ -2030,7 +2032,7 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
         ]}>
             <View style={[
                 styles.innerContainer,
-                { maxWidth: layout.maxWidth }
+                { maxWidth }
             ]}>
                 {/* Autocomplete suggestions overlay */}
                 {suggestions.length > 0 && (

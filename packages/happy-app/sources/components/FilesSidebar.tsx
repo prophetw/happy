@@ -63,6 +63,8 @@ function panelLabel(panel: SidebarMode): string {
 }
 
 interface FilesSidebarProps {
+    inlinePicker?: boolean;
+    shortcutsEnabled?: boolean;
     sessionId: string;
     selectedPath?: string | null;
     onFilePress?: (file: GitFileStatus) => void;
@@ -203,6 +205,8 @@ function collectDirPaths<T>(nodes: AnyTreeNode<T>[], acc: string[] = []): string
 
 export const FilesSidebar = React.memo<FilesSidebarProps>(({
     sessionId,
+    inlinePicker = false,
+    shortcutsEnabled = true,
     selectedPath,
     onFilePress,
     openPanels,
@@ -229,7 +233,9 @@ export const FilesSidebar = React.memo<FilesSidebarProps>(({
 
     const [collapsed, setCollapsed] = React.useState<Set<string>>(() => new Set());
 
+    const needsChanges = !inlinePicker || activePanel === 'changes';
     React.useEffect(() => {
+        if (!needsChanges) return;
         let cancelled = false;
         const pathKey = storage.getState().getSessionPathKey(sessionId);
         if (!pathKey) return;
@@ -240,7 +246,7 @@ export const FilesSidebar = React.memo<FilesSidebarProps>(({
             }
         })();
         return () => { cancelled = true; };
-    }, [sessionId, gitStatus?.lastUpdatedAt]);
+    }, [sessionId, gitStatus?.lastUpdatedAt, needsChanges]);
 
     const handleFilePress = React.useCallback((file: GitFileStatus) => {
         if (file.status === 'deleted') return;
@@ -307,7 +313,7 @@ export const FilesSidebar = React.memo<FilesSidebarProps>(({
     }, [availablePanels, canCreateSideChat, creatingSideChat, onCreateSideChat, onOpenPanel]);
 
     React.useEffect(() => {
-        const shortcutsActive = activePanel === null || addMenuOpen;
+        const shortcutsActive = shortcutsEnabled && (inlinePicker || activePanel === null || addMenuOpen);
         if (Platform.OS !== 'web' || typeof window === 'undefined' || !shortcutsActive) {
             return;
         }
@@ -327,10 +333,10 @@ export const FilesSidebar = React.memo<FilesSidebarProps>(({
 
         window.addEventListener('keydown', handleKeyDown, true);
         return () => window.removeEventListener('keydown', handleKeyDown, true);
-    }, [activePanel, addMenuOpen, availablePickerActionIds, preferredModifier, runPickerAction]);
+    }, [shortcutsEnabled, inlinePicker, activePanel, addMenuOpen, availablePickerActionIds, preferredModifier, runPickerAction]);
 
     // Empty sidebar: vertically-centered picker of panels to open (no header).
-    if (activePanel === null) {
+    if (activePanel === null && !inlinePicker) {
         return (
             <View style={[styles.container, styles.pickerContainer]}>
                 <View style={styles.pickerWrap}>
@@ -369,11 +375,13 @@ export const FilesSidebar = React.memo<FilesSidebarProps>(({
         );
     }
 
+    const labelStyle = activePanel === null ? styles.chipText : styles.menuRowText;
     const addMenuContent = (
         <>
             {availablePanels.map((p) => (
                 <Pressable
                     key={p.key}
+                    accessibilityRole="button" accessibilityLabel={panelLabel(p.key)}
                     onPress={() => {
                         setAddMenuOpen(false);
                         onOpenPanel(p.key);
@@ -381,13 +389,21 @@ export const FilesSidebar = React.memo<FilesSidebarProps>(({
                     style={({ pressed, hovered }: any) => [styles.menuAddRow, (pressed || hovered) && { backgroundColor: theme.colors.surfaceSelected }]}
                 >
                     <Octicons name={p.icon} size={13} color={theme.colors.textSecondary} />
-                    <Text style={styles.menuRowText} numberOfLines={1}>{panelLabel(p.key)}</Text>
+                    <Text style={labelStyle} numberOfLines={1}>{panelLabel(p.key)}</Text>
                     <Text style={styles.menuShortcut}>
                         {formatShortcutChord(preferredModifier, SIDEBAR_PICKER_SHORTCUTS[p.key])}
                     </Text>
                 </Pressable>
             ))}
+            {inlinePicker && sideChats.length > 0 && activePanel !== 'sideChat' && (
+                <Pressable accessibilityRole="button" accessibilityLabel={panelLabel('sideChat')}
+                    onPress={() => onOpenPanel('sideChat')} style={styles.menuAddRow}>
+                    <Octicons name={SIDE_CHAT_ICON} size={13} color={theme.colors.textSecondary} />
+                    <Text style={labelStyle}>{panelLabel('sideChat')}</Text>
+                </Pressable>
+            )}
             <Pressable
+                accessibilityRole="button" accessibilityLabel={t('sideChat.newChat')}
                 disabled={creatingSideChat || !canCreateSideChat}
                 onPress={() => {
                     setAddMenuOpen(false);
@@ -402,13 +418,17 @@ export const FilesSidebar = React.memo<FilesSidebarProps>(({
                 {creatingSideChat
                     ? <ActivityIndicator size="small" color={theme.colors.textSecondary} />
                     : <Octicons name={SIDE_CHAT_ICON} size={13} color={theme.colors.textSecondary} />}
-                <Text style={styles.menuRowText} numberOfLines={1}>{t('sideChat.newChat')}</Text>
+                <Text style={labelStyle} numberOfLines={1}>{t('sideChat.newChat')}</Text>
                 <Text style={styles.menuShortcut}>
                     {formatShortcutChord(preferredModifier, SIDEBAR_PICKER_SHORTCUTS.newSideChat)}
                 </Text>
             </Pressable>
         </>
     );
+
+    if (activePanel === null) {
+        return <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center' }}>{addMenuContent}</View>;
+    }
 
     return (
         <View style={styles.container}>

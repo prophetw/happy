@@ -5,6 +5,7 @@ import { AgentQuestionBanner } from '@/components/AgentQuestionBanner';
 import { AgentInput } from '@/components/AgentInput';
 import { resolveVisibleAgentGoalStatus } from '@/components/agentGoalStatus';
 import type { MultiTextInputHandle } from '@/components/MultiTextInput';
+import { ChatContentWidthContext } from '@/components/ChatContentWidthContext';
 import { layout } from '@/components/layout';
 import {
     getEffortLevelsForModel,
@@ -246,6 +247,11 @@ export const SessionView = React.memo((props: { id: string; dotExecution?: boole
         && isDataReady && !!session;
 
     const showSidebar = canShowSidebar && !zenMode;
+    const webDot = Platform.OS === 'web' && testloopDots?.kind === 'dot';
+    // A Dot borrows its work column for one tool. Leave the user's regular
+    // sidebar tabs untouched, even if a previous chat has a file open.
+    const [dotTool, setDotTool] = React.useState<SidebarMode | null>(null);
+    const returnToDot = React.useCallback(() => setDotTool(null), []);
 
     // Match left sidebar width: 30% of window, clamped to 250–360px
     const sidebarWidth = Math.min(Math.max(Math.floor(windowWidth * 0.3), 250), 360);
@@ -286,10 +292,14 @@ export const SessionView = React.memo((props: { id: string; dotExecution?: boole
     }, [sidebarPanelActiveRaw, sidebarPanelsOpen]);
 
     const openSidebarPanel = React.useCallback((panel: SidebarMode) => {
+        if (webDot) {
+            setDotTool(panel);
+            return;
+        }
         const cur = storage.getState().localSettings.sidebarPanelsOpen as SidebarMode[];
         const open = cur.includes(panel) ? cur : [...cur, panel];
         storage.getState().applyLocalSettings({ sidebarPanelsOpen: open, sidebarPanelActive: panel });
-    }, []);
+    }, [webDot]);
     const selectSidebarPanel = React.useCallback((panel: SidebarMode) => {
         const cur = storage.getState().localSettings.sidebarPanelsOpen as SidebarMode[];
         if (cur.includes(panel)) {
@@ -299,13 +309,17 @@ export const SessionView = React.memo((props: { id: string; dotExecution?: boole
     // Raw panel removal (no side-chat teardown). Public closeSidebarPanel below
     // wraps this so closing the "Side chat" chip also tears down its children.
     const removeSidebarPanel = React.useCallback((panel: SidebarMode) => {
+        if (webDot) {
+            setDotTool(null);
+            return;
+        }
         const state = storage.getState().localSettings;
         const open = (state.sidebarPanelsOpen as SidebarMode[]).filter((p) => p !== panel);
         const active = state.sidebarPanelActive === panel
             ? (open[open.length - 1] ?? null)
             : (state.sidebarPanelActive as SidebarMode | null);
         storage.getState().applyLocalSettings({ sidebarPanelsOpen: open, sidebarPanelActive: active });
-    }, []);
+    }, [webDot]);
 
     // Side chats live inside the single "sideChat" panel as switchable tabs.
     // Creation is unified into the sidebar panel picker (the top "+") so there
@@ -429,13 +443,17 @@ export const SessionView = React.memo((props: { id: string; dotExecution?: boole
         pushOverlay({ kind: 'file', path: filePath });
     }, [pushOverlay]);
 
+    React.useLayoutEffect(() => {
+        setDotTool(null);
+    }, [routeBinding, showSidebar]);
+
     // When sidebar capability is lost (screen too narrow, disabled), close views.
     // Don't close on zen mode toggle — keep the view visible.
-    React.useEffect(() => {
-        if (!canShowSidebar) {
-            setOverlayHistory({ stack: [{ kind: 'none' }], cursor: 0 });
+    React.useLayoutEffect(() => {
+        if (!canShowSidebar || webDot) {
+            setOverlayHistory(prev => prev.stack.length === 1 ? prev : { stack: [{ kind: 'none' }], cursor: 0 });
         }
-    }, [canShowSidebar]);
+    }, [canShowSidebar, webDot, dotTool, routeBinding]);
 
     // Right-side header content published by the active overlay (diff toggle / save button).
     const [headerRightSlot, setHeaderRightSlot] = React.useState<React.ReactNode>(null);
@@ -521,6 +539,41 @@ export const SessionView = React.memo((props: { id: string; dotExecution?: boole
     const showSearch = phoneDot && searching === searchScope;
     const closeSearch = React.useCallback(() => setSearching(null), []);
 
+    const activePanel = webDot ? dotTool : sidebarPanelActive;
+    const filesSidebar = canShowSidebar && sessionId ? (
+        <FilesSidebar
+            sessionId={sessionId}
+            inlinePicker={webDot}
+            shortcutsEnabled={isFocused}
+            selectedPath={activePanel === 'changes' ? scrollToFile : activePanel === 'allFiles' ? fileViewPath : null}
+            onFilePress={handleSidebarFilePress}
+            openPanels={webDot ? dotTool ? [dotTool] : [] : sidebarPanelsOpen}
+            activePanel={activePanel}
+            onOpenPanel={openSidebarPanel}
+            onSelectPanel={webDot ? openSidebarPanel : selectSidebarPanel}
+            onClosePanel={closeSidebarPanel}
+            onAllFilesFilePress={handleAllFilesFilePress}
+            sideChats={sideChats}
+            activeSideChatId={activeSideChatId}
+            onSelectSideChat={setActiveSideChatId}
+            onCloseSideChat={closeSideChat}
+            onCreateSideChat={createSideChat}
+            canCreateSideChat={!!sideChatForkSource}
+            creatingSideChat={creatingSideChat}
+        />
+    ) : null;
+    const fileOverlay = canShowSidebar && sessionId && (fileViewPath || diffViewOpen) ? (
+        <View pointerEvents="box-none" style={{
+            position: 'absolute', left: 0, right: 0, bottom: 0,
+            top: webDot ? 0 : safeArea.top + mobileHeaderHeight + tabStripHeight,
+            backgroundColor: theme.colors.surface,
+        }}>
+            {fileViewPath
+                ? <FileViewPanel sessionId={sessionId} filePath={fileViewPath} onHeaderRightSlotChange={setHeaderRightSlot} />
+                : <AllFilesDiffView sessionId={sessionId} scrollToFile={scrollToFile} onHeaderRightSlotChange={setHeaderRightSlot} />}
+        </View>
+    ) : null;
+
     const mainContent = (
         <>
             <MobileGlassBackdrop enabled={!isTablet && Platform.OS !== 'web'} />
@@ -582,6 +635,9 @@ export const SessionView = React.memo((props: { id: string; dotExecution?: boole
                             topInset={contentRunsUnderHeader ? safeArea.top + mobileHeaderHeight + tabStripHeight
                                 + (realtimeStatus !== 'disconnected' ? VOICE_PILL_TOTAL_HEIGHT : 0) : 0}
                         /> : dotSession && testloopDots?.kind === 'dot' ? <DotSessionContent key={routeId} session={dotSession}
+                            desktopTools={webDot && showSidebar ? {
+                                sidebar: filesSidebar, open: !!dotTool, overlay: fileOverlay, onReturn: returnToDot,
+                            } : undefined}
                             search={showSearch ? { close: closeSearch, workspaceLink: dotHeaderRight } : undefined}
                             metadata={testloopDots} simple={simple} active={isFocused} retired={Boolean(retiredDot)}
                             topInset={contentRunsUnderHeader ? safeArea.top + mobileHeaderHeight + tabStripHeight
@@ -672,7 +728,7 @@ export const SessionView = React.memo((props: { id: string; dotExecution?: boole
 
     // The sidebar and the overlays it opens are about one chat's files, so
     // there is nothing for them to show until there is a chat.
-    if (!canShowSidebar || !sessionId) {
+    if (webDot || !canShowSidebar || !sessionId) {
         return mainContent;
     }
 
@@ -693,65 +749,11 @@ export const SessionView = React.memo((props: { id: string; dotExecution?: boole
                 }}
             >
                 {mainContent}
-                {diffViewOpen && canShowSidebar && (
-                    <View
-                        pointerEvents="box-none"
-                        style={{
-                            position: 'absolute',
-                            top: safeArea.top + mobileHeaderHeight + tabStripHeight,
-                            left: 0,
-                            right: 0,
-                            bottom: 0,
-                            backgroundColor: theme.colors.surface,
-                        }}
-                    >
-                        <AllFilesDiffView
-                            sessionId={sessionId}
-                            scrollToFile={scrollToFile}
-                            onHeaderRightSlotChange={setHeaderRightSlot}
-                        />
-                    </View>
-                )}
-                {fileViewPath && canShowSidebar && (
-                    <View
-                        pointerEvents="box-none"
-                        style={{
-                            position: 'absolute',
-                            top: safeArea.top + mobileHeaderHeight + tabStripHeight,
-                            left: 0,
-                            right: 0,
-                            bottom: 0,
-                            backgroundColor: theme.colors.surface,
-                        }}
-                    >
-                        <FileViewPanel
-                            sessionId={sessionId}
-                            filePath={fileViewPath}
-                            onHeaderRightSlotChange={setHeaderRightSlot}
-                        />
-                    </View>
-                )}
+                {fileOverlay}
             </View>
             <Animated.View style={[{ minWidth: 0, alignSelf: 'stretch' }, animatedSidebarStyle]}>
                 <View style={{ width: sidebarWidth, flex: 1 }}>
-                    <FilesSidebar
-                        sessionId={sessionId}
-                        selectedPath={sidebarPanelActive === 'changes' ? scrollToFile : sidebarPanelActive === 'allFiles' ? fileViewPath : null}
-                        onFilePress={handleSidebarFilePress}
-                        openPanels={sidebarPanelsOpen}
-                        activePanel={sidebarPanelActive}
-                        onOpenPanel={openSidebarPanel}
-                        onSelectPanel={selectSidebarPanel}
-                        onClosePanel={closeSidebarPanel}
-                        onAllFilesFilePress={handleAllFilesFilePress}
-                        sideChats={sideChats}
-                        activeSideChatId={activeSideChatId}
-                        onSelectSideChat={setActiveSideChatId}
-                        onCloseSideChat={closeSideChat}
-                        onCreateSideChat={createSideChat}
-                        canCreateSideChat={!!sideChatForkSource}
-                        creatingSideChat={creatingSideChat}
-                    />
+                    {filesSidebar}
                 </View>
             </Animated.View>
         </View>
@@ -1867,6 +1869,7 @@ function CenteredInputWidth(props: {
     children: React.ReactNode;
     horizontalPadding: number;
 }) {
+    const maxWidth = React.useContext(ChatContentWidthContext) ?? layout.maxWidth;
     return (
         <View style={{
             width: '100%',
@@ -1875,7 +1878,7 @@ function CenteredInputWidth(props: {
         }}>
             <View style={{
                 width: '100%',
-                maxWidth: layout.maxWidth,
+                maxWidth,
             }}>
                 {props.children}
             </View>

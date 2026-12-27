@@ -3,6 +3,7 @@ import { Text, Pressable, View } from 'react-native';
 import { StyleSheet, useUnistyles } from 'react-native-unistyles';
 import { Ionicons } from '@expo/vector-icons';
 import { AgentWorkGroupItem, formatWorkDuration } from '@/hooks/useGroupedMessages';
+import { ChatContentWidthContext } from '@/components/ChatContentWidthContext';
 import { layout } from './layout';
 import { t } from '@/text';
 
@@ -32,6 +33,7 @@ export const AgentWorkGroupHeader = React.memo((props: {
      */
     placement?: 'leading' | 'trailing';
 }) => {
+    const maxWidth = React.useContext(ChatContentWidthContext) ?? layout.maxWidth;
     const { theme } = useUnistyles();
     const durationMs = (props.group.completedAt ?? props.group.startedAt) - props.group.startedAt;
     const trailing = props.placement === 'trailing';
@@ -41,7 +43,7 @@ export const AgentWorkGroupHeader = React.memo((props: {
 
     return (
         <View style={styles.outerContainer}>
-            <View style={styles.innerContainer}>
+            <View style={[styles.innerContainer, { maxWidth }]}>
                 <Pressable
                     onPress={props.onToggle}
                     style={({ pressed }) => [
@@ -72,7 +74,6 @@ const styles = StyleSheet.create((theme) => ({
         flexGrow: 1,
         flexBasis: 0,
         minWidth: 0,
-        maxWidth: layout.maxWidth,
         marginVertical: 8,
     },
     header: {
