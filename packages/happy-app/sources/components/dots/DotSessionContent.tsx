@@ -1156,7 +1156,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
                     released={!!selectedTask.execution.reclaimOperationID && selectedTask.execution.reclaimState==='released'}
                     state={selectedTask.execution.reclaimPolicy === 'automatic' || selectedTask.execution.reclaimOperationID
                         ? selectedTask.execution.reclaimState : undefined} reason={selectedTask.execution.reclaimReason} open={openSelectedWorkspace}/>}
-            <Text style={body}>{selectedTask.instruction}</Text>
+            {selectedTask.instruction !== selectedTask.title && <Text style={body}>{selectedTask.instruction}</Text>}
             {active && !retired && own && selectedTask.sendRequestID && <DotWorkSupplement
                 key={JSON.stringify([server, sync.encryption?.anonID, session.id, selectedTask.id, selectedTask.sendRequestID, selectedTask.turnID])}
                 dotSessionId={session.id} dot={metadata} task={selectedTask}
@@ -1186,7 +1186,8 @@ export function DotSessionContent({ session, metadata, active, children, search,
             </View>}
             {!selectedTask.review && selectedTask.queueReason && <Text style={muted}>排队原因：{testloopWorkQueueReason(selectedTask.queueReason)}</Text>}
             {!compactPanel && taskDetails}
-            <DotTaskTiming timing={selectedTask.timing} waitingSince={selectedTask.waitingSince} style={muted} />
+            {(selectedTask.waitingSince != null || selectedTask.timing?.admittedAt != null || selectedTask.timing?.startedAt != null)
+                && <DotTaskTiming timing={selectedTask.timing} waitingSince={selectedTask.waitingSince} style={muted} />}
             {!selectedTask.review && selectedTask.recovery && <Text style={muted}>{selectedTask.recovery}</Text>}
             {selectedTask.continuation && <View style={{ gap: 8 }}>
                 <Text accessibilityRole="header" style={heading}>{t('dots.continuationTitle')}</Text>
@@ -1212,7 +1213,9 @@ export function DotSessionContent({ session, metadata, active, children, search,
                     ? Date.parse(selectedTask.nextWakeAt) < Date.now() ? '计划核对时间已过' : '下次核对回执'
                     : '最早执行时间'}：{new Date(selectedTask.nextWakeAt).toLocaleString()}</Text>}
             {selectedTask.steps.map(step => <Text key={step.id} style={body}>{step.title} · {step.status}</Text>)}
-            {['delegate', 'goal'].includes(selectedTask.kind) && <Text style={muted}>{selectedTask.businessVerification === 'independent_agent_report' ? '已有独立执行会话提供的验收报告' : '业务验收尚未核验'}</Text>}
+            {['delegate', 'goal'].includes(selectedTask.kind) && <Text style={muted}>{selectedTask.businessVerification === 'mandate_verified'
+                ? 'Dot 已核对本次交付的验收依据'
+                : selectedTask.businessVerification === 'independent_agent_report' ? '已有独立执行会话提供的验收报告' : '业务验收尚未核验'}</Text>}
             {selectedTask.createRequestID || selectedTask.sendRequestID
                 ? active && !collectingWorkResult(selectedTask) && (selectedTask.executionSessionId || selectedTask.result) && <DotWorkReport key={selectedTask.id}
                     workspaceSessionId={metadata.workspaceSessionId} workspaceId={metadata.workspaceId} dotId={metadata.dotId}

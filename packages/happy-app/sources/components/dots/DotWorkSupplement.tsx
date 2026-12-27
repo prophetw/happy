@@ -23,7 +23,7 @@ type ExecutionInput = {
 type Delivery = 'immediate' | 'queue' | 'continue' | 'confirm';
 type Work = Omit<Pick<TestloopDotWork, 'id' | 'title' | 'status' | 'reason' | 'turnID' | 'sendRequestID' | 'executionSessionId'
     | 'cancelPending' | 'dismissedAt' | 'confirmableTurn' | 'lastSupplement' | 'failureKind' | 'canContinueInSession' | 'dispatchOptions' | 'queueReason' | 'review'
-    | 'retryable' | 'retryAt' | 'failureActions' | 'autoContinueEnabled' | 'autoContinueNextAt'>, 'queueReason'>
+    | 'mandateStatus' | 'retryable' | 'retryAt' | 'failureActions' | 'autoContinueEnabled' | 'autoContinueNextAt'>, 'queueReason'>
     & { queueReason?: string | null };
 const interrupted = (task: Work) => Boolean(task.turnID) && (
     task.status === 'awaiting_user' && (
@@ -84,6 +84,7 @@ function formatCountdown(ms: number) {
 }
 
 export function canSupplement(task: Work) {
+    if (task.mandateStatus && task.mandateStatus !== 'active') return false;
     if (task.reason?.startsWith('manual_turn_') || task.reason === 'hosted_task_continuation_unverified' && !interrupted(task)) return false;
     return Boolean(task.executionSessionId && task.sendRequestID && !task.cancelPending && !task.dismissedAt
         && (['running', 'awaiting_user', 'preparing', 'observing', 'queued', 'waiting-resource'].includes(task.status)

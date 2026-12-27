@@ -460,7 +460,8 @@ function legacyHostedTaskStatusNotice(id: string, text: string): string | undefi
 /** Recognize status notices before dispatch. Prefer structured event metadata; fall back to legacy prose only for pre-upgrade in-flight events. */
 export function hostedTaskStatusNotice(id: string, text: string, meta?: HostedTaskEventMeta): string | undefined {
     if (!/^task-[a-f0-9]{64}$/.test(id)) return;
-    if (meta?.mandateId) return;
+    // Only suppress an exact host-bound blockage of this mandate/turn.
+    if (meta?.mandateId) return meta.eventKind === 'blockage' ? meta.suppressionKey : undefined;
     if (meta?.eventKind) {
         if (meta.eventKind === 'blockage') {
             if (meta.suppressionKey) return meta.suppressionKey;

@@ -2208,7 +2208,10 @@ it('uses structured eventKind/mandateId/suppressionKey metadata instead of Chine
             taskId,
             taskStatus: 'blocked',
             reason: 'CONTROL_READ_UNAVAILABLE',
+            suppressionKey: 'blockage:mandate-turn',
         });
+        f.event('e', 0, { id: id('e'), text: '重复等待', eventKind: 'blockage', mandateId,
+            suppressionKey: 'blockage:mandate-turn', taskId, taskStatus: 'blocked', reason: 'CONTROL_READ_UNAVAILABLE' });
         f.event('b', 0, {
             id: id('b'),
             text: structuredBlockage1,
@@ -2241,6 +2244,7 @@ it('uses structured eventKind/mandateId/suppressionKey metadata instead of Chine
         expect(f.state().inputs.find((row: any) => row.id === id('b'))?.status).toBe('completed');
         expect(f.state().inputs.find((row: any) => row.id === id('c'))).toMatchObject({ status: 'rejected', error: 'hosted_task_notice_suppressed' });
         expect(f.state().inputs.find((row: any) => row.id === id('d'))?.status).toBe('completed');
+        expect(f.state().inputs.find((row: any) => row.id === id('e'))).toMatchObject({ status: 'rejected', error: 'hosted_task_notice_suppressed' });
     } finally { await f.stop(); }
 });
 
