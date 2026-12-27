@@ -112,7 +112,8 @@ export function DotSessionContent({ session, metadata, active, children, search,
     desktopTools?: { sidebar: React.ReactNode; open: boolean; overlay: React.ReactNode; onReturn: () => void };
     search?: { close: () => void; workspaceLink: React.ReactNode };
     simple?: boolean;
-    session: Pick<Session, 'id' | 'presence'>; metadata: DotMetadata; active: boolean; retired?: boolean;
+    session: Pick<Session, 'id' | 'presence'> & Partial<Pick<Session, 'metadata'>>;
+    metadata: DotMetadata; active: boolean; retired?: boolean;
     children: (request: { id: string; text: string } | null, dotDispatch?: DotComposerDispatchBridge) => React.ReactNode; topInset?: number;
 }) {
     const { theme } = useUnistyles();
@@ -1042,6 +1043,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
                     <ToolCallRendererContext.Provider value={renderDotMemoryTool}>
                         {children(composeRequest, !retired && loadDispatchConfig && !dispatchConfigUnsupported ? {
                             dispatchBar: <DotComposerDispatchBar
+                                lastSpeedReceipt={session.metadata?.codexSpeed}
                                 config={dispatchConfig}
                                 loading={dispatchConfigLoading}
                                 override={dispatchOverride}

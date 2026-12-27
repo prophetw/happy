@@ -1,5 +1,7 @@
 import * as React from 'react';
-import { CodexSpeedPicker, speedLabel } from './CodexSpeedPicker';
+import { Ionicons } from '@expo/vector-icons';
+import type { Metadata } from '@/sync/storageTypes';
+import { CodexSpeedPicker, speedReceiptLabel } from './CodexSpeedPicker';
 import { ActivityIndicator, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { useUnistyles } from 'react-native-unistyles';
 import type { DotDispatchOverride } from '@slopus/happy-wire';
@@ -40,6 +42,7 @@ export function hasActiveDotDispatchOverride(value: DotDispatchOverride | null |
 export function DotComposerDispatchBar({
     config,
     loading,
+    lastSpeedReceipt,
     override,
     onChange,
     oncePermission,
@@ -49,6 +52,7 @@ export function DotComposerDispatchBar({
 }: {
     config: DotDispatchConfig | null;
     loading?: boolean;
+    lastSpeedReceipt?: Metadata['codexSpeed'];
     override: DotDispatchOverride | null;
     onChange: (next: DotDispatchOverride | null) => void;
     oncePermission?: string;
@@ -83,49 +87,39 @@ export function DotComposerDispatchBar({
 
     const activeOverride = hasActiveDotDispatchOverride(override) ? override : null;
     const hasAnyOverride = Boolean(activeOverride || oncePermission);
-    const selectedMachineForSummary = activeOverride?.machineID
+    const selectedMachine = activeOverride?.machineID
         ? machines.find(m => m.machineID === activeOverride.machineID)
         : defaultMachine;
 
-    const summaryText = React.useMemo(() => {
-        if (activeOverride || oncePermission) {
-            const parts: string[] = [];
-            if (activeOverride?.machineID) {
-                const m = machines.find(row => row.machineID === activeOverride.machineID);
-                parts.push(m ? machineLabel(m.machineID, m.name) : activeOverride.machineID.slice(0, 8));
-            }
-            if (activeOverride?.directory) parts.push(shortDir(activeOverride.directory));
-            const mCatalog = selectedMachineForSummary?.catalog ?? selectedMachineForSummary?.rawCatalog;
-            const mAgent = mCatalog?.agents.find(a => a.agent === (activeOverride?.agent ?? selectedMachineForSummary?.defaultDispatch?.agent ?? mCatalog.defaultAgent));
-            const exec = [
-                activeOverride?.agent ? executorLabel(activeOverride.agent) : undefined,
-                activeOverride?.model ? dispatchModelLabel(mAgent, activeOverride.model) : undefined,
-                activeOverride?.effort, speedLabel(activeOverride?.speed),
-            ].filter(Boolean).join('/');
-            if (exec) parts.push(exec);
-            const permissionAgent = activeOverride?.agent ?? mAgent?.agent ?? selectedMachineForSummary?.defaultDispatch?.agent;
-            if (oncePermission) parts.push(`权限 ${dotPermissionModeLabel(permissionAgent, oncePermission)}`);
-            return `本次：${parts.join(' · ')}`;
-        }
-        if (selectedMachineForSummary) {
-            const name = machineLabel(selectedMachineForSummary.machineID, selectedMachineForSummary.name);
-            const mCatalog = selectedMachineForSummary.catalog ?? selectedMachineForSummary.rawCatalog;
-            const mAgent = selectedMachineForSummary.defaultDispatch
-                ? mCatalog?.agents.find(a => a.agent === selectedMachineForSummary.defaultDispatch!.agent)
-                : undefined;
-            const saved = selectedMachineForSummary.defaultDispatch;
-            const exec = saved
-                ? [
-                    executorLabel(saved.agent),
-                    saved.model ? dispatchModelLabel(mAgent, saved.model) : undefined,
-                    saved.effort, speedLabel(saved.speed),
-                    saved.permissionMode ? dotPermissionModeLabel(saved.agent, saved.permissionMode) : undefined,
-                ].filter(Boolean).join('/')
-                : '跟随 Worker';
-            return `默认：${name}${selectedMachineForSummary.isController ? ' [主控]' : ''} · ${exec}`;
-        }
-        return '单次派活选择（可选）';
-    }, [activeOverride, oncePermission, machines, machineLabel, selectedMachineForSummary]);
+    // Show the applied selection, independent of the open draft and the previous turn.
+    const defaults = selectedMachine?.defaultDispatch;
+    const agent = activeOverride?.agent ?? defaults?.agent;
+    const matchingDefaults = defaults?.agent === agent ? defaults : undefined;
+    const catalog = selectedMachine?.catalog ?? selectedMachine?.rawCatalog;
+    const agentEntry = catalog?.agents.find(row => row.agent === (agent ?? catalog.defaultAgent));
+    const model = dispatchModelLabel(agentEntry, activeOverride?.model ?? matchingDefaults?.model);
+    const effort = activeOverride?.effort ?? matchingDefaults?.effort;
+    const speed = activeOverride?.speed ?? matchingDefaults?.speed;
+    const permission = oncePermission ?? matchingDefaults?.permissionMode;
+    const permissionText = permission && dotPermissionModeLabel(agent ?? agentEntry?.agent, permission);
+    const executor = agent ? executorLabel(agent) : selectedMachine && !model ? '跟随 Worker' : '';
+    const machineID = activeOverride?.machineID ?? selectedMachine?.machineID;
+    const machine = machineID ? machineLabel(machineID, selectedMachine?.name) : '';
+    const target = selectedMachine?.isController ? `${machine} [主控]` : machine;
+    const prefix = hasAnyOverride ? '本次：' : target ? '默认：' : '单次派活选择（可选）';
+    const summaryText = prefix + [
+        target, activeOverride?.directory, [executor, model, effort].filter(Boolean).join('/'),
+        speed && (speed === 'fast' ? '已选择 Fast' : '已选择标准'), permissionText,
+    ].filter(Boolean).join(' · ');
+
+    // The conversation can be narrow even on a desktop with side panels.
+    const [summaryWidth, setSummaryWidth] = React.useState(0);
+    const compact = summaryWidth < 330;
+    const machineText = compact && machineID ? machineLabel(machineID, selectedMachine?.name, true) : target;
+    const context = [machineText, activeOverride?.directory && shortDir(activeOverride.directory)].filter(Boolean).join(' · ');
+    const modelText = model && summaryWidth < 256 ? model : [executor, model].filter(Boolean).join('/');
+    const summaryStyle = [styles.summaryText, { color: hasAnyOverride ? colors.textLink : secondary },
+        hasAnyOverride && styles.overrideText];
 
     // Effective machine in modal: explicit draft.machineID or fallback defaultMachine
     const draftMachine = draft.machineID
@@ -212,14 +206,21 @@ export function DotComposerDispatchBar({
             <Pressable
                 testID="dot-composer-dispatch-trigger"
                 accessibilityRole="button"
-                accessibilityLabel={hasAnyOverride ? `修改单次派活指定：${summaryText}` : '打开单次派活选择'}
+                accessibilityLabel={`${hasAnyOverride ? '修改单次派活指定' : '打开单次派活选择'}，${summaryText}`}
                 onPress={openPicker}
                 style={styles.barTrigger}
             >
-                <Text numberOfLines={1} style={{ flex: 1, color: hasAnyOverride ? colors.textLink : secondary, fontSize: 12, fontWeight: hasAnyOverride ? '600' : '400' }}>
-                    {summaryText}
-                </Text>
-                <Text style={{ color: colors.textLink, fontSize: 12, fontWeight: '600' }}>
+                <View style={styles.summary} onLayout={event => setSummaryWidth(event.nativeEvent.layout.width)}>
+                    <Text numberOfLines={1} style={[summaryStyle, styles.shrink]}>{prefix}{context}</Text>
+                    {!!modelText && <Text numberOfLines={1} style={[summaryStyle, styles.model]}>
+                        {context ? '\u2009· ' : ''}{modelText}
+                    </Text>}
+                    {!!effort && <Text numberOfLines={1} style={[summaryStyle, styles.effort]}>/{effort}</Text>}
+                    {speed === 'fast' && <Ionicons name="flash" size={15} color={colors.textLink} style={{ marginLeft: 3, flexShrink: 0 }}
+                        accessibilityRole="image" accessibilityLabel="派活速度已选择 Fast" />}
+                    {!!permissionText && <Text numberOfLines={1} style={[summaryStyle, styles.shrink]}> · {permissionText}</Text>}
+                </View>
+                <Text numberOfLines={1} style={{ color: colors.textLink, fontSize: 12, fontWeight: '600', flexShrink: 0 }}>
                     {hasAnyOverride ? '修改' : '单次指定 ▾'}
                 </Text>
             </Pressable>
@@ -253,6 +254,12 @@ export function DotComposerDispatchBar({
                         </View>
 
                         <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 16, gap: 14 }}>
+                            <View style={{ gap: 4 }}>
+                                <Text style={{ color: colors.text, fontSize: 13, lineHeight: 18 }}>{summaryText}</Text>
+                                {lastSpeedReceipt && <Text style={{ color: secondary, fontSize: 12, lineHeight: 18 }}>
+                                    {speedReceiptLabel(lastSpeedReceipt)}
+                                </Text>}
+                            </View>
                             {loading && !config && (
                                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                                     <ActivityIndicator size="small" />
@@ -483,7 +490,7 @@ const styles = StyleSheet.create({
         borderWidth: 1,
         borderRadius: 10,
         marginBottom: 6,
-        paddingHorizontal: 10,
+        paddingHorizontal: 7,
         minHeight: 34,
         gap: 8,
     },
@@ -491,11 +498,28 @@ const styles = StyleSheet.create({
         flex: 1,
         flexDirection: 'row',
         alignItems: 'center',
-        gap: 8,
+        gap: 6,
         paddingVertical: 6,
+        minHeight: 32,
+        minWidth: 0,
+    },
+    summary: {
+        flex: 1,
+        minWidth: 0,
+        flexDirection: 'row',
+        alignItems: 'center',
+    },
+    summaryText: { fontSize: 12, flexShrink: 0 },
+    overrideText: { fontWeight: '600' },
+    model: { maxWidth: '58%' },
+    effort: { maxWidth: '22%' },
+    shrink: {
+        flexShrink: 1,
         minWidth: 0,
     },
     clearBtn: {
+        minHeight: 32,
+        justifyContent: 'center',
         paddingVertical: 6,
         paddingHorizontal: 4,
     },
@@ -533,6 +557,7 @@ const styles = StyleSheet.create({
         gap: 8,
     },
     chip: {
+        maxWidth: '100%',
         minHeight: 36,
         paddingHorizontal: 11,
         paddingVertical: 6,

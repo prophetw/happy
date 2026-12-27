@@ -1,4 +1,4 @@
-import { CodexSpeedPicker, type CodexSpeed } from '@/components/dots/CodexSpeedPicker';
+import { CodexSpeedPicker, speedReceiptLabel, type CodexSpeed } from '@/components/dots/CodexSpeedPicker';
 import { AgentContentView } from '@/components/AgentContentView';
 import { MobileGlassBackdrop } from '@/components/MobileGlass';
 import { AgentGoalBar, type AgentGoalAction } from '@/components/AgentGoalBar';
@@ -1508,13 +1508,12 @@ export function SessionViewLoaded({
                     <Text style={{ color: theme.colors.textSecondary, fontSize: 13 }}>{supplement ? '切换到普通消息' : mode === 'checking' ? '核对原任务' : mode === 'continue' ? '切换到继续原任务' : '切换到原任务补充'}</Text>
                 </Pressable>}
             </CenteredInputWidth>}
-            {!supplement && sessionId && (supportsFast || speed || session?.metadata?.codexSpeed) && (
+            {!supplement && !isDotSession && sessionId && (supportsFast || speed || session?.metadata?.codexSpeed) && (
                 <CenteredInputWidth horizontalPadding={sessionInputHorizontalPadding}>
                     <CodexSpeedPicker title="本次速度" compact supported={supportsFast} value={speed}
                         onChange={next => setSpeedPick(next && supportsFast ? { id: sessionId, speed: next } : undefined)} />
                     {session?.metadata?.codexSpeed && <Text style={{ color: theme.colors.textSecondary, fontSize: 11 }}>
-                        上轮选择 {session.metadata.codexSpeed.requested === 'fast' ? 'Fast' : '标准'} · 已发 {session.metadata.codexSpeed.sent} · 服务端{session.metadata.codexSpeed.confirmed
-                            ? `确认 ${session.metadata.codexSpeed.confirmed}` : '未确认'}
+                        {speedReceiptLabel(session.metadata.codexSpeed)}
                     </Text>}
                 </CenteredInputWidth>
             )}

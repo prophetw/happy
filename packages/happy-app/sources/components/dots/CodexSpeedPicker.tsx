@@ -1,12 +1,18 @@
 import * as React from 'react';
 import { Pressable, Text, View } from 'react-native';
 import { useUnistyles } from 'react-native-unistyles';
+import type { Metadata } from '@/sync/storageTypes';
 import type { DotDispatchOverride } from '@slopus/happy-wire';
 
 export type CodexSpeed = NonNullable<DotDispatchOverride['speed']>;
 
 export function speedLabel(speed?: CodexSpeed) {
     return speed === 'fast' ? '⚡ Fast' : speed === 'standard' ? '标准' : undefined;
+}
+
+export function speedReceiptLabel(receipt: NonNullable<Metadata['codexSpeed']>) {
+    const confirmation = receipt.confirmed ? `确认 ${receipt.confirmed}` : '未确认';
+    return `上轮选择 ${receipt.requested === 'fast' ? 'Fast' : '标准'} · 已发 ${receipt.sent} · 服务端${confirmation}`;
 }
 
 export function CodexSpeedPicker({ title, value, supported, disabled, onChange, inherit, compact }: {

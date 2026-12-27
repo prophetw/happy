@@ -16,6 +16,10 @@ const mocks = vi.hoisted(() => ({
     ] as any[],
 }));
 
+vi.mock('@expo/vector-icons', () => ({
+    Ionicons: (props: object) => React.createElement('Ionicons', props),
+}));
+
 vi.mock('react-native', () => {
     const host = (name: string) => (props: any) => React.createElement(name, props, props.children);
     return {
@@ -418,6 +422,46 @@ describe('DotMachinesAndDispatchPanel', () => {
 });
 
 describe('DotComposerDispatchBar', () => {
+    it('uses the next dispatch for the flash and keeps the previous receipt in the picker', async () => {
+        const config = sampleConfig();
+        const machine = config.machines[0]!;
+        machine.defaultDispatch = { agent: 'codex', model: 'gpt-5', effort: 'high', speed: 'fast' };
+        const bar = (override: DotDispatchOverride | null, confirmed?: string) => React.createElement(DotComposerDispatchBar, {
+            config, override, onChange: vi.fn(),
+            lastSpeedReceipt: { turnId: 'prior', requested: 'fast', sent: 'priority', confirmed },
+        });
+        let renderer!: ReturnType<typeof create>;
+        await act(async () => { renderer = create(bar(null)); });
+        const flashes = () => renderer.root.findAllByType('Ionicons');
+        const trigger = () => renderer.root.findByProps({ testID: 'dot-composer-dispatch-trigger' });
+        expect(flashes()).toHaveLength(1);
+        expect(flashes()[0].props).toMatchObject({ name: 'flash', accessibilityLabel: '派活速度已选择 Fast' });
+        expect(trigger().props.accessibilityLabel).toContain('已选择 Fast');
+        expect(allText(renderer.root)).not.toMatch(/Fast|标准|⚡|上轮/);
+
+        await act(async () => renderer.update(bar({ speed: 'standard' })));
+        expect(flashes()).toHaveLength(0);
+        expect(trigger().props.accessibilityLabel).not.toContain('Fast');
+        expect(allText(renderer.root)).not.toMatch(/Fast|标准|⚡|上轮/);
+        expect(allText(renderer.root)).toContain('gpt-5');
+        expect(allText(renderer.root)).toContain('/high');
+        await act(async () => { trigger().props.onPress(); });
+        expect(allText(renderer.root)).toContain('上轮选择 Fast · 已发 priority · 服务端未确认');
+        expect(allText(renderer.root)).toContain('4090Wsl2 · machine-a');
+        await act(async () => renderer.update(bar({ speed: 'standard' }, 'default')));
+        expect(allText(renderer.root)).toContain('上轮选择 Fast · 已发 priority · 服务端确认 default');
+        await act(async () => { renderer.root.findByProps({ testID: 'dot-override-reset' }).props.onPress(); });
+        await act(async () => renderer.update(bar(null)));
+        expect(flashes()).toHaveLength(1);
+        await act(async () => renderer.update(bar({ effort: 'low' })));
+        expect(flashes()).toHaveLength(1);
+        expect(allText(renderer.root)).toContain('/low');
+        await act(async () => renderer.update(bar({ agent: 'claude' })));
+        expect(flashes()).toHaveLength(0);
+        expect(allText(renderer.root)).not.toContain('gpt-5');
+        await act(async () => renderer.unmount());
+    });
+
     it('allows single-turn selection, disables offline/blocked machines, and clears cleanly', async () => {
         const config = sampleConfig();
         let current: DotDispatchOverride | null = null;
