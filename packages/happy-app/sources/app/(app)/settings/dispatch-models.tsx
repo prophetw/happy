@@ -5,7 +5,7 @@ import { StyleSheet, useUnistyles } from 'react-native-unistyles';
 import type { DotDispatchModelsPolicy } from '@slopus/happy-wire';
 import { useFocusEffect } from '@react-navigation/native';
 import { automationApprovalApi } from '@/auth/automationApproval';
-import { collectMachineCatalog, dispatchMachineChoices, machineGrantFailure, readMachineGrants } from '@/sync/dotDispatchMachines';
+import { collectMachineCatalog, dispatchMachineChoices, machineGrantFailure, dispatchMachineReader } from '@/sync/dotDispatchMachines';
 import type { Machine } from '@/sync/storageTypes';
 import { useAuth } from '@/auth/AuthContext';
 import { ItemList } from '@/components/ItemList';
@@ -16,7 +16,7 @@ import { t } from '@/text';
 import { getServerUrl } from '@/sync/serverConfig';
 import { useAllMachines } from '@/sync/storage';
 import { saveDotDispatchModelsPolicy, useDotDispatchModelsPolicy, type DotDispatchModelsValue } from '@/sync/dotDispatchModels';
-import { dispatchTargetsSchema, migrateDispatchPolicyForCatalog, type DotDispatchAgentCatalog, type DispatchTarget, type AuthorizedDispatchCatalog, emptyDispatchPolicy, withDispatchModelDefaults,
+import { migrateDispatchPolicyForCatalog, type DotDispatchAgentCatalog, type DispatchTargets, type AuthorizedDispatchCatalog, emptyDispatchPolicy, withDispatchModelDefaults,
     withExecutorEnabled, withDispatchDefaultPermissionMode, withDispatchEffortVisible, withDispatchModelVisible, withDispatchPermissionModeVisible } from '@/sync/dotDispatchModelCatalog';
 
 const FOLLOW_SYSTEM = '__system__';
@@ -34,20 +34,22 @@ function Card({ children }: { children: React.ReactNode }) {
 
 type Access = { server: string; token: string };
 type Selection = { machineID: string; account: boolean };
-type ApprovalApi = ReturnType<typeof automationApprovalApi>;
+type Reader = ReturnType<typeof dispatchMachineReader>;
+const readers = new WeakMap<object, { server: string; reader: Reader }>();
 
-async function readTargets(api: ApprovalApi) {
-    return dispatchTargetsSchema.parse(await api.dispatchTargets()).targets;
-}
-
-function Settings({ server, token }: Access) {
+function Settings({ server, credentials }: { server: string; credentials: { token: string } }) {
     const { theme } = useUnistyles();
     const machines = useAllMachines({ includeOffline: true });
     const api = React.useMemo(() => {
-        try { return automationApprovalApi(server, () => `Bearer ${token}`); }
-        catch { return null; }
-    }, [server, token]);
-    const [targets, setTargets] = React.useState<DispatchTarget[]>([]);
+        const existing = readers.get(credentials);
+        if (existing?.server === server) return existing.reader;
+        try {
+            const reader = dispatchMachineReader(automationApprovalApi(server, () => `Bearer ${credentials.token}`));
+            readers.set(credentials, { server, reader });
+            return reader;
+        } catch { return null; }
+    }, [server, credentials]);
+    const [targets, setTargets] = React.useState<DispatchTargets>();
     const [selection, setSelection] = React.useState<Selection>();
     const [reading, setReading] = React.useState(true);
     const [failed, setFailed] = React.useState(false);
@@ -58,16 +60,16 @@ function Settings({ server, token }: Access) {
         let active = true;
         setReading(true);
         setFailed(false);
-        readTargets(api).then(rows => {
+        api.targets().then(rows => {
             if (!active) return;
             setTargets(rows);
-            const initial = dispatchMachineChoices(rows, [])[0];
+            const initial = dispatchMachineChoices(rows.targets, [])[0];
             if (initial) setSelection(previous => previous ?? { machineID: initial.key, account: false });
         }, () => { if (active) setFailed(true); }).finally(() => { if (active) setReading(false); });
         return () => { active = false; };
     }, [api, attempt]));
 
-    const choices = dispatchMachineChoices(targets, machines);
+    const choices = dispatchMachineChoices(targets?.targets ?? [], machines);
     const selected = choices.find(row => row.key === selection?.machineID);
     const account = selection?.account ?? false;
     const change = async (next: Selection) => {
@@ -106,25 +108,25 @@ function Settings({ server, token }: Access) {
                 </Pressable>}
         </Card>
         {api && selection && <Editor key={JSON.stringify([selection.machineID, account])}
-            server={server} token={token} api={api} {...selection} editing={editing} retry={retry}
+            server={server} token={credentials.token} api={api} {...selection} editing={editing} retry={retry}
             targets={!reading && !failed && selected?.online ? targets : undefined}
             machine={machines.find(row => row.id === selection.machineID)} />}
     </View>;
 }
 
 function Editor({ server, token, machineID, account, api, machine, editing, targets, retry }: Access & Selection & {
-    api: ApprovalApi; machine?: Machine; targets?: DispatchTarget[]; retry: () => void;
+    api: Reader; machine?: Machine; targets?: DispatchTargets; retry: () => void;
     editing: React.MutableRefObject<{ changed: boolean; saving: boolean }>;
 }) {
     const { theme } = useUnistyles();
     const machineId = account ? undefined : machineID;
     const { value, reload, acceptSaved } = useDotDispatchModelsPolicy(server, token, machineId);
-    const [loaded, setLoaded] = React.useState<{ targets: DispatchTarget[]; grants: AuthorizedDispatchCatalog[] | null; error?: string }>();
+    const [loaded, setLoaded] = React.useState<{ targets: DispatchTargets; grants: AuthorizedDispatchCatalog[] | null; error?: string }>();
     const live = targets && loaded?.targets === targets ? loaded.grants : undefined;
     React.useEffect(() => {
         if (!targets) return;
         let active = true;
-        readMachineGrants(api, targets, machineID, () => active).then(
+        api.catalog(targets, machineID).then(
             grants => { if (active) setLoaded({ targets, grants }); },
             error => { if (active) setLoaded({ targets, grants: null, error: machineGrantFailure(error) }); },
         );
@@ -164,7 +166,7 @@ function Editor({ server, token, machineID, account, api, machine, editing, targ
         try {
             let current: AuthorizedDispatchCatalog[];
             try {
-                current = await readMachineGrants(api, await readTargets(api), machineID);
+                current = await api.catalog(targets, machineID, true);
             } catch (error) {
                 setLoaded({ targets, grants: null, error: machineGrantFailure(error) });
                 return;
@@ -220,12 +222,13 @@ function Editor({ server, token, machineID, account, api, machine, editing, targ
             setDraft(undefined); setConflict(undefined); setStatus(''); reload(); retry();
         }}><Text style={[styles.actionText, { color: theme.colors.textLink }]}>放弃草稿并重新读取</Text></Pressable>
     </Card>;
+    const multipleGrants = targets.targets.filter(t => t.machineID === machineID && t.online).length > 1;
     const caption = [styles.caption, { color: theme.colors.textSecondary }];
     const preferred = catalog.find(item => item.agent === defaultAgent);
     if (fixed || !catalog.length) return <Card>
         <Text style={[styles.body, { color: theme.colors.textSecondary }]}>
             {fixed ? '这台机器只允许使用固定执行器，无法自定义派发选项。'
-                : live.length > 1 ? '这台机器的授权没有共同可配置的执行器。请检查「助手连接」中的授权范围。'
+                : multipleGrants ? '这台机器的授权没有共同可配置的执行器。请检查「助手连接」中的授权范围。'
                     : '这台机器没有可配置的执行器。请检查安装、登录和授权状态。'}
         </Text>
     </Card>;
@@ -250,7 +253,7 @@ function Editor({ server, token, machineID, account, api, machine, editing, targ
             <Text style={[styles.title, { color: theme.colors.text }]}>{account ? '账号默认值' : value.inherited ? '当前继承账号设置' : '机器专属设置'}</Text>
             <Text style={caption}>{account ? '保存后对所有继承账号设置的机器生效。'
                 : value.inherited ? '保存后，这台机器将使用独立设置。' : '设置仅用于这台机器的新任务。'}</Text>
-            {live.length > 1 && <Text style={caption}>仅显示这台机器各项授权共同允许的选项。</Text>}
+            {multipleGrants && <Text style={caption}>仅显示这台机器各项授权共同允许的选项。</Text>}
             <Text style={caption}>配置执行器</Text>
             <DotChoicePicker title="配置执行器" value={agent.agent} label={executorLabel(agent)}
                 disabled={catalog.length === 1} choices={catalog.map(item => ({ key: item.agent, label: executorLabel(item) }))}
@@ -406,7 +409,7 @@ export default React.memo(function DispatchModelsScreen() {
     const server = getServerUrl();
     if (!isAuthenticated || !credentials?.token) return null;
     return <ItemList containerStyle={styles.container}>
-        <Settings key={JSON.stringify([server, credentials.token])} server={server} token={credentials.token} />
+        <Settings key={JSON.stringify([server, credentials.token])} server={server} credentials={credentials} />
     </ItemList>;
 });
 

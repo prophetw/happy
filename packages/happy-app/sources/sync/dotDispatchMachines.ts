@@ -3,7 +3,7 @@ import type { automationApprovalApi } from '@/auth/automationApproval';
 import { machineShortID } from './machineLabel';
 import type { Machine } from './storageTypes';
 import {
-    collectDotDispatchCatalog, readDispatchCatalog,
+    collectDotDispatchCatalog, dispatchTargetsSchema, machineCatalogSchema, type DispatchTargets,
     type AuthorizedDispatchCatalog, type DispatchTarget, type DotDispatchAgentCatalog, type DotDispatchModel,
 } from './dotDispatchModelCatalog';
 
@@ -33,31 +33,55 @@ export function dispatchMachineChoices(targets: DispatchTarget[], machines: read
     }).sort((a, b) => Number(b.online) - Number(a.online) || a.label.localeCompare(b.label));
 }
 
-export async function readMachineGrants(
-    api: Pick<ReturnType<typeof automationApprovalApi>, 'dispatchCatalog'>,
-    targets: DispatchTarget[],
-    machineID: string,
-    active: () => boolean = () => true,
-) {
-    const online = targets.filter(row => row.machineID === machineID && row.online)
-        .sort((a, b) => a.connectionID.localeCompare(b.connectionID));
-    if (!online.length) throw Error('WORKER_UNAVAILABLE');
-    // Never silently drop a failed/revoked grant. Stable order also makes the
-    // pre-save comparison independent of the order returned by Control.
-    const grants: AuthorizedDispatchCatalog[] = [];
-    // Leave capacity for ordinary work. Stop issuing batches after a failure or a machine change.
-    for (let i = 0; i < online.length; i += 3) {
-        if (!active()) throw Error('CATALOG_CANCELLED');
-        grants.push(...await Promise.all(online.slice(i, i + 3).map(async target =>
-            readDispatchCatalog(target, await api.dispatchCatalog(target.connectionID, machineID)))));
+// One reader per authenticated server session. Recheck membership and presence
+// on focus. Never reuse a completed discovery as proof for a save.
+export function dispatchMachineReader(api: Pick<ReturnType<typeof automationApprovalApi>, 'dispatchTargets' | 'dispatchCatalog'>) {
+    let listing: Promise<DispatchTargets> | undefined;
+    const reads = new Map<string, { revision: string; until: number; result: Promise<AuthorizedDispatchCatalog[]> }>();
+    function targets() {
+        return listing ??= api.dispatchTargets().then(value => {
+            const snapshot = dispatchTargetsSchema.parse(value);
+            for (const [id, read] of reads) {
+                if (snapshot.revisions[id] !== read.revision || !snapshot.targets.some(t => t.machineID === id && t.online))
+                    reads.delete(id);
+            }
+            return snapshot;
+        }).catch(error => { reads.clear(); throw error; }).finally(() => { listing = undefined; });
     }
-    return grants;
+
+    async function catalog(snapshot: DispatchTargets, machineID: string, fresh = false) {
+        const revision = snapshot.revisions[machineID];
+        const expected = new Set(snapshot.targets.filter(t => t.machineID === machineID && t.online).map(t => t.connectionID));
+        if (!expected.size || !revision) throw Error('WORKER_UNAVAILABLE');
+        const previous = reads.get(machineID);
+        if (previous?.revision === revision && (!previous.until || !fresh && previous.until > Date.now())) return previous.result;
+
+        const result = api.dispatchCatalog(machineID).then(value => {
+            const reply = machineCatalogSchema.parse(value);
+            if (reply.machineID !== machineID || reply.revision !== revision) throw Error('SCOPE_DENIED');
+            const groups = reply.catalogs.map(({ connectionIDs, catalog }) => {
+                if (catalog.machineID !== machineID || !connectionIDs.every(id => expected.delete(id))) throw Error('SCOPE_DENIED');
+                return { ...catalog, connectionID: connectionIDs[0], connectionIDs, revision };
+            });
+            if (expected.size || reads.get(machineID) !== read) throw Error('SCOPE_DENIED');
+            read.until = Date.now() + 30_000;
+            return groups;
+        }).catch(error => {
+            if (reads.get(machineID) === read) reads.delete(machineID);
+            throw error;
+        });
+        const read = { revision, until: 0, result };
+        reads.set(machineID, read);
+        return result;
+    }
+    return { targets, catalog };
 }
 
 export function machineGrantFailure(error: unknown): string {
     const code = error instanceof Error ? error.message : '';
     if (['DOT_EXECUTOR_NOT_ISOLATED', 'SCOPE_DENIED', 'GRANT_REVOKED', 'GRANT_EXPIRED', 'GRANT_NOT_APPROVED', 'FORBIDDEN'].includes(code))
         return '部分授权已失效或不允许派发。请核对这台机器的授权后重试。';
+    if (code === 'UNSUPPORTED_VERSION') return '请升级这台机器的 Worker 后重试。';
     if (code === 'CATALOG_TIMEOUT') return '读取派发目录超时，请稍后重试。';
     if (code === 'WORKER_UNAVAILABLE') return '暂时无法连接这台机器的 Worker，请稍后重试。';
     return '未能核实全部授权，请稍后重试。';

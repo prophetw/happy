@@ -2,10 +2,11 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { hash } from '../journal';
 import { directoryProjectID } from './schema';
 import { ServiceTokenClient } from './client';
+import { HTTPWorkerRunner } from './worker';
 
 const fixturePath = new URL('../../../examples/rest-fixture.ts', import.meta.url).pathname;
 const rigs: { close(): Promise<void> }[] = [];
@@ -44,11 +45,47 @@ it('exposes the live managed Dot grant to its owner without letting a service to
     expect((await r.ownerRequest(path)).body.data.agents).toEqual([agent]);
     const client = new ServiceTokenClient(r.address + '/happy-control/v1', token, { allowLoopback: true });
     expect((await client.request('GET', '/options?machineID=machineA')).data.agents).toEqual([]);
-    for (const route of [path, '/dispatch-targets']) {
+    for (const route of [path, '/dispatch-targets', '/dispatch-catalog?machineID=machineA']) {
         const response = await r.gateway.app.inject({ method: 'GET', url: '/happy-control/v1' + route,
             headers: { origin: r.gatewayOptions.origin, authorization: 'Bearer ' + token } });
         expect(response.statusCode).toBe(401);
     }
+});
+
+it('shares a single options RPC, two signed checks and one result across 62 managed grants and concurrent owners', async () => {
+    const r = await setup({ launchOptions: { version: 1, agentSource: 'machine', agents: [] },
+        dispatchModels: async () => ({ version: 1, agents: [] }) });
+    const ids = [];
+    for (let i = 0; i < 62; i++) {
+        const { input } = selection();
+        expect((await r.ownerRequest('/dot-projects/bind', 'POST', input)).status).toBe(200);
+        ids.push(input.grantID);
+    }
+    // Drive just the signed catalog job, excluding the scheduler's background status probes.
+    const runner = new HTTPWorkerRunner(r.workerClient, r.registration, r.transport, join(r.dir, 'worker'),
+        Date.now, undefined, join(r.dir, 'queue'));
+    await runner.pollOnce();
+    const queue = vi.spyOn(runner.worker.queue, 'transaction');
+    const rpc = vi.spyOn(r.transport, 'rpc');
+    const revision = (await r.ownerRequest('/dispatch-targets')).body.data.revisions.machineA;
+    const pending = Promise.all([1, 2, 3].map(() => r.ownerRequest('/dispatch-catalog?machineID=machineA')));
+    expect(await runner.pollOnce()).toBe(true);
+    const responses = await pending;
+    for (const { status, body } of responses) {
+        expect(status).toBe(200);
+        expect(body.data.revision).toBe(revision);
+        expect(body.data.catalogs).toHaveLength(1);
+        expect(body.data.catalogs[0].connectionIDs.sort()).toEqual(ids.sort());
+        expect(body.data.catalogs[0].catalog.management).toBeDefined();
+        expect(JSON.stringify(body)).not.toMatch(/dotCredential|projectDirectory|clientFingerprint/);
+    }
+    expect(rpc).toHaveBeenCalledTimes(1);
+    expect(rpc.mock.calls[0][1]).toMatchObject({ operation: 'options' });
+    expect(queue).not.toHaveBeenCalled();
+    const requests = (suffix: string) => r.audit.filter((e: { method: string }) => e.method.endsWith(suffix));
+    expect(requests('/worker/check')).toHaveLength(2);
+    expect(requests('/worker/result')).toHaveLength(1);
+    expect(requests('/dispatch-catalog')).toContainEqual(expect.objectContaining({ claimWaitMs: expect.any(Number), workerReportMs: expect.any(Number) }));
 });
 
 it('adopts only the exact live managed selection and keeps a bounded lease across restarts', async () => {

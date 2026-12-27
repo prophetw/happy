@@ -36,11 +36,14 @@ export type DotDispatchAgentCatalog = {
 const agentOrder = ['codex', 'claude', 'agy', 'codebuddy'] as const;
 const agentLabels: Record<string, string> = { codex: 'Codex', claude: 'Claude', agy: 'Antigravity', codebuddy: 'CodeBuddy' };
 
+const revision = z.string().regex(/^[a-f0-9]{64}$/);
 export const dispatchTargetsSchema = z.object({
+    revisions: z.record(dotDispatchTarget.shape.machineID, revision),
     targets: z.array(dotDispatchTarget.extend({ workerName: z.string(), name: z.string(), online: z.boolean() }))
         .refine(rows => new Set(rows.map(row => row.connectionID)).size === rows.length),
 });
-export type DispatchTarget = z.infer<typeof dispatchTargetsSchema>['targets'][number];
+export type DispatchTargets = z.infer<typeof dispatchTargetsSchema>;
+export type DispatchTarget = DispatchTargets['targets'][number];
 
 const permission = z.string().min(1).max(128);
 const editorCatalog = dotDispatchCatalog.extend({
@@ -65,6 +68,14 @@ const dispatchCatalogSchema = editorCatalog.extend({
     }).optional(),
 });
 export type AuthorizedDispatchCatalog = z.infer<typeof dispatchCatalogSchema>;
+
+export const machineCatalogSchema = z.object({
+    machineID: dotDispatchTarget.shape.machineID, revision,
+    catalogs: z.array(z.object({
+        connectionIDs: z.array(dotDispatchTarget.shape.connectionID).min(1),
+        catalog: dispatchCatalogSchema.omit({ connectionID: true }),
+    })).min(1),
+});
 
 export function readDispatchCatalog(target: DotDispatchTarget, response: unknown): AuthorizedDispatchCatalog {
     const catalog = dispatchCatalogSchema.parse(response);

@@ -16,7 +16,7 @@ import { Grants, persistentDot, withoutCredential, type GrantScopeEdit } from '.
 import { DotProjects, requiredMethods, taskPathSchema, bindDotProjectSchema, dotReceiptSchema, revokeDotProjectSchema } from './dotProjects';
 import { WorkerRegistry } from './workerRegistrations';
 import { MetadataStore } from './store';
-import { projectResponse } from './projection';
+import { projectJobResponse } from './projection';
 import { openapi } from './openapi';
 import { remoteRefQuerySchema } from './remoteRefSchema';
 import { lockGateway } from './gatewayLock';
@@ -241,14 +241,17 @@ export function createGateway(options: GatewayOptions) {
     function jobGrant(job: PendingJob) {
         return job.history ? grants.dotHistory(job.grantID, job.deadline) : grants.active(job.grantID, undefined, String(job.command.method));
     }
+    function checkWorkerScope(c: Connection) {
+        if (c.scopeVersion === 3 && !(c.dotOwnerPath ? pathWorkers : directoryScopeWorkers).has(c.workerID)) throw new ApiError('WORKER_DIRECTORY_SCOPE_UPGRADE_REQUIRED', 426);
+        if (c.scopeVersion !== undefined && !projectScopeWorkers.has(c.workerID)) throw new ApiError('WORKER_PROJECT_SCOPE_UPGRADE_REQUIRED', 426);
+    }
     async function dispatch(c: Connection, command: Record<string, unknown>, intent?: Intent, lookupIntent?: Intent, timing?: DispatchTiming, history?: true): Promise<any> {
         if (!history) grants.active(c.id, c.clientID, String(command.method));
         if (!workerOnline(c.workerID)) {
             if (intent) return unsent(intent);
             throw new ApiError('WORKER_UNAVAILABLE', 503);
         }
-        if (c.scopeVersion === 3 && !(c.dotOwnerPath ? pathWorkers : directoryScopeWorkers).has(c.workerID)) throw new ApiError('WORKER_DIRECTORY_SCOPE_UPGRADE_REQUIRED', 426);
-        if (c.scopeVersion !== undefined && !projectScopeWorkers.has(c.workerID)) throw new ApiError('WORKER_PROJECT_SCOPE_UPGRADE_REQUIRED', 426);
+        checkWorkerScope(c);
         const jobID = randomUUID();
         const bound = intent ?? lookupIntent;
         const id = intent ? jobID : lookupIntent?.claimID;
@@ -403,25 +406,70 @@ export function createGateway(options: GatewayOptions) {
             ...(c.credentialMode === 'service-token-v1' && serviceTokens ? { serviceToken: serviceTokens.metadata(c.id) } : {}),
         })));
     });
-    app.get(`${base}/dispatch-targets`, async req => {
-        const userID = await owner(req);
-        emptyQuerySchema.parse(req.query);
-        // Include managed Dot grants without exposing credentials, scopes or project paths.
-        const targets = grants.ownerConnections(userID).flatMap(c => {
-            if (c.state !== 'approved' || (!persistentDot(c) && c.expiresAt <= now()) || !c.methods.includes('options.list') || !c.methods.includes('tasks.create')) return [];
-            // Restricted Dot paths can retain read access while execution is disabled.
-            // Do not advertise these as executable grants to the machine settings page.
+    // Never trust a caller-supplied subset. Include the registration and effective
+    // grant bindings in the revision, without exposing paths or credentials.
+    function dispatchMachines(userID: string, selected?: string) {
+        const machines = new Map<string, { worker: WorkerRegistration; connections: Connection[] }>();
+        for (const c of grants.ownerConnections(userID)) {
+            if (selected && c.machineID !== selected) continue;
+            if (c.state !== 'approved' || (!persistentDot(c) && c.expiresAt <= now())
+                || !c.methods.includes('options.list') || !c.methods.includes('tasks.create')) continue;
             try { assertExecutor(store, c); } catch (error) {
-                if (error instanceof ApiError && error.code === 'DOT_EXECUTOR_NOT_ISOLATED') return [];
+                if (error instanceof ApiError && error.code === 'DOT_EXECUTOR_NOT_ISOLATED') continue;
                 throw error;
             }
             const worker = activeWorkers.find(w => w.userID === userID && w.id === c.workerID && w.machineID === c.machineID);
-            return worker ? [{ connectionID: c.id, machineID: c.machineID, name: c.name || c.clientName,
-                workerName: worker.name, online: workerOnline(worker.id) }] : [];
+            if (!worker) continue;
+            const group = machines.get(c.machineID) ?? { worker, connections: [] };
+            if (group.worker !== worker) throw new ApiError('SCOPE_DENIED', 403);
+            group.connections.push(c);
+            machines.set(c.machineID, group);
+        }
+        return [...machines.values()].map(({ worker, connections }) => {
+            connections.sort((a, b) => a.id.localeCompare(b.id));
+            const revision = hash(canonicalBody([worker, connections.map(c => ({
+                ...withoutCredential(c), name: undefined, expiresAt: persistentDot(c) ? undefined : c.expiresAt,
+            }))]));
+            return { worker, connections, revision, online: workerOnline(worker.id) };
         });
-        return ok({ targets });
+    }
+    app.get(`${base}/dispatch-targets`, async req => {
+        const userID = await owner(req);
+        emptyQuerySchema.parse(req.query);
+        const machines = dispatchMachines(userID);
+        const targets = machines.flatMap(({ worker, connections, online }) => connections.map(c => ({
+            connectionID: c.id, machineID: c.machineID, name: c.name || c.clientName, workerName: worker.name, online,
+        })));
+        return ok({ targets, revisions: Object.fromEntries(machines.map(m => [m.worker.machineID, m.revision])) });
     });
-    app.get<{ Params: { id: string } }>(`${base}/connections/:id/dispatch-catalog`, async req => {
+    const catalogReads = new Map<string, Promise<unknown>>();
+    app.get(`${base}/dispatch-catalog`, async (req, reply) => {
+        const userID = await owner(req);
+        const { machineID } = taskOptionsQuerySchema.parse(req.query);
+        const machine = dispatchMachines(userID, machineID)[0];
+        if (!machine) throw new ApiError('SCOPE_DENIED', 403);
+        if (!machine.online) throw new ApiError('WORKER_UNAVAILABLE', 503);
+        const { revision, connections } = machine;
+        const [first, ...peers] = connections;
+        let pending = catalogReads.get(revision);
+        if (!pending) {
+            const primary = grants.active(first.id, first.clientID);
+            pending = invoke(primary, { method: 'options.list', machineID, ownerCatalog: true,
+                ...(peers.length && { catalogPeers: peers.map(c => c.id) }) }, false, reply)
+                .then(({ data }) => {
+                    if (data?.machinePolicy !== 1 || peers.length && !data.catalogs) throw new ApiError('UNSUPPORTED_VERSION', 426);
+                    if (data.machineID !== machineID) throw new ApiError('SCOPE_DENIED', 403);
+                    const current = dispatchMachines(userID, machineID)[0];
+                    if (current?.revision !== revision) throw new ApiError('GRANT_REVOKED', 403);
+                    if (!current.online) throw new ApiError('WORKER_UNAVAILABLE', 503);
+                    const catalogs = peers.length ? data.catalogs : [{ connectionIDs: [first.id], catalog: data }];
+                    return ok({ machineID, revision, catalogs });
+                }).finally(() => catalogReads.delete(revision));
+            catalogReads.set(revision, pending);
+        }
+        return pending;
+    });
+    app.get<{ Params: { id: string } }>(`${base}/connections/:id/dispatch-catalog`, async (req, reply) => {
         const owned = grants.owner(identifier.parse(req.params.id), await owner(req));
         const c = persistentDot(owned) ? grants.active(owned.id) : owned;
         const { machineID } = taskOptionsQuerySchema.parse(req.query);
@@ -429,7 +477,7 @@ export function createGateway(options: GatewayOptions) {
         grants.checkMethod(c, 'options.list');
         grants.checkMethod(c, 'tasks.create');
         // Only this owner route can ask the Worker for a view before visibility settings.
-        const result = await invoke(c, { method: 'options.list', machineID, ownerCatalog: true });
+        const result = await invoke(c, { method: 'options.list', machineID, ownerCatalog: true }, false, reply);
         if (result.data?.machinePolicy !== 1) throw new ApiError('UNSUPPORTED_VERSION', 426);
         if (result.data.machineID !== machineID || canonicalBody(c) !== canonicalBody(grants.active(c.id, c.clientID)))
             throw new ApiError('SCOPE_DENIED', 403);
@@ -463,7 +511,12 @@ export function createGateway(options: GatewayOptions) {
         return ok(grants.approve(identifier.parse(req.params.id), userID, body.digest, body.challenge, body.credentialMode, body.scopeVersion));
     });
     function revokeJobs(grantID: string) {
-        for (const [jobID, job] of jobs) if (job.grantID === grantID) { clearTimeout(job.timer); jobs.delete(jobID); job.resolve(failure('GRANT_REVOKED')); }
+        for (const [jobID, job] of jobs) {
+            if (job.grantID !== grantID && !(Array.isArray(job.command.catalogPeers) && job.command.catalogPeers.includes(grantID))) continue;
+            clearTimeout(job.timer);
+            jobs.delete(jobID);
+            job.resolve(failure('GRANT_REVOKED'));
+        }
     }
     app.patch<{ Params: { id: string } }>(`${base}/connections/:id`, async req => {
         const userID = await owner(req), body = connectionLabelUpdateSchema.parse(req.body);
@@ -886,7 +939,7 @@ export function createGateway(options: GatewayOptions) {
             if (j.workerID !== registration.id || j.deadline <= now() || body.sendFence !== 1 && j.intent?.fingerprint.startsWith(fencedSend)) return false;
             if (body.readSlot && j.command.method !== 'requests.get'
                 && !(body.readSlot === 'status' && (j.command.method === 'sessions.status'
-                    || j.command.method === 'options.list' && !j.command.ownerCatalog))) return false;
+                    || j.command.method === 'options.list'))) return false;
             if (j.command.method === 'sessions.send' && j.command.sendRequestID) {
                 const key = j.grantID + ':' + j.command.sendRequestID;
                 if (steering.has(key)) return false;
@@ -1001,13 +1054,25 @@ export function createGateway(options: GatewayOptions) {
         const c = jobGrant(job);
         if (c.userID !== p.registration.userID || c.workerID !== p.registration.id) throw new ApiError('SCOPE_DENIED', 403);
         if (job.command.method !== 'sessions.send') job.acked = true;
-        return workerGrant(c, p.registration);
+        if (job.command.ownerCatalog && job.timing) timings.set(req, job.timing);
+        const checked = workerGrant(c, p.registration);
+        if (!job.command.ownerCatalog || !Array.isArray(job.command.catalogPeers)) return checked;
+        const catalogPeers = job.command.catalogPeers.map(id => {
+            const peer = grants.active(id);
+            if (peer.userID !== c.userID || peer.workerID !== c.workerID || peer.machineID !== c.machineID)
+                throw new ApiError('SCOPE_DENIED', 403);
+            checkWorkerScope(peer);
+            grants.checkMethod(peer, 'options.list');
+            grants.checkMethod(peer, 'tasks.create');
+            return withoutCredential(peer);
+        });
+        return { ...checked, catalogPeers };
     });
     app.post(`${base}/worker/result`, { bodyLimit: 32 * 1024 * 1024 }, async req => {
         const p = proof(req, 'worker'), body = workerResultSchema.parse(req.body), job = jobs.get(body.jobID);
         if (!job || job.workerID !== p.registration.id || !job.delivered) throw new ApiError('JOB_UNAVAILABLE', 403);
         jobGrant(job);
-        const result = projectResponse(body.result, job.command.method === 'projects.remote-ref');
+        const result = projectJobResponse(body.result, job);
         if (job.command.ownerCatalog !== true && result.data && typeof result.data === 'object') {
             delete (result.data as Record<string, unknown>).management;
         }

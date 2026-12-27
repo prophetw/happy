@@ -19,7 +19,7 @@ import { Journal, hash } from '../journal';
 import { ControlError, type Transport, type TransportSession } from '../relay';
 import { canonicalBody } from './auth';
 import { ProofClient } from './client';
-import { projectResponse } from './projection';
+import { projectJobResponse } from './projection';
 import { ApiError, QueueLedgerError, cancelSchema, sendSchema, checkBoundProjects, taskTitleSchema, type Connection, type WorkerRegistration } from './schema';
 import { canonicalizeCatalogModel, confirmedAgyOptionsSchema, dispatchOptionCatalog, ownerDispatchCatalog, intersectLaunchScope, launchOptionsPolicySchema, optionCatalogSchema, OptionsDenied, policyForCodeBuddyApproval, resolveTaskOptions, taskOptionsSchema, type ConnectionOptions, type LaunchOptionsPolicy, type OptionCatalog, type ResolvedTaskOptions } from './options';
 import { resolveWorkerDirectories, type DirectoryJob } from './directories';
@@ -158,6 +158,8 @@ export type AdmitWorkspace = (request: WorkspaceCreationScope & { choice: Worksp
 // Internal control only. A missing launch PID cannot identify a safe cancellation target.
 const stopTarget = (task: QueueTask) => ({ expectedPID: task.processID ?? 0, registeredBy: task.resourceAt });
 
+type CheckedGrant = Connection & { catalogPeers?: Connection[] };
+
 /** Check worker policy independently of the caller's asserted scope. */
 export class ScopedWorker {
     readonly queue: TaskQueue;
@@ -179,7 +181,7 @@ export class ScopedWorker {
     private nextFileSweep = 0;
     private haveLegacyInventory = false;
     constructor(private registration: WorkerRegistration, private transport: Transport, private directory: string,
-        private authorize: (jobID: string) => Promise<Connection>, private now = Date.now,
+        private authorize: (jobID: string) => Promise<CheckedGrant>, private now = Date.now,
         private canonicalDirectory: (path: string) => string = realpathSync,
         private authorizeGrant?: (grantID: string, observe?: QueueObservation) => Promise<Connection>, queueDirectory?: string, processProofs?: SessionProcessProofs,
         private remoteRefPins?: RemoteRefPins, private lookupReclaimPolicy?: ReclaimPolicyLookup, private admitWorkspace?: AdmitWorkspace) {
@@ -1502,7 +1504,7 @@ export class ScopedWorker {
         const token = hash(canonicalBody([task.fingerprint, task.cursor, task.reason, proof ?? null]));
         return { token, ...(proof && { turnID: proof.turnID, seq: proof.seq, state: proof.state }) };
     }
-    private async run(job: Job, authorize: () => Promise<Connection>, internal = false,
+    private async run(job: Job, authorize: () => Promise<CheckedGrant>, internal = false,
         launch?: TaskLaunch, observeContext?: TaskObserveContext, target?: QueueTask,
         closeout?: { workspace: Workspace; signal: AbortSignal }, readSignal?: AbortSignal): Promise<any> {
         const asserted = await authorize();
@@ -1514,14 +1516,10 @@ export class ScopedWorker {
             AbortSignal.timeout(Math.max(1, Math.min(limit, Math.floor((job.deadline - this.now()) * share))));
         const signal = readSignal ?? closeout?.signal ?? (historyOnly
             ? readBudget(15_000, method === 'requests.get' ? 0.9 : 1) : undefined);
-        // Reuse a snapshot within one read, then revalidate before returning it.
-        // Writes revalidate immediately before queue admission, Git preparation, send, create and cancel.
-        const check = async (fresh = false, verifyPaths = !historyOnly) => {
-            if (signal?.aborted) throw new ApiError('JOB_UNAVAILABLE', 503);
-            const live = fresh ? await authorize() : asserted;
-            if (live.id !== job.grantID || live.id !== asserted.id || canonicalBody(live) !== canonicalBody(asserted)
-                || live.state !== 'approved' || live.userID !== this.registration.userID || live.workerID !== this.registration.id
+        const checkBinding = (live: Connection, verifyPaths: boolean) => {
+            if (live.state !== 'approved' || live.userID !== this.registration.userID || live.workerID !== this.registration.id
                 || live.workerFingerprint !== hash(this.registration.publicKey)) throw new ApiError('GRANT_REVOKED', 403);
+            if (job.command.ownerCatalog && !live.methods.includes('tasks.create')) throw new ApiError('SCOPE_DENIED', 403);
             const projects = checkBoundProjects(live, this.registration, this.now());
             if (!live.methods.includes(method) || (launch === 'check' && !live.methods.includes('sessions.send'))) throw new ApiError('SCOPE_DENIED', 403);
             if (verifyPaths) {
@@ -1534,6 +1532,21 @@ export class ScopedWorker {
                 }
                 if (live.scopeVersion === 3 && !live.dotOwnerPath && this.registration.directorySelection?.roots.some(root => this.canonicalDirectory(root) !== root)) throw new ApiError('PROJECT_PATH_CHANGED', 403);
                 if (projects.some(p => this.canonicalDirectory(p.directory) !== p.directory || (live.scopeVersion === 3 && !statSync(p.directory).isDirectory()))) throw new ApiError('PROJECT_PATH_CHANGED', 403);
+            }
+            return projects;
+        };
+        // Reuse a snapshot within one read, then revalidate before returning it.
+        // Writes revalidate immediately before queue admission, Git preparation, send, create and cancel.
+        const check = async (fresh = false, verifyPaths = !historyOnly) => {
+            if (signal?.aborted) throw new ApiError('JOB_UNAVAILABLE', 503);
+            const live = fresh ? await authorize() : asserted;
+            if (live.id !== job.grantID || live !== asserted && canonicalBody(live) !== canonicalBody(asserted))
+                throw new ApiError('GRANT_REVOKED', 403);
+            const projects = checkBinding(live, verifyPaths);
+            if (live.catalogPeers) {
+                if (!job.command.ownerCatalog || !isDeepStrictEqual(live.catalogPeers.map(peer => peer.id), job.command.catalogPeers))
+                    throw new ApiError('SCOPE_DENIED', 403);
+                for (const peer of live.catalogPeers) checkBinding(peer, verifyPaths);
             }
             return { live, projects };
         };
@@ -1567,6 +1580,34 @@ export class ScopedWorker {
                 return session;
             }, () => this.checking(), validateContinuationModel);
         if (job.workerID !== this.registration.id || job.deadline < this.now()) throw new ApiError('JOB_UNAVAILABLE', 403);
+        if (method === 'options.list' && job.command.ownerCatalog === true) {
+            if (job.command.machineID !== live.machineID) throw new ApiError('SCOPE_DENIED', 403);
+            if (!this.transport.dispatchModels || job.command.catalogPeers && !live.catalogPeers)
+                throw new ApiError('UNSUPPORTED_VERSION', 426);
+            // The versioned options reply is the capability proof for this read.
+            // No launch, session journal, task queue or account policy is involved.
+            const machine = (await this.transport.machines()).find(m => m.id === live.machineID);
+            if (!machine) throw new ApiError('MACHINE_UNAVAILABLE', 503);
+            const reply = await this.transport.rpc(machine, { version: 1, operation: 'options',
+                includeDiscoveryStatus: true, includeCodeBuddyDetails: true, includeModelEfforts: true });
+            const parsed = optionCatalogSchema.safeParse(reply);
+            if (!parsed.success) throw new ApiError('UNSUPPORTED_VERSION', 426);
+            await check(true);
+            const identity = { machinePolicy: 1, machineID: live.machineID };
+            const project = (grant: Connection) => ({ ...identity, ...ownerDispatchCatalog(parsed.data,
+                policyForCodeBuddyApproval(this.registration.launchOptions, grant.codebuddyLaunch), grant.options) });
+            if (!live.catalogPeers) return { version: 1, ok: true, data: project(live) };
+            // Repeated grants share one projection. Keep distinct scopes separate
+            // for the editor's model aliases, implicit defaults and effort intersection.
+            const groups = new Map<string, { connectionIDs: string[]; catalog: ReturnType<typeof project> }>();
+            for (const grant of [live, ...live.catalogPeers]) {
+                const key = canonicalBody([grant.options, grant.codebuddyLaunch]);
+                const group = groups.get(key) ?? { connectionIDs: [], catalog: project(grant) };
+                group.connectionIDs.push(grant.id);
+                groups.set(key, group);
+            }
+            return { version: 1, ok: true, data: { ...identity, catalogs: [...groups.values()] } };
+        }
         if (remoteRef) {
             const { method: _method, version, ...args } = job.command;
             if (version !== 1 || internal) throw new ApiError('UNSUPPORTED_VERSION', 426);
@@ -1653,7 +1694,7 @@ export class ScopedWorker {
         }
         const command = { ...job.command };
         const readingTurn = command.method === 'sessions.result';
-        const snapshot = this.queue.transaction((s, cold) => {
+        const snapshot = method === 'options.list' ? { workspaces: [], boundTurn: false, task: undefined } : this.queue.transaction((s, cold) => {
             const matches = (t: QueueTask) => t.grantID === live.id && t.workerID === live.workerID
                 && t.sessionID === command.sessionID && t.turnID === command.turnID && t.dispatched;
             const bound = readingTurn ? target ?? s.tasks.find(matches)
@@ -1825,13 +1866,6 @@ export class ScopedWorker {
         if (command.method === 'options.list') {
             if (command.machineID !== live.machineID) throw new ApiError('SCOPE_DENIED', 403);
             const reply = await catalog();
-            if (command.ownerCatalog === true) {
-                if (!live.methods.includes('tasks.create')) throw new ApiError('SCOPE_DENIED', 403);
-                if (!this.transport.dispatchModels) throw new ApiError('UNSUPPORTED_VERSION', 426);
-                await check(true);
-                return { version: 1, ok: true, data: { machinePolicy: 1, machineID: live.machineID,
-                    ...ownerDispatchCatalog(reply, launchPolicy, live.options) } };
-            }
             const dispatchPolicy = await freshPolicy();
             // Only the options this grant may select leave the machine, further
             // narrowed by the owner's account policy. Both copies of the
@@ -2308,7 +2342,9 @@ export class HTTPWorkerRunner {
         };
         this.worker = new ScopedWorker(registration, transport, directory, async jobID => {
             const response = await client.request('POST', '/worker/check', { jobID });
-            return checked(response);
+            const live = checked(response);
+            if (!response.catalogPeers) return live;
+            return { ...live, catalogPeers: response.catalogPeers.map((data: Connection) => checked({ ...response, data })) };
         }, now, canonicalDirectory, async (grantID, observe) => {
             const response = await client.request('POST', '/worker/authorize', { grantID });
             if (observe && !response.ok && ['GRANT_REVOKED', 'DOT_EXECUTOR_NOT_ISOLATED'].includes(response.error?.code)) {
@@ -2395,7 +2431,7 @@ export class HTTPWorkerRunner {
                 error: { code, retryable: false },
             };
         }
-        const projected = projectResponse(result, job.command.method === 'projects.remote-ref');
+        const projected = projectJobResponse(result, job);
         if (job.createAttempt && canonicalBody((result as {closedCreate?: unknown}).closedCreate) === canonicalBody(job.createAttempt))
             projected.closedCreate = job.createAttempt;
         if (job.sendAttempt && canonicalBody((result as {closedSend?: unknown}).closedSend) === canonicalBody(job.sendAttempt))

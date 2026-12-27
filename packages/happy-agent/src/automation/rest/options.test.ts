@@ -577,6 +577,34 @@ describe('REST option discovery and allowlisted task creation', () => {
         expect((await r.ownerRequest(path(grant))).status).toBe(403);
         expect((await r.ownerRequest('/dispatch-targets')).body.data.targets).toEqual([]);
     });
+    it('keeps different owner scopes separate and rejects revocation of a peer in flight', async () => {
+        const r = await setup({ launchOptions: policy, catalog: () => catalog, dispatchModels: async () => ({ version: 1, agents: [] }) });
+        const ids = [await r.connect(), await r.connect({ options: { agents: [policy.agents[1]] } })];
+        const route = '/dispatch-catalog?machineID=machineA';
+        expect((await r.ownerRequest(route)).body.error.code).toBe('WORKER_UNAVAILABLE');
+        await r.startWorker();
+        expect((await r.ownerRequest(route, 'GET', undefined, 'B')).status).toBe(403);
+        expect((await r.ownerRequest(route + '&connectionID=' + ids[0])).status).toBe(400);
+        const data = (await r.ownerRequest(route)).body.data;
+        expect(data.catalogs).toHaveLength(2);
+        for (const id of ids) {
+            const group = data.catalogs.find((item: { connectionIDs: string[] }) => item.connectionIDs.includes(id));
+            const legacy = await r.ownerRequest('/connections/' + id + route);
+            expect({ ...group.catalog, connectionID: id }).toEqual(legacy.body.data);
+        }
+        const rpc = r.transport.rpc;
+        r.transport.rpc = async (...args: unknown[]) => {
+            await r.ownerRequest('/connections/' + ids.sort((a,b) => a.localeCompare(b))[1], 'DELETE');
+            return rpc(...args);
+        };
+        const denied = await r.ownerRequest(route);
+        expect(denied.body.error.code).toBe('GRANT_REVOKED');
+        expect(denied.body.data).toBeUndefined();
+        r.transport.rpc = rpc;
+        const restored = (await r.ownerRequest(route)).body.data;
+        expect(restored.revision).not.toBe(data.revision);
+        expect(restored.catalogs).toHaveLength(1);
+    });
     it('uses status capacity for a launch catalog, preserves receipt capacity and reports a timed out read', async () => {
         const r = await setup({ launchOptions: policy, timeoutMs: 450 }), grant = await r.connect();
         const poll = (readSlot: string) => r.workerClient.request('POST', '/worker/poll', { protocol: 1, readSlot });
@@ -589,13 +617,30 @@ describe('REST option discovery and allowlisted task creation', () => {
             status: 503, claimWaitMs: expect.any(Number) }));
         expect(r.spawnCount).toBe(0);
     });
+    it('releases a timed-out machine read and rejects single-grant replies for multiple grants', async () => {
+        const r = await setup({ launchOptions: policy, timeoutMs: 450, dispatchModels: async () => ({ version: 1, agents: [] }) });
+        await r.connect();
+        await r.connect();
+        const route = '/dispatch-catalog?machineID=machineA';
+        const poll = () => r.workerClient.request('POST', '/worker/poll', { protocol: 1, readSlot: 'status' });
+        await poll();
+        expect((await r.ownerRequest(route)).body.error.code).toBe('CATALOG_TIMEOUT');
+        const pending = r.ownerRequest(route);
+        const job = (await poll()).data;
+        await r.workerClient.request('POST', '/worker/result', { jobID: job.id,
+            result: { version: 1, ok: true, data: { machinePolicy: 1, machineID: 'machineA', defaultAgent: 'codex', agents: catalog } } });
+        expect((await pending).status).toBe(426);
+        await r.startWorker();
+        expect((await r.ownerRequest(route)).status).toBe(200);
+    });
     it('does not use a legacy worker options reply to edit a machine policy', async () => {
         const r = await setup({ launchOptions: policy }), grant = await r.connect();
         const poll = () => r.workerClient.request('POST', '/worker/poll', { protocol: 1 });
         await poll();
         const response = r.ownerRequest(`/connections/${grant}/dispatch-catalog?machineID=machineA`);
-        expect((await r.workerClient.request('POST', '/worker/poll', { protocol: 1, readSlot: 'status' })).data).toBeNull();
-        const job = await poll();
+        expect((await r.workerClient.request('POST', '/worker/poll', { protocol: 1, readSlot: 'receipt' })).data).toBeNull();
+        const job = await r.workerClient.request('POST', '/worker/poll', { protocol: 1, readSlot: 'status' });
+        expect(job.data.command.ownerCatalog).toBe(true);
         await r.workerClient.request('POST', '/worker/result', { jobID: job.data.id,
             result: { version: 1, ok: true, data: { defaultAgent: 'codex', agents: catalog } } });
         expect((await response).status).toBe(426);

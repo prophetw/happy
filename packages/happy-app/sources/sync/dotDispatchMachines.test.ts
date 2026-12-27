@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { collectMachineCatalog, dispatchMachineChoices, machineGrantFailure, readMachineGrants } from './dotDispatchMachines';
+import { collectMachineCatalog, dispatchMachineChoices, machineGrantFailure, dispatchMachineReader } from './dotDispatchMachines';
 import { emptyDispatchPolicy, readDispatchCatalog, withDispatchEffortVisible, withDispatchPermissionModeVisible } from './dotDispatchModelCatalog';
 import type { Machine } from './storageTypes';
 
@@ -37,37 +37,70 @@ describe('dispatch settings by machine', () => {
         expect(choices.map(item => item.key)).toEqual(['desktop-machine', 'laptop-machine', 'unnamed-machine']);
     });
 
-    it('checks all online grants of just this machine and fails closed on partial or mismatched replies', async () => {
-        const targets = [target('limited'), target('other', 'laptop-machine'), target('full')];
-        const dispatchCatalog = vi.fn(async (id: string) => id === 'full' ? full : limited);
-        expect(await readMachineGrants({ dispatchCatalog }, targets, full.machineID)).toEqual([full, limited]);
-        expect(dispatchCatalog.mock.calls).toEqual([['full', full.machineID], ['limited', full.machineID]]);
-        dispatchCatalog.mockResolvedValueOnce(limited);
-        await expect(readMachineGrants({ dispatchCatalog }, targets, full.machineID)).rejects.toThrow('SCOPE_DENIED');
+    const machineID = full.machineID;
+    const revision = 'a'.repeat(64);
+    const targets = Array.from({ length: 62 }, (_, i) => target('grant-' + i));
+    const listing = { targets: [...targets, target('other', 'laptop')], revisions: { [machineID]: revision, laptop: revision } };
+    const response = { machineID, revision, catalogs: [
+        { connectionIDs: targets.slice(1).map(row => row.connectionID), catalog: full },
+        { connectionIDs: [targets[0].connectionID], catalog: limited },
+    ] };
+
+    it('shares one selected-machine read across concurrent mounts and reentry, but revalidates on save', async () => {
+        const dispatchTargets = vi.fn(async () => listing);
+        const dispatchCatalog = vi.fn(async (_id: string) => response);
+        const reader = dispatchMachineReader({ dispatchTargets, dispatchCatalog });
+        const [first, second] = await Promise.all([reader.targets(), reader.targets()]);
+        expect(dispatchTargets).toHaveBeenCalledTimes(1);
+        const [a, b] = await Promise.all([reader.catalog(first, machineID), reader.catalog(second, machineID)]);
+        expect(a).toBe(b);
+        expect(a).toHaveLength(2);
+        expect(collect(a).agents[0].availableModels.map(m => m.model)).toEqual(['shared']);
+        expect(await reader.catalog(await reader.targets(), machineID)).toBe(a);
+        expect(dispatchCatalog.mock.calls).toEqual([[machineID]]);
         dispatchCatalog.mockRejectedValueOnce(Error('GRANT_REVOKED'));
-        await expect(readMachineGrants({ dispatchCatalog }, targets, full.machineID)).rejects.toThrow('GRANT_REVOKED');
-        await expect(readMachineGrants({ dispatchCatalog }, [{ ...target('full'), online: false }], full.machineID))
-            .rejects.toThrow('WORKER_UNAVAILABLE');
+        await expect(reader.catalog(first, machineID, true)).rejects.toThrow('GRANT_REVOKED');
+        await reader.catalog(first, machineID);
+        expect(dispatchCatalog).toHaveBeenCalledTimes(3);
     });
 
-    it('limits machine catalog fan-out, stops stale batches and distinguishes timeout from refusal', async () => {
-        const targets = Array.from({ length: 10 }, (_, i) => target('grant-' + i));
-        let active = 0, peak = 0;
-        const dispatchCatalog = vi.fn(async (id: string) => {
-            peak = Math.max(peak, ++active);
-            await Promise.resolve();
-            active--;
-            return { ...full, connectionID: id };
-        });
-        const rows = await readMachineGrants({ dispatchCatalog }, targets, full.machineID);
-        expect(rows.map(r => r.connectionID)).toEqual(targets.map(t => t.connectionID));
-        expect(peak).toBe(3);
-        dispatchCatalog.mockClear();
-        await expect(readMachineGrants({ dispatchCatalog }, targets, full.machineID, () => !dispatchCatalog.mock.calls.length))
-            .rejects.toThrow('CATALOG_CANCELLED');
-        expect(dispatchCatalog).toHaveBeenCalledTimes(3);
+    it('drops partial, cross-machine, duplicate, stale and offline results and retries after timeout', async () => {
+        const dispatchTargets = vi.fn(async () => listing);
+        const dispatchCatalog = vi.fn(async (_id: string) => response);
+        const reader = dispatchMachineReader({ dispatchTargets, dispatchCatalog });
+        for (const invalid of [
+            { ...response, catalogs: response.catalogs.slice(1) },
+            { ...response, catalogs: [...response.catalogs, ...response.catalogs] },
+            { ...response, machineID: 'laptop' }, { ...response, revision: 'b'.repeat(64) },
+        ]) {
+            dispatchCatalog.mockResolvedValueOnce(invalid);
+            await expect(reader.catalog(listing, machineID)).rejects.toThrow('SCOPE_DENIED');
+        }
+        await reader.catalog(listing, machineID);
+        dispatchTargets.mockResolvedValueOnce({ ...listing, targets: targets.map(t => ({ ...t, online: false })) });
+        await expect(reader.catalog(await reader.targets(), machineID)).rejects.toThrow('WORKER_UNAVAILABLE');
+        dispatchCatalog.mockRejectedValueOnce(Error('CATALOG_TIMEOUT'));
+        await expect(reader.catalog(await reader.targets(), machineID)).rejects.toThrow('CATALOG_TIMEOUT');
+        await expect(reader.catalog(listing, machineID)).resolves.toHaveLength(2);
         expect(machineGrantFailure(Error('CATALOG_TIMEOUT'))).toContain('超时');
         expect(machineGrantFailure(Error('DOT_EXECUTOR_NOT_ISOLATED'))).toContain('授权');
+    });
+
+    it('invalidates a pending read on in-place changes and expires a successful discovery', async () => {
+        let resolve!: (value: typeof response) => void;
+        const next = 'b'.repeat(64);
+        const dispatchCatalog = vi.fn(async () => ({ ...response, revision: next }))
+            .mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+        const reader = dispatchMachineReader({ dispatchTargets: async () => ({ ...listing, revisions: { [machineID]: next } }), dispatchCatalog });
+        const abandoned = reader.catalog(listing, machineID);
+        const current = await reader.targets();
+        const fresh = await reader.catalog(current, machineID);
+        resolve(response);
+        await expect(abandoned).rejects.toThrow('SCOPE_DENIED');
+        expect(await reader.catalog(current, machineID)).toBe(fresh);
+        const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 31_000);
+        try { expect(await reader.catalog(current, machineID)).not.toBe(fresh); }
+        finally { now.mockRestore(); }
     });
 
     it('intersects selectable models and per-model efforts separately from the implicit system default', () => {

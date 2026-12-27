@@ -42,6 +42,27 @@ const fields = new Set(['version','ok','requestID','data','error','code','retrya
     'source','time','timing','admittedAt','resourceAt','startedAt','endedAt','checkoutDigest','reviewPending','candidateCommit','candidateTree','testResult','testCleanup','command','exitCode',
     'preparationBlocker','workspaceID','createRequestID','closeoutChoice','closeoutHeld','workspaceMachineID','admissionPolicy','deliveryPhase','deliveryOperationID','deliveryTarget','deliveryRemote','deliveryBlocker','mergedTarget','reclaimState','reclaimReason','reclaimOperationID','reclaimPolicy','releaseKind','retainedBranch',
     'serviceError','errorCode','failureKind','retryAt','failureActions']);
+// Only an owner machine read may carry grouped views. Project each view through
+// the existing catalog allowlist on both sides of the signed Worker channel.
+export function projectJobResponse(input: unknown, job: { grantID: string; command: Record<string, unknown> }): Record<string, unknown> {
+    const { method, ownerCatalog, catalogPeers, machineID } = job.command;
+    const result = projectResponse(input, method === 'projects.remote-ref');
+    if (method !== 'options.list' || !ownerCatalog || !Array.isArray(catalogPeers) || !result.ok) return result;
+    const data = (input as { data?: Record<string, unknown> }).data;
+    if (!Array.isArray(data?.catalogs)) return result; // legacy single-grant response
+    if (data.machineID !== machineID || data.machinePolicy !== 1) throw new ApiError('SCOPE_DENIED', 403);
+    const remaining = new Set([job.grantID, ...catalogPeers]);
+    const catalogs = data.catalogs.map(group => {
+        const ids = z.array(identifier).min(1).parse(group?.connectionIDs);
+        if (!ids.every(id => remaining.delete(id))) throw new ApiError('SCOPE_DENIED', 403);
+        if (group.catalog?.machineID !== machineID || group.catalog.machinePolicy !== 1) throw new ApiError('SCOPE_DENIED', 403);
+        const catalog = projectResponse({ version: 1, ok: true, data: group.catalog }).data;
+        return { connectionIDs: ids, catalog };
+    });
+    if (remaining.size) throw new ApiError('SCOPE_DENIED', 403);
+    return { version: 1, ok: true, data: { machineID, machinePolicy: 1, catalogs } };
+}
+
 /** Last boundary: never serialize arbitrary worker objects or transport errors to a cloud caller. */
 export function projectResponse(input: unknown, remoteRef = false): Record<string, unknown> {
     const project = (value: unknown, depth: number, key = ''): unknown => {
