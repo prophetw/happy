@@ -37,6 +37,7 @@ import { DotComposerDispatchBar } from './DotComposerDispatchBar';
 import { dotPermissionModeLabel } from './dotPermissionLabels';
 import type { DotDispatchOverride } from '@slopus/happy-wire';
 import type { DotDispatchConfig } from '@/sync/dotsWorkspaceRead';
+import { DotPlanPanel } from './DotPlanPanel';
 import { DotTodoPanel } from './DotTodoPanel';
 import { DotObservationPanel } from './DotObservationPanel';
 import { dotPanelColors, dotPanelRowAccent } from './dotPanelColors';
@@ -46,10 +47,10 @@ import { ToolCallRendererContext, type ToolCallRenderer } from '@/components/too
 import { dotMemoryHint, type DotMemoryTarget } from '@/utils/dotMemoryTool';
 
 type DotMetadata = Extract<TestloopDotsMetadata, { kind: 'dot' }>;
-type SideTab = 'work' | 'todo' | 'memory' | 'activity' | 'about';
+type SideTab = 'work' | 'plan' | 'todo' | 'memory' | 'activity' | 'about';
 type Tab = 'chat' | SideTab;
 const SIDE_WIDTH = 320;
-const tabLabels = { chat: '对话', work: '工作', todo: '待办', memory: '记忆', activity: '活动', about: '本 Dot' };
+const tabLabels = { chat: '对话', work: '工作', plan: '方案', todo: '待办', memory: '记忆', activity: '活动', about: '本 Dot' };
 const finishedWork = new Set(['completed', 'succeeded', 'failed', 'canceled', 'cancelled', 'unscheduled']);
 const workNeedingAttention = new Set(['blocked', 'paused', 'awaiting_user', 'awaiting_approval']);
 const workInProgress = new Set(['preparing', 'creating', 'running', 'executing', 'reviewing', 'repairing', 'canceling']);
@@ -411,7 +412,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
     // mistaken for the page or another tab: weight and color move with it too.
     const tabButton = (label: string, selected: boolean, onPress: () => void, grow = false, disabled = false) => <Pressable key={label}
         accessibilityRole="tab" aria-selected={selected} accessibilityState={{ selected, disabled }} onPress={onPress} disabled={disabled}
-        style={[button, { paddingHorizontal: grow && width < 380 ? 4 : desktop ? 7 : 10, paddingVertical: 8, alignItems: 'center',
+        style={[button, { paddingHorizontal: grow ? desktop || width < 420 ? 4 : 7 : 10, paddingVertical: 8, alignItems: 'center',
             backgroundColor: selected ? colors.surfaceSelected : 'transparent' }, grow && { flexGrow: 1 }]}>
         <Text style={selected ? [body, { fontWeight: '600' as const }] : [body, { color: colors.textSecondary }]}>{label}</Text></Pressable>;
     const toConversation = (text: string) => {
@@ -486,8 +487,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
         </Modal>;
     };
     const panelTab = wide ? sideTab : tab;
-    const sideTabs: SideTab[] = !simple && compactPanel && !desktop
-        ? ['work', 'todo', 'memory', 'activity', 'about'] : ['work', 'todo', 'memory', 'about'];
+    const sideTabs: SideTab[] = ['work', 'plan', 'todo', 'memory', 'about'];
     const selectTab = (item: Tab) => {
         if (wide && item !== 'chat') setSideTab(item);
         else setTab(item);
@@ -517,6 +517,27 @@ export function DotSessionContent({ session, metadata, active, children, search,
         serverUrl: server, sessionId: metadata.workspaceSessionId, workspaceId: metadata.workspaceId,
         dotId: metadata.dotId, dotSessionId: session.id, encryption,
     } : null, [encryption, server, metadata.workspaceSessionId, metadata.workspaceId, metadata.dotId, session.id]);
+    const planSelected = panelTab === 'plan';
+    const planPanel = own && !retired && isAuthenticated && credentials?.token && todoScope
+        ? <DotPlanPanel key={JSON.stringify([server, todoScope.encryption.anonID, metadata.workspaceSessionId, metadata.dotId, session.id])}
+            scope={todoScope} visible={active && (!wide || expanded) && !toolOpen}
+            onDiscuss={messageId => {
+                if (!memoryIsCurrent()) return;
+                if (messageId) router.push({ pathname: '/session/[id]/message/[messageId]', params: { id: session.id, messageId } });
+                else if (wide) setExpanded(false);
+                else setTab('chat');
+            }}
+            onWork={(id, title) => {
+                if (!memoryIsCurrent()) return;
+                setSearchTask({ id, title }); setTaskId(id); setShowTaskDetails(false);
+                void data.selectWorkTask(id);
+            }}
+            onContinue={text => {
+                if (!memoryIsCurrent()) return;
+                toConversation(text);
+                if (wide) setExpanded(false);
+            }} />
+        : <Text style={muted}>{data.ready ? '当前会话无法查看此 Dot 的方案。' : '正在读取方案…'}</Text>;
     const todoPanel = own && !retired && isAuthenticated && credentials?.token && todoScope
         ? active && (desktop || !wide || expanded) && <DotTodoPanel
             key={JSON.stringify([server, todoScope.encryption.anonID, metadata.workspaceSessionId, metadata.dotId, session.id])}
@@ -613,15 +634,15 @@ export function DotSessionContent({ session, metadata, active, children, search,
                 ? '当前会话无法查看此 Dot 的资料。' : '正在读取此 Dot 的资料…'}
         </Text>;
     const tools = <>
-        {desktop && !simple && action(tabLabels.activity, () => selectTab('activity'))}
+        {compactPanel && !simple && action(tabLabels.activity, () => selectTab('activity'))}
         {!compactPanel && workSelected && action('刷新工作项', () => void data.refresh(), data.refreshing, !wide)}
         {!simple && !compactPanel && action('诊断详情', () => setDiagnosticMode('activity'), !data.ready || !own, !wide)}
         {action(compactPanel ? '管理连接与授权' : '可用连接与项目', () => { setShowTools(false); setManagingConnections(true); }, compactPanel && !own, !wide)}
         {action('清空当前对话', () => { setShowTools(false); void clearConversation(); }, !data.ready || !own || Boolean(pending) || clearConfirming, !wide)}
     </>;
     const more = <Pressable accessibilityRole="button" accessibilityLabel="更多 Dot 操作" accessibilityState={{ expanded: showTools }}
-        aria-expanded={desktop ? showTools : undefined} onPress={() => setShowTools(value => !value)}
-        style={[button, { alignItems: 'center', minWidth: 44 }, desktop && panelTab === 'activity' && { backgroundColor: colors.surfaceSelected }]}>
+        aria-expanded={desktop ? showTools : undefined} onPress={() => { if (!wide && tab === 'chat') setTab('work'); setShowTools(value => !value); }}
+        style={[button, { alignItems: 'center', minWidth: 44 }, compactPanel && panelTab === 'activity' && { backgroundColor: colors.surfaceSelected }]}>
         <Text style={body}>⋯</Text>
     </Pressable>;
     type Work = NonNullable<typeof detail>['tasks'][number];
@@ -936,8 +957,8 @@ export function DotSessionContent({ session, metadata, active, children, search,
             {compactPanel && showTools && <View style={{ width: '100%', flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>{tools}</View>}
         </View>}
         <ScrollView key={workSelected && workView ? JSON.stringify([panelTab, historyPage?.offset, filter?.section, filter?.query])
-            : compactPanel || aboutSelected ? panelTab : 'panel'} keyboardShouldPersistTaps={todoSelected || aboutSelected ? 'handled' : undefined} contentContainerStyle={{ padding: compactPanel ? 12 : 16, gap: compactPanel ? 10 : 14 }}>
-            {!aboutSelected && !todoSelected && <>
+            : compactPanel || aboutSelected ? panelTab : 'panel'} keyboardShouldPersistTaps={planSelected || todoSelected || aboutSelected ? 'handled' : undefined} contentContainerStyle={{ padding: compactPanel ? 12 : 16, gap: compactPanel ? 10 : 14 }}>
+            {!aboutSelected && !todoSelected && !planSelected && <>
                 {data.refreshing && (!compactPanel || workSelected && detail) && <Text accessibilityLiveRegion="polite" style={muted}>{compactPanel ? '正在刷新工作…' : '正在刷新工作与记忆…'}</Text>}
                 {pending && <Text accessibilityLiveRegion="polite" style={body}>{pending.message}</Text>}
                 {workError && <Text accessibilityRole="alert" style={body}>{workError}</Text>}
@@ -955,8 +976,8 @@ export function DotSessionContent({ session, metadata, active, children, search,
                     }, pending.checking)}
                 </View>}
             </>}
-            {aboutSelected ? aboutPanel : todoSelected ? todoPanel : compactPanel && panelTab === 'activity' ? <>
-                {desktop && <Text accessibilityRole="header" style={heading}>{tabLabels.activity}</Text>}
+            {aboutSelected ? aboutPanel : planSelected ? planPanel : todoSelected ? todoPanel : compactPanel && panelTab === 'activity' ? <>
+                <Text accessibilityRole="header" style={heading}>{tabLabels.activity}</Text>
                 {own ? observationPanel('activity') : !workError && <Text accessibilityLiveRegion="polite" style={muted}>正在读取此 Dot 的活动…</Text>}
             </> : !workSelected ? (!compactPanel || own ? observationPanel('memory') : !workError && <Text style={muted}>正在读取此 Dot 的记忆…</Text>) : workView ? workHome : compactPanel || page ? <>
                 <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
@@ -1034,7 +1055,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
         </View>}
         {!wide && <View accessibilityRole="tablist" style={{ flexDirection: 'row', flexWrap: 'wrap', padding: 8, gap: 4 }}>
             {(['chat', ...sideTabs] as Tab[]).map(item => tabButton(tabLabels[item], tab === item, () => selectTab(item), true))}
-            {compactPanel && tab !== 'chat' && more}
+            {compactPanel && more}
         </View>}
         {(data.notice || notice) && <View style={{ marginHorizontal: 14, marginVertical: 4, paddingVertical: 6, paddingHorizontal: 10, borderRadius: 8, backgroundColor: colors.surfaceHigh }}>
             <Text accessibilityLiveRegion="polite" style={[muted, { color: colors.textSecondary }]}>{notice || data.notice}</Text>

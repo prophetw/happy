@@ -177,7 +177,7 @@ it('shares one desktop column with tools and keeps the chat mounted and sized to
     expect(renderer.root.findByType('Header').findByType('Pressable')).toBe(panelControl(renderer, '收起工作栏'));
     const panel = view('dot-side-panel');
     const tabs = () => panel.findAllByType('View').find((node: any) => node.props.accessibilityRole === 'tablist').findAllByType('Pressable');
-    expect(tabs().map((node: any) => node.findByType('Text').props.children)).toEqual(['工作', '待办', '记忆', '本 Dot']);
+    expect(tabs().map((node: any) => node.findByType('Text').props.children)).toEqual(['工作', '方案', '待办', '记忆', '本 Dot']);
     expect(panelControl(renderer, '活动')).toBeUndefined();
     await pressControl(renderer, '更多 Dot 操作');
     expect(panelControl(renderer, '活动').props.accessibilityRole).toBe('button');
@@ -237,7 +237,7 @@ it.each(['web', 'ios'])('reads only the bound Dot in the shared detail tab on %s
     const text = () => renderer.root.findAllByType('Text').map((node: any) => node.props.children);
     await pressControl(renderer, '工作');
     expect(text().some((value: unknown) => typeof value === 'string' && value.includes('第一段说明'))).toBe(false);
-    for (const tab of ['对话', '工作', '记忆', '活动', '本 Dot']) expect(panelControl(renderer, tab)).toBeTruthy();
+    for (const tab of ['对话', '工作', '方案', '待办', '记忆', '本 Dot']) expect(panelControl(renderer, tab)).toBeTruthy();
     await pressControl(renderer, '本 Dot');
     expect(text()).toContain('交付助理');
     expect(text()).toContain('账号默认\n  保留缩进');
@@ -290,6 +290,7 @@ it.each(['web', 'ios', 'android'])('confirms clear on %s and waits for a replace
         children: () => React.createElement(Composer) };
     let renderer!: ReturnType<typeof create>;
     await act(async () => { renderer = create(React.createElement(DotSessionContent, props)); });
+    await pressControl(renderer, '更多 Dot 操作');
     await pressControl(renderer, '活动');
     expect(renderer.root.findByType('ObservationPanel').props.mode).toBe('activity');
     await pressControl(renderer, '记忆');
@@ -1287,6 +1288,7 @@ it('puts actionable and ongoing work first and preserves history and the origina
     expect(JSON.stringify(renderer.toJSON())).toContain('原始要求');
     expect(panelControl(renderer, '查看执行会话')).toBeTruthy();
     await pressControl(renderer, '关闭');
+    await pressControl(renderer, '更多 Dot 操作');
     await pressControl(renderer, '活动');
     const activity = renderer.root.findByType('ObservationPanel');
     expect(activity.props).toMatchObject({ mode: 'activity', dotId, active: true });
@@ -1722,6 +1724,7 @@ it.each(['web', 'ios', 'android'])('switches menus on %s while keeping work and 
         children: () => React.createElement(Composer) };
     let renderer!: ReturnType<typeof create>;
     await act(async () => { renderer = create(React.createElement(DotSessionContent, props)); });
+    await pressControl(renderer, '更多 Dot 操作');
     await pressControl(renderer, '活动');
     await act(async () => renderer.update(React.createElement(DotSessionContent, { ...props, simple: true })));
     expect(panelControl(renderer, '活动')).toBeUndefined();
@@ -1729,12 +1732,14 @@ it.each(['web', 'ios', 'android'])('switches menus on %s while keeping work and 
     await pressControl(renderer, '工作');
     await pressControl(renderer, '对话');
     await act(async () => renderer.update(React.createElement(DotSessionContent, props)));
-    expect(panelControl(renderer, '活动').props.accessibilityRole).toBe('tab');
+    await pressControl(renderer, '更多 Dot 操作');
+    expect(panelControl(renderer, '活动').props.accessibilityRole).toBe('button');
+    await pressControl(renderer, '更多 Dot 操作');
 
     await act(async () => renderer.root.findAllByType('View').find((node: any) => node.props.onLayout)
         .props.onLayout({ nativeEvent: { layout: { width: 1200 } } }));
     await pressControl(renderer, '更多 Dot 操作');
-    expect(panelControl(renderer, '活动').props.accessibilityRole).toBe(platform === 'web' ? 'button' : 'tab');
+    expect(panelControl(renderer, '活动').props.accessibilityRole).toBe('button');
     await act(async () => renderer.update(React.createElement(DotSessionContent, { ...props, simple: true })));
     expect(panelControl(renderer, '活动')).toBeUndefined();
     expect(mounts).toBe(1);

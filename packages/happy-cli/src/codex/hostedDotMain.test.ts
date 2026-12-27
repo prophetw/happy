@@ -1443,6 +1443,23 @@ it('waits for an accepted turn to settle before applying a changed MCP binding',
     } finally { finish?.({ aborted: false }); await f.stop(); }
 });
 
+it('restores plan guidance on existing Dot threads without a memory gateway or a new user turn', async () => {
+    h.send.mockImplementation(async () => { emit('turn/started', { turn: { id: 'seed' } }); emit('turn/completed', { turn: { id: 'seed', status: 'completed' } }); return { aborted: false }; });
+    const f = fixture(true); f.policy({ mcp_dot_todos: f.servers.happy_fixture });
+    try {
+        await vi.waitFor(() => expect(f.state().status).toBe('ready'));
+        h.rows.push(row(1, 'seed history'));
+        await vi.waitFor(() => expect(f.state().inputs[0]?.status).toBe('completed'));
+        await f.restart(); await vi.waitFor(() => expect(f.state().status).toBe('ready'));
+        expect(h.inject).toHaveBeenCalledTimes(1);
+        const policy = h.inject.mock.calls[0][0].items[0];
+        expect(policy.role).toBe('developer');
+        expect(policy.content[0].text).toContain('planStep');
+        expect(policy.content[0].text).not.toContain('dot_memory_write');
+        expect(h.send).toHaveBeenCalledTimes(1);
+    } finally { await f.stop(); }
+});
+
 it('refreshes memory policy as a trusted developer item after cold resume without inventing user input', async () => {
     h.send.mockImplementation(async () => { emit('turn/started', { turn: { id: 'seed' } }); emit('turn/completed', { turn: { id: 'seed', status: 'completed' } }); return { aborted: false }; });
     const f = fixture(true); f.policy({ dot_memory: f.servers.happy_fixture });
