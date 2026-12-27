@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { Pressable, Text, View } from 'react-native';
 import { useFocusEffect } from '@react-navigation/native';
+import { Feather } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import { useUnistyles } from 'react-native-unistyles';
 import { storage } from '@/sync/storage';
@@ -8,6 +9,23 @@ import { sync } from '@/sync/sync';
 import { createTestloopDotsNavigationGuard } from '@/sync/testloopDotsNavigation';
 import { readTestloopDotsMetadata, type TestloopDotsMetadata } from '@/sync/testloopDots';
 export { DotsWorkspacePanel } from '@/components/dots/DotsWorkspaceHome';
+
+export function DotWorkColumnToggle({ visible, onPress }: { visible: boolean; onPress: () => void }) {
+    const { theme: { colors } } = useUnistyles();
+    const label = visible ? '收起工作栏' : '展开工作栏';
+    return <Pressable accessibilityRole="button" accessibilityLabel={label} aria-expanded={visible}
+        aria-pressed={visible} onPress={onPress} testID="dot-work-toggle"
+        style={({ hovered, pressed }: any) => ({
+            width: 34, height: 34, justifyContent: 'center', alignItems: 'center', borderRadius: 9, outlineColor: colors.textLink,
+            backgroundColor: visible || pressed ? colors.surfaceSelected : hovered ? colors.surfaceHigh : 'transparent',
+        })}>
+        {({ hovered }: any) => <>
+            <Feather name="sidebar" size={18} color={visible ? colors.text : colors.textSecondary} style={{ transform: [{ scaleX: -1 }] }} />
+            {hovered && <Text pointerEvents="none" style={{ position: 'absolute', top: 39, right: -12, width: 80, textAlign: 'center',
+                fontSize: 12, lineHeight: 26, borderRadius: 6, backgroundColor: colors.text, color: colors.surface }}>{label}</Text>}
+        </>}
+    </Pressable>;
+}
 
 export function DotWorkspaceHeaderLink({ metadata, sessionId, active }: {
     metadata: Extract<TestloopDotsMetadata, { kind: 'dot' }>; sessionId: string; active: boolean;

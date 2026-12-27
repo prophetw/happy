@@ -155,7 +155,12 @@ it('shares one desktop column with tools and keeps the chat mounted and sized to
         metadata: { schemaVersion: 1, kind: 'dot', workspaceId: '11111111-1111-4111-8111-111111111111',
             workspaceSessionId: 'workspace', dotId: '22222222-2222-4222-8222-222222222222' },
         children: () => React.createElement(Chat),
-        desktopTools: { open, sidebar: React.createElement('Files'), overlay: React.createElement('Preview'), onReturn },
+        renderWebHeader: column => React.createElement('Header', {}, column && React.createElement('Pressable', {
+            accessibilityLabel: column.visible ? '收起工作栏' : '展开工作栏', onPress: column.toggle,
+        })),
+        desktopTools: { open, sidebar: back => React.createElement('Files', {}, React.createElement('Pressable', {
+            accessibilityLabel: '返回工作栏', onPress: back,
+        })), overlay: React.createElement('Preview'), onReturn },
     });
     let renderer!: ReturnType<typeof create>;
     await act(async () => { renderer = create(render(false)); });
@@ -168,14 +173,18 @@ it('shares one desktop column with tools and keeps the chat mounted and sized to
     const chatWidth = () => renderer.root.findByType('Chat').props.width;
     const expanded = chatWidth();
     expect(expanded).toBeGreaterThan(800);
+    expect(renderer.root.findAllByType('Files')).toHaveLength(0);
+    expect(renderer.root.findByType('Header').findByType('Pressable')).toBe(panelControl(renderer, '收起工作栏'));
     await pressControl(renderer, '活动');
     const panel = view('dot-side-panel');
     await pressControl(renderer, '收起工作栏');
     expect(view('dot-work-column').props.style.display).toBe('none');
+    expect(panelControl(renderer, '展开工作栏')).toBeTruthy();
     expect(chatWidth()).toBeGreaterThan(expanded);
     expect(chatWidth()).toBeLessThanOrEqual(1280);
     await act(async () => renderer.update(render(true)));
     expect(chatWidth()).toBe(expanded);
+    expect(panelControl(renderer, '收起工作栏')).toBeTruthy();
     expect(view('dot-work-column').findByType('Files')).toBeTruthy();
     expect(renderer.root.findAllByType('Files')).toHaveLength(1);
     expect(view('dot-side-panel')).toBe(panel);

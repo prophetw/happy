@@ -108,8 +108,9 @@ export type DotComposerDispatchBridge = {
 };
 
 /** Keep Happy's real conversation mounted while its host-backed work/memory panel changes. */
-export function DotSessionContent({ session, metadata, active, children, search, desktopTools, topInset = 0, retired = false, simple = false }: {
-    desktopTools?: { sidebar: React.ReactNode; open: boolean; overlay: React.ReactNode; onReturn: () => void };
+export function DotSessionContent({ session, metadata, active, children, search, renderWebHeader, desktopTools, topInset = 0, retired = false, simple = false }: {
+    renderWebHeader?: (column?: { visible: boolean; toggle: () => void }) => React.ReactNode;
+    desktopTools?: { sidebar: (onReturn: () => void) => React.ReactNode; open: boolean; overlay: React.ReactNode; onReturn: () => void };
     search?: { close: () => void; workspaceLink: React.ReactNode };
     simple?: boolean;
     session: Pick<Session, 'id' | 'presence'> & Partial<Pick<Session, 'metadata'>>;
@@ -1009,6 +1010,10 @@ export function DotSessionContent({ session, metadata, active, children, search,
         </>}
         {(data.error || error) && <Text accessibilityRole="alert" style={body}>{data.error || error}</Text>}
     </View>;
+    const toggleColumn = () => {
+        returnToDot?.();
+        setExpanded(!columnVisible);
+    };
     const searching = search && !retired && memoryBindingIsCurrent();
     return <View onLayout={event => setWidth(event.nativeEvent.layout.width)} style={{ flex: 1, minHeight: 0, paddingTop: topInset }}>
         {searching && <DotSearch sessionId={session.id} metadata={metadata}
@@ -1020,19 +1025,13 @@ export function DotSessionContent({ session, metadata, active, children, search,
             }}>{search.workspaceLink}</DotSearch>}
         <View style={{ flex: 1, minHeight: 0, display: searching ? 'none' : 'flex' }}>
         {managingConnections && active && <DotsConnectionsPanel key={`${session.id}:${metadata.dotId}`} sessionId={metadata.workspaceSessionId} workspaceId={metadata.workspaceId} dotId={metadata.dotId} onClose={() => setManagingConnections(false)} />}
-        {wide ? <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 8, paddingHorizontal: 12 }}>
-                {toolOpen
-                    ? action('返回工作栏', () => { returnToDot?.(); setExpanded(true); }, false, true)
-                    : desktopTools?.sidebar}
-                {action(columnVisible ? '收起工作栏' : '展开工作栏', () => {
-                    returnToDot?.();
-                    setExpanded(!columnVisible);
-                }, false, desktop)}
-            </View>
-            : <View accessibilityRole="tablist" style={{ flexDirection: 'row', flexWrap: 'wrap', padding: 8, gap: 4 }}>
-                {(['chat', ...sideTabs] as Tab[]).map(item => tabButton(tabLabels[item], tab === item, () => selectTab(item), true))}
-                {compactPanel && tab !== 'chat' && more}
-            </View>}
+        {wide && !desktop && <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', paddingHorizontal: 12 }}>
+            {action(columnVisible ? '收起工作栏' : '展开工作栏', toggleColumn)}
+        </View>}
+        {!wide && <View accessibilityRole="tablist" style={{ flexDirection: 'row', flexWrap: 'wrap', padding: 8, gap: 4 }}>
+            {(['chat', ...sideTabs] as Tab[]).map(item => tabButton(tabLabels[item], tab === item, () => selectTab(item), true))}
+            {compactPanel && tab !== 'chat' && more}
+        </View>}
         {(data.notice || notice) && <View style={{ marginHorizontal: 14, marginVertical: 4, paddingVertical: 6, paddingHorizontal: 10, borderRadius: 8, backgroundColor: colors.surfaceHigh }}>
             <Text accessibilityLiveRegion="polite" style={[muted, { color: colors.textSecondary }]}>{notice || data.notice}</Text>
         </View>}
@@ -1068,10 +1067,11 @@ export function DotSessionContent({ session, metadata, active, children, search,
             <View testID="dot-work-column" style={{ width: wide ? SIDE_WIDTH : '100%', display: columnVisible ? 'flex' : 'none',
                 borderLeftWidth: wide && !toolOpen ? 1 : 0, borderLeftColor: colors.divider }}>
                 {panel}
-                {toolOpen && desktopTools.sidebar}
+                {toolOpen && desktopTools.sidebar(() => { returnToDot?.(); setExpanded(true); })}
             </View>
         </View>
         </View>
+        {renderWebHeader?.(desktop ? { visible: columnVisible, toggle: toggleColumn } : undefined)}
         {diagnosticMode && active && own && sheet(compactPanel ? '本轮依据' : '诊断详情', () => setDiagnosticMode(null), <>
             {!compactPanel && <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
                 {action('活动记录', () => setDiagnosticMode('activity'))}{action('本轮依据', () => setDiagnosticMode('basis'))}

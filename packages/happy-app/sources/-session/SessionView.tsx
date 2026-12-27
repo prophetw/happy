@@ -54,7 +54,7 @@ import { isRunningOnMac } from '@/utils/platform';
 import { useHeaderHeight, useIsLandscape, useIsTablet, useLayoutDimensions } from '@/utils/responsive';
 import { resolveSessionGitPresentation } from '@/utils/sessionGitPresentation';
 import { resolveSessionHeaderTitle } from '@/utils/sessionHeaderTitle';
-import { FilesSidebar, SidebarMode } from '@/components/FilesSidebar';
+import { DotToolsMenu, FilesSidebar, SidebarMode } from '@/components/FilesSidebar';
 import { AllFilesDiffView } from '@/components/AllFilesDiffView';
 import { FileViewPanel } from '@/components/FileViewPanel';
 import { GitFileStatus } from '@/sync/gitStatusFiles';
@@ -89,7 +89,7 @@ import {
 } from '@/sync/rig';
 import { RigActivityBar } from '@/components/RigActivityBar';
 import { AnimatedFade } from '@/components/AnimatedOverlay';
-import { DotsWorkspacePanel, DotWorkspaceHeaderLink } from './DotsWorkspacePanel';
+import { DotsWorkspacePanel, DotWorkspaceHeaderLink, DotWorkColumnToggle } from './DotsWorkspacePanel';
 import { DotExecutionSupplement } from '@/components/dots/DotWorkSupplement';
 import { DotSessionContent } from '@/components/dots/DotSessionContent';
 import type { DotDispatchOverride } from '@slopus/happy-wire';
@@ -541,26 +541,25 @@ export const SessionView = React.memo((props: { id: string; dotExecution?: boole
     const closeSearch = React.useCallback(() => setSearching(null), []);
 
     const activePanel = webDot ? dotTool : sidebarPanelActive;
-    const filesSidebar = canShowSidebar && sessionId ? (
+    const dotOwnsHeader = webDot && isTablet && !!session && isDataReady;
+    const pickerProps = {
+        activePanel, shortcutsEnabled: isFocused, onOpenPanel: openSidebarPanel,
+        sideChats, onCreateSideChat: createSideChat, canCreateSideChat: !!sideChatForkSource, creatingSideChat,
+    };
+    const renderFilesSidebar = (onReturnToWork?: () => void) => canShowSidebar && sessionId ? (
         <FilesSidebar
             sessionId={sessionId}
-            inlinePicker={webDot}
-            shortcutsEnabled={isFocused}
+            onReturnToWork={onReturnToWork}
+            {...pickerProps}
             selectedPath={activePanel === 'changes' ? scrollToFile : activePanel === 'allFiles' ? fileViewPath : null}
             onFilePress={handleSidebarFilePress}
             openPanels={webDot ? dotTool ? [dotTool] : [] : sidebarPanelsOpen}
-            activePanel={activePanel}
-            onOpenPanel={openSidebarPanel}
             onSelectPanel={webDot ? openSidebarPanel : selectSidebarPanel}
             onClosePanel={closeSidebarPanel}
             onAllFilesFilePress={handleAllFilesFilePress}
-            sideChats={sideChats}
             activeSideChatId={activeSideChatId}
             onSelectSideChat={setActiveSideChatId}
             onCloseSideChat={closeSideChat}
-            onCreateSideChat={createSideChat}
-            canCreateSideChat={!!sideChatForkSource}
-            creatingSideChat={creatingSideChat}
         />
     ) : null;
     const fileOverlay = canShowSidebar && sessionId && (fileViewPath || diffViewOpen) ? (
@@ -574,6 +573,58 @@ export const SessionView = React.memo((props: { id: string; dotExecution?: boole
                 : <AllFilesDiffView sessionId={sessionId} scrollToFile={scrollToFile} onHeaderRightSlotChange={setHeaderRightSlot} />}
         </View>
     ) : null;
+
+    // The desktop Dot knows the measured column layout. Render this same header
+    // there so the switch and column always use the same visibility state.
+    const renderHeader = (column?: { visible: boolean; toggle: () => void }) => (
+        <View style={{
+            position: 'absolute',
+            top: 0,
+            left: 0,
+            right: 0,
+            zIndex: 1000
+        }} testID={testloopDots?.kind === 'dot' ? 'testloop-dot-header' : undefined}>
+            <ChatHeaderView
+                title={simple ? headerProps.title : headerTitleSegments
+                    ? executionHeaderTitle!.text
+                    : showTabStrip
+                        ? worktree.workspaceName ?? headerGit.subtitle ?? worktree.projectName
+                        : headerProps.title}
+                titleSegments={simple ? null : headerTitleSegments}
+                subtitle={simple || testloopDots?.kind === 'dot' ? undefined
+                    : gitUnavailable && isDataReady ? `Git · ${t('common.error')}`
+                    : showTabStrip
+                        ? t('sessionsFilter.worktreeTabs', { count: worktree.tabCount })
+                        : headerTitleSegments
+                            ? (headerProps.title && headerProps.title !== executionHeaderTitle!.text ? headerProps.title : undefined)
+                            : headerSession && isDataReady ? headerGit.subtitle : undefined}
+                gitChanges={!simple && !testloopDots && headerSession && isDataReady ? headerGit.changes : null}
+                backdropVisible={headerBackdropVisible}
+                extraPathSegment={fileViewPath ?? undefined}
+                fullWidth={!!column}
+                rightSlot={column ? <>
+                    {(diffViewOpen || !!fileViewPath) && headerRightSlot}
+                    {dotHeaderRight}
+                    <DotWorkColumnToggle visible={column.visible} onPress={column.toggle} />
+                    {showSidebar && <DotToolsMenu {...pickerProps} />}
+                </> : (diffViewOpen || !!fileViewPath) ? headerRightSlot : phoneDot ? null : dotHeaderRight ?? headerRight}
+                onDotSearch={phoneDot && !fileViewPath && !diffViewOpen ? () => setSearching(showSearch ? null : searchScope) : undefined}
+                onTitlePress={session ? () => router.push(`/session/${session.id}/info`) : undefined}
+                onBackPress={showSearch ? closeSearch : () => {
+                    if (phoneDot && !router.canGoBack() && testloopDots?.kind === 'dot') {
+                        router.replace({ pathname: '/dots', params: { workspace: testloopDots.workspaceSessionId } });
+                    } else router.back();
+                }}
+            />
+            {/* The strip goes by the route, which is where a chat that
+                does not exist yet still has a chip of its own. */}
+            {showTabStrip && <WorktreeTabStrip sessionId={routeId} />}
+            {/* Voice status bar below header - not on tablet (shown in sidebar) */}
+            {!isTablet && realtimeStatus !== 'disconnected' && (
+                <VoiceAssistantStatusBar variant="full" />
+            )}
+        </View>
+    );
 
     const mainContent = (
         <>
@@ -603,7 +654,7 @@ export const SessionView = React.memo((props: { id: string; dotExecution?: boole
             <View
                 style={{
                     flex: 1,
-                    paddingTop: !hidesLandscapeHeader
+                    paddingTop: !hidesLandscapeHeader && !dotOwnsHeader
                         ? contentRunsUnderHeader
                             ? 0
                             : safeArea.top + mobileHeaderHeight + tabStripHeight + (!isTablet && realtimeStatus !== 'disconnected' ? VOICE_PILL_TOTAL_HEIGHT : 0)
@@ -636,12 +687,13 @@ export const SessionView = React.memo((props: { id: string; dotExecution?: boole
                             topInset={contentRunsUnderHeader ? safeArea.top + mobileHeaderHeight + tabStripHeight
                                 + (realtimeStatus !== 'disconnected' ? VOICE_PILL_TOTAL_HEIGHT : 0) : 0}
                         /> : dotSession && testloopDots?.kind === 'dot' ? <DotSessionContent key={routeId} session={dotSession}
+                            renderWebHeader={dotOwnsHeader ? renderHeader : undefined}
                             desktopTools={webDot && showSidebar ? {
-                                sidebar: filesSidebar, open: !!dotTool, overlay: fileOverlay, onReturn: returnToDot,
+                                sidebar: renderFilesSidebar, open: !!dotTool, overlay: fileOverlay, onReturn: returnToDot,
                             } : undefined}
                             search={showSearch ? { close: closeSearch, workspaceLink: dotHeaderRight } : undefined}
                             metadata={testloopDots} simple={simple} active={isFocused} retired={Boolean(retiredDot)}
-                            topInset={contentRunsUnderHeader ? safeArea.top + mobileHeaderHeight + tabStripHeight
+                            topInset={dotOwnsHeader ? safeArea.top + mobileHeaderHeight : contentRunsUnderHeader ? safeArea.top + mobileHeaderHeight + tabStripHeight
                                 + (realtimeStatus !== 'disconnected' ? VOICE_PILL_TOTAL_HEIGHT : 0) : 0}>
                             {(request, dotDispatch) => session && <SessionViewLoaded
                                 sessionId={sessionId}
@@ -681,49 +733,7 @@ export const SessionView = React.memo((props: { id: string; dotExecution?: boole
             </View>
 
             {/* Render the overlay header after the dynamic list so native blur samples its content. */}
-            {!hidesLandscapeHeader && (
-                <View style={{
-                    position: 'absolute',
-                    top: 0,
-                    left: 0,
-                    right: 0,
-                    zIndex: 1000
-                }} testID={testloopDots?.kind === 'dot' ? 'testloop-dot-header' : undefined}>
-                    <ChatHeaderView
-                        title={simple ? headerProps.title : headerTitleSegments
-                            ? executionHeaderTitle!.text
-                            : showTabStrip
-                                ? worktree.workspaceName ?? headerGit.subtitle ?? worktree.projectName
-                                : headerProps.title}
-                        titleSegments={simple ? null : headerTitleSegments}
-                        subtitle={simple || testloopDots?.kind === 'dot' ? undefined
-                            : gitUnavailable && isDataReady ? `Git · ${t('common.error')}`
-                            : showTabStrip
-                                ? t('sessionsFilter.worktreeTabs', { count: worktree.tabCount })
-                                : headerTitleSegments
-                                    ? (headerProps.title && headerProps.title !== executionHeaderTitle!.text ? headerProps.title : undefined)
-                                    : headerSession && isDataReady ? headerGit.subtitle : undefined}
-                        gitChanges={!simple && !testloopDots && headerSession && isDataReady ? headerGit.changes : null}
-                        backdropVisible={headerBackdropVisible}
-                        extraPathSegment={fileViewPath ?? undefined}
-                        rightSlot={(diffViewOpen || !!fileViewPath) ? headerRightSlot : phoneDot ? null : dotHeaderRight ?? headerRight}
-                        onDotSearch={phoneDot && !fileViewPath && !diffViewOpen ? () => setSearching(showSearch ? null : searchScope) : undefined}
-                        onTitlePress={session ? () => router.push(`/session/${session.id}/info`) : undefined}
-                        onBackPress={showSearch ? closeSearch : () => {
-                            if (phoneDot && !router.canGoBack() && testloopDots?.kind === 'dot') {
-                                router.replace({ pathname: '/dots', params: { workspace: testloopDots.workspaceSessionId } });
-                            } else router.back();
-                        }}
-                    />
-                    {/* The strip goes by the route, which is where a chat that
-                        does not exist yet still has a chip of its own. */}
-                    {showTabStrip && <WorktreeTabStrip sessionId={routeId} />}
-                    {/* Voice status bar below header - not on tablet (shown in sidebar) */}
-                    {!isTablet && realtimeStatus !== 'disconnected' && (
-                        <VoiceAssistantStatusBar variant="full" />
-                    )}
-                </View>
-            )}
+            {!hidesLandscapeHeader && !dotOwnsHeader && renderHeader()}
         </>
     );
 
@@ -754,7 +764,7 @@ export const SessionView = React.memo((props: { id: string; dotExecution?: boole
             </View>
             <Animated.View style={[{ minWidth: 0, alignSelf: 'stretch' }, animatedSidebarStyle]}>
                 <View style={{ width: sidebarWidth, flex: 1 }}>
-                    {filesSidebar}
+                    {renderFilesSidebar()}
                 </View>
             </Animated.View>
         </View>

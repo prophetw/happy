@@ -38,6 +38,7 @@ interface ChatHeaderViewProps {
     extraPathSegment?: string;
     /** Optional content rendered at the right edge of the header (used by file-view / diff overlays). */
     rightSlot?: React.ReactNode;
+    fullWidth?: boolean;
     onDotSearch?: () => void;
     onTitlePress?: () => void;
     onBackPress?: () => void;
@@ -56,6 +57,7 @@ export const ChatHeaderView: React.FC<ChatHeaderViewProps> = ({
     gitChanges = null,
     extraPathSegment,
     rightSlot,
+    fullWidth,
     onDotSearch,
     onTitlePress,
     onBackPress,
@@ -224,7 +226,9 @@ export const ChatHeaderView: React.FC<ChatHeaderViewProps> = ({
         return (
             <View style={[styles.container, { paddingTop: insets.top, backgroundColor: theme.colors.header.background }]}>
                 <View style={styles.contentWrapper}>
-                    <View style={[styles.webContent, { height: headerHeight }]}>
+                    <View style={[styles.webContent, { height: headerHeight }, fullWidth
+                        ? { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.divider }
+                        : { maxWidth: layout.headerMaxWidth }]}>
                         {showBackButton && (
                             <Pressable onPress={onBackPress} hitSlop={onDotSearch ? 0 : 15} style={onDotSearch ? styles.webDotControl : styles.webBackButton}>
                                 <Ionicons name="arrow-back" size={24} color={theme.colors.header.tint} />
@@ -395,7 +399,6 @@ const styles = StyleSheet.create((theme) => ({
         alignItems: 'center',
         paddingHorizontal: 16,
         width: '100%',
-        maxWidth: layout.headerMaxWidth,
     },
     titleContainer: {
         flex: 1,
