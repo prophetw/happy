@@ -50,7 +50,7 @@ export function ToolFullView({ tool, sessionId, metadata, messages = [], focusFi
                         <Ionicons name="alert-circle-outline" size={20} color="#D97706" />
                         <Text style={styles.sectionTitle}>{refusal.title}</Text>
                     </View>
-                    <Text selectable style={styles.description}>{refusal.reason}{refusal.choice ? `（${refusal.choice}）` : ''}。{dispatchGuidance}</Text>
+                    <Text selectable style={styles.description}>{refusal.reason}{refusal.choice ? `（${refusal.choice}）` : ''}。{dispatchGuidance(refusal.code)}</Text>
                     <Pressable accessibilityRole="button" accessibilityState={{ expanded: showReceipt }}
                         onPress={() => setShowReceipt(value => !value)} style={styles.receiptToggle}>
                         <Text style={styles.description}>{showReceipt ? '收起原始回执' : '查看原始回执'} · {refusal.code}</Text>

@@ -1157,6 +1157,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
                     state={selectedTask.execution.reclaimPolicy === 'automatic' || selectedTask.execution.reclaimOperationID
                         ? selectedTask.execution.reclaimState : undefined} reason={selectedTask.execution.reclaimReason} open={openSelectedWorkspace}/>}
             {selectedTask.instruction !== selectedTask.title && <Text style={body}>{selectedTask.instruction}</Text>}
+            {selectedTask.mandateStatus === 'active' && <Text style={muted}>Dot 正在按原目标持续推进。可在对话中暂停、继续或停止。停止后不再派发，已发出的任务需另行核对。</Text>}
             {active && !retired && own && selectedTask.sendRequestID && <DotWorkSupplement
                 key={JSON.stringify([server, sync.encryption?.anonID, session.id, selectedTask.id, selectedTask.sendRequestID, selectedTask.turnID])}
                 dotSessionId={session.id} dot={metadata} task={selectedTask}

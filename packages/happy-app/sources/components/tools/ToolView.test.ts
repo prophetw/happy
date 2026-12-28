@@ -287,6 +287,23 @@ describe('tool rendering on mobile and web', () => {
         expect(JSON.stringify(uncertain.toJSON())).not.toContain('首次交办未发送');
     });
 
+    it.each(['ios', 'web'])('explains blocked follow-ups and hides the raw refusal until expanded on %s', platform => {
+        settings.platform = platform;
+        const result = JSON.stringify({ version: 1, ok: false, dispatch: 'not_sent',
+            error: { code: 'mandate_session_operation_unknown', retryable: false },
+            data: { registration: 'not_registered', receiptLookup: 'not_applicable', requestID: 'fixture-follow' } });
+        const call = { ...tool('McpTool', { server: 'happy_dot-fixture', tool: 'happy_send' }), state: 'error' as const, result };
+        const row = render(React.createElement(ToolView, { tool: call, metadata: null }));
+        expect(JSON.stringify(row.toJSON())).toMatch(/本次续办未发送.*尚未确认送达/);
+        const full = render(React.createElement(ToolFullView, { tool: call }));
+        expect(JSON.stringify(full.toJSON())).toMatch(/本次续办未发送.*上一次请求的回执.*不要重复发送.*查看原始回执/);
+        expect(JSON.stringify(full.toJSON())).not.toMatch(/not_registered|fixture-follow|机器与派活/);
+        act(() => full.root.findByType('Pressable').props.onPress());
+        expect(JSON.stringify(full.toJSON())).toContain('not_registered');
+        const uncertain = render(React.createElement(ToolFullView, { tool: { ...call, result: result.replace('not_sent', 'unknown') } }));
+        expect(JSON.stringify(uncertain.toJSON())).not.toContain('本次续办未发送');
+    });
+
     it('copies the complete input and output of a generic MCP tool detail', async () => {
         const input = { machineID: 'machineA', nested: { models: ['a', 'b'], limit: 10 } };
         const result = 'line one\nline two\n{"ok":true,"count":42}';

@@ -92,6 +92,8 @@ export function canSupplement(task: Work) {
 }
 
 function receiptText(receipt: Receipt, resume: boolean) {
+    if (receipt.delivery === 'turn-only' && receipt.status === 'pending')
+        return '补充仅发往原轮次，尚未确认送达，不会另行排队。请核对原回执，勿重发。';
     if (receipt.reason === 'continuation_confirmed') return '已确认关联，正在核对原任务结果';
     if (receipt.reason === 'continuation_submitted') return '续办已提交，正在核对新轮次';
     if (resume && receipt.status === 'pending') return '尚未确认续办是否送达。请等执行机恢复连接后核对回执，勿重复发送。';
