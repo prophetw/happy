@@ -14,18 +14,10 @@ umask 077
 export COREPACK_NPM_REGISTRY=https://registry.npmmirror.com
 export npm_config_registry=https://registry.npmmirror.com
 export TESTLOOP_ROOT="$HOME/code/testLoop"
-WORK="$HOME/.local/share/happy-release-source"
-if [[ ! -e "$WORK" ]]; then
-  git clone --origin fork --branch main --single-branch git@github.com:prophetw/happy.git "$WORK"
-fi
+WORK="$HOME/code/happy"
 cd "$WORK"
 test "$(git remote get-url fork)" = git@github.com:prophetw/happy.git
 test "$(git branch --show-current)" = main
-test -z "$(git status --porcelain=v1 -uall)"
-git fetch fork main
-git merge --ff-only fork/main
-test "$(git rev-parse HEAD)" = "$(git rev-parse fork/main)"
-git status --porcelain=v1 -uall
 R="$PWD/scripts/happy-release"
 "$R" --help
 ```
@@ -55,7 +47,7 @@ case "$T" in
 esac
 ```
 
-plan 不安装、不切换、不调用 EAS。remote 在临时检出执行安装、补丁、类型检查和 EAS 只读查询，会使用缓存和网络。仅构建离线 OTA 候选可以单独运行 plan 和 build。原生 iOS build 需事先授权，详见后文。检查当次基线到 HEAD 的变更，缺失已发布提交、依赖不兼容或身份不明时停止。
+plan 不安装、不切换、不调用 EAS。remote 在受管源码中核对依赖、补丁、类型和 EAS 只读查询，会使用缓存和网络。仅构建离线 OTA 候选可以单独运行 plan 和 build。原生 iOS build 需事先授权，详见后文。检查当次基线到 HEAD 的变更，缺失已发布提交、依赖不兼容或身份不明时停止。
 
 ```bash
 "$R" "$T" build --request "$REQ" "${EXTRA[@]}" | tee "$O.log"
@@ -67,7 +59,7 @@ ARGS=(--out "$O" --seal "$S")
 cat "$O/release.json"
 ```
 
-每次只复用一个干净的发布检出，操作期间独占它。如需并行，用独立干净检出。受管输出按目标与请求号分开，目录必须不存在。旧的自定义 --out 仍能检查、交付和回退，不参与自动删除。构建从当前 main 另建隔离副本，用冻结锁和 copy 模式禁用自动安装脚本，显式运行根补丁、版本和文件摘要校验、wire、Skia、changelog、App 类型检查。原生另备 Skia/libsodium，Windows 单独准备 worker。补丁升级时先审源码和实际解析路径，再更新 `patches/expected.json` 和相应行为测试。不要自动刷新摘要或全放开生命周期。
+4090 WSL 并行请求会自动排队，共用专用检出。受管输出按目标与请求号分开，目录必须不存在。旧的自定义 --out 仍能检查、交付和回退，不参与自动删除。在锁内使用入队提交。首次安装或依赖失效时用冻结锁和 copy 模式禁用自动安装脚本，显式运行根补丁、版本和文件摘要校验、wire、Skia、changelog、App 类型检查。原生另备 Skia/libsodium，Windows 单独准备 worker。补丁升级时先审源码和实际解析路径，再更新 `patches/expected.json` 和相应行为测试。不要自动刷新摘要或全放开生命周期。
 
 `$O/artifact` 是唯一候选，`source-sha`、`manifest.json`、`release.json` 依次绑定源码、内容和元数据。把构建输出的 seal 独立记入任务回执。下次会话从原回执取 S，恢复相同 R、T、REQ、O、ARGS 和原提交。不得重算 seal 放行变化。保留候选、基线和证据直到解除回退职责。check 重算并复核真实内容。rehearse 用临时目录做切换和恢复，Web 调 TestLoop 真实发布函数和随机回环端口，其余仅演练文件交接，不调用系统切换、商店或 EAS。8989 的真实随机端口 Metro 验证在 build，演练需再留一份完整目录空间。
 
@@ -214,19 +206,14 @@ CLI、系统 Worker、Control、Owner、Relay、单机镜像和 TestLoop 宿主�
 
 ### 已回收副本后回退
 
-恢复原 T、REQ、S。仍在原提交可直接执行公共 rollback。在主线已经推进时，可在临时检出运行原版本入口。只在获得回退授权时运行。第二次回退用上一次恢复到的版本自己的请求、seal 和源码，按同样步骤执行。保留唯一源检出和 Git 历史，勿浅克隆。
+恢复原 T、REQ、S。4090 WSL 仍在日常目录执行，先检查原 seal、清单、回执和恢复点。主线已前进时核对原提交仍在主线历史中。仅获得回退授权后才运行 rollback。每次回退用对应版本自己的请求和 seal。
 
 ```bash
-O="$HOME/.local/state/happy-release/$T/builds/$REQ"
-REV=$(cat "$O/source-sha")
-RECOVERY=$(mktemp -d)
-git clone --no-checkout --no-hardlinks "$WORK" "$RECOVERY/src"
-git -C "$RECOVERY/src" checkout --detach "$REV"
-"$RECOVERY/src/scripts/happy-release" "$T" check --request "$REQ" --seal "$S"
-"$RECOVERY/src/scripts/happy-release" "$T" rollback --request "$REQ" --seal "$S" --confirm "$T"
+"$R" "$T" check --request "$REQ" --seal "$S"
+"$R" "$T" rollback --request "$REQ" --seal "$S" --confirm "$T"
 ```
 
-核实前版运行和数据后按工作区约定核销本次临时检出。旧流程若使用自定义 --out，仍需原候选和原入口，不能套用受管目录的命令。
+旧流程若使用自定义 --out，仍需原候选和原入口，不能套用受管目录的命令。
 
 ### 只读盘点与周期策略
 

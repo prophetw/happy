@@ -13,6 +13,18 @@ import publish
 
 
 class FailClosed(unittest.TestCase):
+    def test_remote_uses_managed_dependencies(self):
+        import mobile
+        commit = 'b'*40
+        with (patch('main.snapshot', return_value=True),
+              patch('mobile.output', return_value=commit),
+              patch('mobile.identity'), patch('mobile.latest', return_value={'gitCommitHash':commit}),
+              patch('mobile.subprocess.run') as run):
+            mobile.remote('ios-ota', commit, {})
+            calls = [call.args[0] for call in run.call_args_list]
+            self.assertIn(['bash', 'scripts/release/prepare.sh', 'ios-ota', 'prepared'], calls)
+            self.assertFalse(any('clone' in cmd for cmd in calls))
+
     def test_hermes(self):
         with self.assertRaisesRegex(ValueError, 'Hermes header'):
             a.hermes(b'_estimatedEnds fake', 'android', 'a' * 40)

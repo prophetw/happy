@@ -156,12 +156,13 @@ def inspect(target, root, meta):
 
 
 @contextmanager
-def build_source(out):
+def build_source(out=None):
     if snapshot():
         yield ROOT
         return
+    require(sys.platform != 'linux', 'WSL builds require the managed checkout')
     # Native Mac builds are outside the WSL release host.
-    with TemporaryDirectory(prefix='happy-build-', dir=out.parent) as tmp:
+    with TemporaryDirectory(prefix='happy-build-', dir=out.parent if out else None) as tmp:
         src = Path(tmp) / 'src'
         subprocess.run(['git', 'clone', '--quiet', '--single-branch', '--no-hardlinks', '-b', 'main', ROOT, src], check=True)
         yield src
@@ -358,7 +359,7 @@ def run(args):
             build(args, commit)
         return
     commit = git('rev-parse', 'HEAD')
-    if snapshot() and args.action in ('rollback', 'accept', 'live') and args.out and args.seal:
+    if snapshot() and args.action in ('rollback', 'accept', 'live', 'check') and args.out and args.seal:
         # A later unrelated commit must not strand the original sealed request.
         require(sha(args.out / 'release.json') == args.seal, 'Original seal required')
         original = read(args.out / 'release.json')['sourceSHA']

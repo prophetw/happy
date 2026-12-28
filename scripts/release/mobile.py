@@ -1,4 +1,5 @@
 """Personal Expo project only. Never export again during OTA promotion."""
+from contextlib import ExitStack
 import json
 import os
 import shutil
@@ -7,7 +8,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 import artifacts as a
-from artifacts import ROOT, PROJECT, RUNTIME, require, output, one, read
+from artifacts import PROJECT, RUNTIME, require, output, one, read
 
 
 def eas(app, env, *cmd):
@@ -51,11 +52,17 @@ def remote(target, commit, env, args=None, receipt=None, write=None, verify=None
     require(target in ('android-ota', 'ios-ota', 'ios', 'testflight'), 'Use remote for Expo targets')
     platform = 'android' if target == 'android-ota' else 'ios'
     branch = 'android-internal' if platform == 'android' else 'preview-prophet'
-    with TemporaryDirectory() as tmp:
-        src = Path(tmp) / 'src'
-        subprocess.run(['git', 'clone', '-q', '--single-branch', '--no-hardlinks', ROOT, src], check=True)
-        require(output('git', 'rev-parse', 'HEAD', cwd=src) == commit, 'Source changed')
-        subprocess.run(['bash', 'scripts/release/prepare.sh', target], cwd=src, env=env, check=True)
+    from main import build_source, snapshot as managed_source
+    with ExitStack() as stack:
+        src = stack.enter_context(build_source())
+        head = output('git', 'rev-parse', 'HEAD', cwd=src)
+        if args and args.action in ('live', 'rollback') and managed_source():
+            # The original seal and remote group are verified independently.
+            subprocess.run(['git', 'merge-base', '--is-ancestor', commit, head], cwd=src, check=True)
+        else:
+            require(head == commit, 'Source changed')
+        subprocess.run(['bash', 'scripts/release/prepare.sh', target, 'prepared' if managed_source() else 'install'],
+                       cwd=src, env=env, check=True)
         app = src / 'packages/happy-app'
         if 'EXPO_TOKEN' in os.environ:
             env['EXPO_TOKEN'] = os.environ['EXPO_TOKEN']
@@ -97,7 +104,7 @@ def remote(target, commit, env, args=None, receipt=None, write=None, verify=None
             require(evidence['seal'] == args.seal and evidence['baseline'] == args.baseline and
                     evidence['nativeCompatible'] is True and evidence['runtime'] == RUNTIME, 'Need reviewed native compatibility')
             # The EAS client reopens files during upload. Give it a private verified snapshot.
-            snapshot = Path(tmp) / 'candidate'
+            snapshot = Path(stack.enter_context(TemporaryDirectory())) / 'candidate'
             shutil.copytree(args.out, snapshot, symlinks=True)
             verify(target, snapshot, args.seal, commit)
             cmd = ['update', '--branch', branch, '--environment', 'preview', '--skip-bundler',
