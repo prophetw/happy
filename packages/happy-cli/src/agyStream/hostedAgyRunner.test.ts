@@ -3,6 +3,8 @@ import type { HostedDotBackendHost, HostedDotInputRow } from '../codex/hostedDot
 import { AgyHostedDotConfig, type HostedState } from '../codex/hostedDotState';
 import { createAgyHostedBackend, probeAgyHostedModels } from './hostedAgyRunner';
 
+import type { HostedAgyMcpToolEvent } from './hostedAgyTransport';
+
 const mocks = vi.hoisted(() => ({ open: vi.fn() }));
 vi.mock('./hostedAgyTransport', () => ({ openHostedAgyTransport: mocks.open }));
 const model = 'claude-sonnet-5-5', originalId = 'agy-native-session';
@@ -14,6 +16,8 @@ function setup() {
     const prompts: any[] = [], loads: string[] = [], events: any[] = [], saved: Array<{ status: string; input?: string }> = [];
     let send!: (value: object) => void, cut!: () => void, promptId: number;
     let terminal = 'end_turn', echoLoad = true, respond = true, modelVisible = true;
+    let emitMcpEvent: ((event: HostedAgyMcpToolEvent) => void) | undefined;
+    const aliases = new Map<string, string>();
     const state = { epoch: 0, threadId: null, inputs: [], creating: false, status: 'starting' } as unknown as HostedState;
     const host = { dir: config.directory, config, state, getSettings: () => ({ model, effort: 'high' }),
         currentInstructions: () => 'Test role', readGlobalInstructions: async () => ({}),
@@ -24,7 +28,8 @@ function setup() {
         markUnconfirmed: (row: HostedDotInputRow) => { row.status = 'unknown'; state.status = 'blocked'; },
         saveModelsCatalog: vi.fn(), onTransportLost: vi.fn(), wakeLoop: vi.fn(), isStopping: () => false, admissionPermits: () => true,
         readPreparedImages: () => [], rejectInput: vi.fn() } as unknown as HostedDotBackendHost;
-    mocks.open.mockImplementation(async ({ agyHome }) => {
+    mocks.open.mockImplementation(async ({ agyHome, onMcpToolEvent }) => {
+        if (agyHome === config.agyHome) emitMcpEvent = onMcpToolEvent;
         let emit!: (value: object) => void, close!: () => void;
         let selected = 'other', effort = 'low', closed = false;
         const options = () => [
@@ -62,7 +67,13 @@ function setup() {
             }
             if (msg.method === 'session/cancel') emit({ id: promptId, result: { stopReason: 'cancelled' } });
         } });
-        return { stream: { readable, writable }, mcpServers: [], idle: async () => !closed, close: async () => close() };
+        return {
+            stream: { readable, writable },
+            mcpServers: [],
+            resolveGateway: (alias: string) => aliases.get(alias),
+            idle: async () => !closed,
+            close: async () => close(),
+        };
     });
     let servers: Record<string, unknown> = {};
     const backend = createAgyHostedBackend(host, config, () => servers);
@@ -73,6 +84,8 @@ function setup() {
         end: () => send({ id: promptId, result: { stopReason: 'end_turn' } }),
         wait: () => { respond = false; }, mismatch: () => { echoLoad = false; }, hideModel: () => { modelVisible = false; },
         gateway: (next: Record<string, unknown>) => { servers = next; }, stopWith: (reason: string) => { terminal = reason; },
+        alias: (short: string, source: string) => { aliases.set(short, source); },
+        mcpEvent: (event: HostedAgyMcpToolEvent) => emitMcpEvent?.(event),
         update: (update: object) => send({ method: 'session/update', params: { sessionId: originalId, update } }) };
 }
 beforeEach(() => { mocks.open.mockReset(); });
@@ -192,5 +205,202 @@ it('retains a failed close until confirmed before loading the original AGY sessi
     expect(close).toHaveBeenCalledTimes(3);
     expect(f.loads).toEqual([originalId]);
     expect(f.host.onTransportLost).not.toHaveBeenCalled();
+    await f.backend.disconnect();
+});
+
+it('maps bound dot_memory calls to Codex-compatible McpTool events and preserves recall JSON', async () => {
+    const f = setup();
+    f.alias('g123456789abc', 'dot_memory');
+    f.gateway({ dot_memory: {} });
+    await f.backend.connect({ dot_memory: {} });
+    f.wait();
+    const active = f.start();
+    await vi.waitFor(() => expect(f.prompts).toHaveLength(1));
+
+    const recallPayload = { ok: true, scope: 'user', memories: [{ key: 'reply_lang', value: 'zh-CN', source: 'explicit' }] };
+    f.update({
+        sessionUpdate: 'tool_call',
+        toolCallId: 'mem-1',
+        title: 'call_mcp_tool',
+        kind: 'execute',
+        status: 'in_progress',
+        rawInput: { ServerName: 'g123456789abc', ToolName: 'dot_memory_recall', Arguments: { query: '偏好' } },
+    });
+    await vi.waitFor(() => expect(f.events.some(e => e.ev.t === 'tool-call-start')).toBe(true));
+    f.mcpEvent({ phase: 'start', toolCallId: 'mem-1', server: 'dot_memory', tool: 'dot_memory_recall', args: { query: '偏好' } });
+    f.mcpEvent({
+        phase: 'end',
+        toolCallId: 'mem-1',
+        server: 'dot_memory',
+        tool: 'dot_memory_recall',
+        rawResult: {
+            structuredContent: recallPayload,
+            content: [{ type: 'text', text: '{"ok":true,"memories":[]}' }],
+        },
+        isError: false,
+    });
+    f.update({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'mem-1',
+        status: 'completed',
+        rawOutput: { ignored: true },
+        content: [{ type: 'content', content: { type: 'text', text: 'fallback ignored' } }],
+    });
+    f.end();
+    await active;
+
+    const startEv = f.events.find(e => e.ev.t === 'tool-call-start')?.ev;
+    expect(startEv).toEqual({
+        t: 'tool-call-start',
+        call: 'mem-1',
+        name: 'McpTool',
+        title: 'dot_memory.dot_memory_recall',
+        description: 'dot_memory.dot_memory_recall',
+        args: { server: 'dot_memory', tool: 'dot_memory_recall', arguments: { query: '偏好' } },
+    });
+    expect(f.events.some(e => e.ev.t === 'tool-call-update')).toBe(false);
+    const endEv = f.events.find(e => e.ev.t === 'tool-call-end')?.ev;
+    expect(endEv).toMatchObject({ t: 'tool-call-end', call: 'mem-1', isError: false });
+    expect(JSON.parse(endEv.result)).toEqual(recallPayload);
+    await f.backend.disconnect();
+});
+
+it('supplements args via tool-call-update without name, handles business isError, thrown errors, and cancelled', async () => {
+    const f = setup();
+    const serverName = 'happy_mcp-139600ec-9661-4adc-9b81-3f074bba36b1';
+    f.gateway({ [serverName]: {} });
+    await f.backend.connect({ [serverName]: {} });
+    f.wait();
+    const active = f.start();
+    await vi.waitFor(() => expect(f.prompts).toHaveLength(1));
+
+    const refusal = { ok: false, dispatch: 'not_sent', error: { code: 'DOT_AGENT_NOT_ALLOWED', retryable: false } };
+    f.update({ sessionUpdate: 'tool_call', toolCallId: 'dispatch-1', title: 'MCP', kind: 'execute', status: 'pending' });
+    await vi.waitFor(() => expect(f.events.some(e => e.ev.t === 'tool-call-start' && e.ev.call === 'dispatch-1')).toBe(true));
+    f.mcpEvent({ phase: 'start', toolCallId: 'dispatch-1', server: serverName, tool: 'happy_create_task', args: { title: 'fix' } });
+    f.mcpEvent({
+        phase: 'end',
+        toolCallId: 'dispatch-1',
+        server: serverName,
+        tool: 'happy_create_task',
+        rawResult: { isError: true, content: [{ type: 'text', text: JSON.stringify(refusal) }] },
+        isError: true,
+    });
+    f.update({ sessionUpdate: 'tool_call_update', toolCallId: 'dispatch-1', status: 'completed' });
+
+    f.update({ sessionUpdate: 'tool_call', toolCallId: 'err-1', title: 'MCP', kind: 'execute', status: 'pending' });
+    await vi.waitFor(() => expect(f.events.some(e => e.ev.t === 'tool-call-start' && e.ev.call === 'err-1')).toBe(true));
+    f.mcpEvent({ phase: 'end', toolCallId: 'err-1', server: serverName, tool: 'happy_send', rawResult: 'gateway boom Bearer secret123', isError: true });
+    f.update({ sessionUpdate: 'tool_call_update', toolCallId: 'err-1', status: 'failed' });
+
+    f.update({ sessionUpdate: 'tool_call', toolCallId: 'cancel-1', title: 'Shell', kind: 'execute', status: 'pending' });
+    await vi.waitFor(() => expect(f.events.some(e => e.ev.t === 'tool-call-start' && e.ev.call === 'cancel-1')).toBe(true));
+    f.update({ sessionUpdate: 'tool_call_update', toolCallId: 'cancel-1', status: 'failed', _meta: { 'happy/toolStatus': 'cancelled' } });
+
+    f.end();
+    await active;
+
+    const updateEv = f.events.find(e => e.ev.t === 'tool-call-update' && e.ev.call === 'dispatch-1')?.ev;
+    expect(updateEv).toEqual({
+        t: 'tool-call-update',
+        call: 'dispatch-1',
+        args: { server: serverName, tool: 'happy_create_task', arguments: { title: 'fix' } },
+    });
+    expect(updateEv).not.toHaveProperty('name');
+
+    const dispatchEnd = f.events.find(e => e.ev.t === 'tool-call-end' && e.ev.call === 'dispatch-1')?.ev;
+    expect(dispatchEnd).toMatchObject({ t: 'tool-call-end', call: 'dispatch-1', isError: true });
+    expect(JSON.parse(dispatchEnd.result)).toEqual(refusal);
+
+    const errEnd = f.events.find(e => e.ev.t === 'tool-call-end' && e.ev.call === 'err-1')?.ev;
+    expect(errEnd).toEqual({ t: 'tool-call-end', call: 'err-1', result: 'gateway boom Bearer [REDACTED]', isError: true });
+
+    const cancelEnd = f.events.find(e => e.ev.t === 'tool-call-end' && e.ev.call === 'cancel-1')?.ev;
+    expect(cancelEnd).toEqual({ t: 'tool-call-end', call: 'cancel-1', isError: true });
+    await f.backend.disconnect();
+});
+
+it('falls back to ACP rawInput, rawOutput, and content and applies recursive redaction and 16KB truncation', async () => {
+    const f = setup();
+    f.alias('gdeadbeef0001', 'dot_memory');
+    f.gateway({ dot_memory: {} });
+    await f.backend.connect({ dot_memory: {} });
+    f.wait();
+    const active = f.start();
+    await vi.waitFor(() => expect(f.prompts).toHaveLength(1));
+
+    f.update({
+        sessionUpdate: 'tool_call',
+        toolCallId: 'raw-1',
+        title: 'Custom',
+        kind: 'other',
+        status: 'in_progress',
+        rawInput: { note: 'hello', api_key: 'sk-topsecret', auth: 'Bearer abcdef' },
+    });
+    f.update({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'raw-1',
+        status: 'completed',
+        rawOutput: { ok: true, access_token: 'raw-tok', nested: { secret: 's' } },
+        content: [{ type: 'content', content: { type: 'text', text: 'should lose to rawOutput' } }],
+    });
+
+    f.update({
+        sessionUpdate: 'tool_call',
+        toolCallId: 'content-1',
+        title: '',
+        kind: 'other',
+        status: 'in_progress',
+        content: [{ type: 'content', content: { type: 'text', text: 'input Bearer tok999' } }],
+    });
+    f.update({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'content-1',
+        status: 'completed',
+        content: [
+            { type: 'content', content: { type: 'text', text: 'line1' } },
+            { type: 'content', content: { type: 'text', text: 'line2 token=xyz' } },
+        ],
+    });
+
+    const huge = 'x'.repeat(15_900) + '😀'.repeat(60);
+    f.update({
+        sessionUpdate: 'tool_call',
+        toolCallId: 'big-1',
+        title: 'call_mcp_tool',
+        kind: 'execute',
+        status: 'in_progress',
+        rawInput: { ServerName: 'gdeadbeef0001', ToolName: 'dot_memory_write', Arguments: { api_key: 'raw-key', body: huge } },
+    });
+    f.mcpEvent({ phase: 'end', toolCallId: 'big-1', server: 'dot_memory', tool: 'dot_memory_write', rawResult: 'r'.repeat(20_000), isError: false });
+    f.update({ sessionUpdate: 'tool_call_update', toolCallId: 'big-1', status: 'completed' });
+
+    await vi.waitFor(() => expect(f.events.some(e => e.ev.t === 'tool-call-end' && e.ev.call === 'big-1')).toBe(true));
+    f.end();
+    await active;
+
+    const rawStart = f.events.find(e => e.ev.t === 'tool-call-start' && e.ev.call === 'raw-1')?.ev;
+    expect(rawStart).toMatchObject({ name: 'Custom', title: 'Custom', args: { note: 'hello', api_key: '[REDACTED]', auth: 'Bearer [REDACTED]' } });
+    const rawEnd = f.events.find(e => e.ev.t === 'tool-call-end' && e.ev.call === 'raw-1')?.ev;
+    expect(JSON.parse(rawEnd.result)).toEqual({ ok: true, access_token: '[REDACTED]', nested: { secret: '[REDACTED]' } });
+
+    const contentStart = f.events.find(e => e.ev.t === 'tool-call-start' && e.ev.call === 'content-1')?.ev;
+    expect(contentStart).toMatchObject({ name: 'MCP', title: 'MCP', args: { content: 'input Bearer [REDACTED]' } });
+    const contentEnd = f.events.find(e => e.ev.t === 'tool-call-end' && e.ev.call === 'content-1')?.ev;
+    expect(contentEnd).toEqual({ t: 'tool-call-end', call: 'content-1', result: 'line1\nline2 token=[REDACTED]', isError: false });
+
+    const bigStart = f.events.find(e => e.ev.t === 'tool-call-start' && e.ev.call === 'big-1')?.ev;
+    expect(bigStart.args.server).toBe('dot_memory');
+    expect(bigStart.args.tool).toBe('dot_memory_write');
+    expect(typeof bigStart.args.arguments).toBe('string');
+    expect(bigStart.args.arguments).toContain('[REDACTED]');
+    expect(bigStart.args.arguments).not.toContain('raw-key');
+    expect(bigStart.args.arguments.endsWith('…[truncated]')).toBe(true);
+    expect(bigStart.args.arguments.isWellFormed()).toBe(true);
+    expect(JSON.stringify(bigStart.args).length).toBeLessThanOrEqual(16_000);
+
+    const bigEnd = f.events.find(e => e.ev.t === 'tool-call-end' && e.ev.call === 'big-1')?.ev;
+    expect(bigEnd.result.length).toBeLessThanOrEqual(16_000);
+    expect(bigEnd.result.endsWith('…[truncated]')).toBe(true);
     await f.backend.disconnect();
 });
