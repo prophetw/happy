@@ -278,6 +278,7 @@ export function PickerSheetSection(props: {
  * path…") is never drawn as a choice.
  */
 export function PickerSheetOption(props: {
+    wrapLabel?: boolean;
     label: string;
     description?: string | null;
     selected: boolean;
@@ -323,10 +324,10 @@ export function PickerSheetOption(props: {
                 {props.labelIcon ? (
                     <View style={styles.optionLabelRow}>
                         {props.labelIcon}
-                        <Text style={styles.optionLabel} numberOfLines={1}>{props.label}</Text>
+                        <Text style={styles.optionLabel} numberOfLines={props.wrapLabel ? undefined : 1}>{props.label}</Text>
                     </View>
                 ) : (
-                    <Text style={styles.optionLabel} numberOfLines={1}>{props.label}</Text>
+                    <Text style={styles.optionLabel} numberOfLines={props.wrapLabel ? undefined : 1}>{props.label}</Text>
                 )}
                 {props.description ? (
                     <Text style={styles.optionDescription} numberOfLines={2}>{props.description}</Text>

@@ -16,6 +16,11 @@ const mocks = vi.hoisted(() => ({
     ] as any[],
 }));
 
+vi.mock('@/text', async () => {
+    const { workspacesZh } = await import('@/text/workspaces');
+    return { t: (key: string) => workspacesZh[key.split('.')[1] as keyof typeof workspacesZh] };
+});
+
 vi.mock('@expo/vector-icons', () => ({
     Ionicons: (props: object) => React.createElement('Ionicons', props),
 }));
@@ -218,6 +223,10 @@ describe('DotMachinesAndDispatchPanel', () => {
 
         const text = allText(renderer.root);
         expect(text).toContain('主控机');
+        expect(text).toContain('默认使用：Codex · High');
+        expect(text).toContain('当前默认：gpt-5');
+        expect(text).toContain('当前默认：High');
+        expect(text).not.toContain('跟随 Worker');
         expect(text).toContain('在线 · 可接单');
         expect(text).toContain('在线 · 派活受阻（目录隔离拦截）');
         expect(text).toContain('离线 · 不可接单');
@@ -287,9 +296,9 @@ describe('DotMachinesAndDispatchPanel', () => {
             }));
         });
         const text = allText(renderer.root);
-        expect(text).toContain('恢复全部执行器');
+        expect(text).toContain('恢复全部 Agent');
         expect(text).not.toContain('恢复全部执行器和权限');
-        expect(text).toContain('保存或恢复执行器不会清除现有权限限制');
+        expect(text).not.toContain('保存或恢复执行器不会清除现有权限限制');
         await act(async () => {
             renderer.root.findByProps({ accessibilityLabel: '恢复 4090Wsl2 · machine-a 全部可用 Agent' }).props.onPress();
         });
@@ -315,9 +324,9 @@ describe('DotMachinesAndDispatchPanel', () => {
             renderer = create(React.createElement(DotMachinesAndDispatchPanel, { dotId: config.dotId, editor }));
         });
         const picker = () => renderer.root.findAllByProps({ title: '默认权限' })[0]!;
-        expect(picker().props.label).toBe('跟随 Worker（询问后执行）');
+        expect(picker().props.label).toBe('使用默认权限');
         expect(picker().props.choices.map((c: any) => c.label)).toEqual([
-            '跟随 Worker（询问后执行）',
+            '使用默认权限',
             '显式 Default（询问后执行）',
             '只读（禁止写入）',
             'YOLO（无沙箱免询问）',
@@ -345,10 +354,12 @@ describe('DotMachinesAndDispatchPanel', () => {
         });
         const agentPicker = () => renderer2.root.findAllByProps({ title: '默认 Agent' })[0]!;
         await act(async () => { agentPicker().props.onSelect('claude'); });
+        expect(allText(renderer2.root)).toContain('当前默认：claude-sonnet');
+        expect(allText(renderer2.root)).not.toContain('当前默认：gpt-5');
         const claudePermission = () => renderer2.root.findAllByProps({ title: '默认权限' })[0]!;
-        expect(claudePermission().props.label).toBe('跟随 Worker（不覆盖设置）');
+        expect(claudePermission().props.label).toBe('使用默认权限');
         expect(claudePermission().props.choices.map((c: any) => c.label)).toEqual([
-            '跟随 Worker（不覆盖设置）',
+            '使用默认权限',
             '显式 Default（不覆盖设置）',
             '自动接受编辑',
             'YOLO（跳过权限询问）',
@@ -371,7 +382,7 @@ describe('DotMachinesAndDispatchPanel', () => {
                 editor: { ...editor, loadConfig: vi.fn().mockResolvedValue(revoked) },
             }));
         });
-        expect(allText(renderer3.root)).toContain('已保存的默认权限「YOLO（跳过权限询问）」当前不在该执行器的生效授权范围内');
+        expect(allText(renderer3.root)).toContain('已保存的默认权限「YOLO（跳过权限询问）」当前不在该 Agent 的生效授权范围内');
         const revokedPicker = renderer3.root.findAllByProps({ title: '默认权限' })[0]!;
         expect(revokedPicker.props.invalid).toBe(true);
         expect(revokedPicker.props.label).toContain('已失效');

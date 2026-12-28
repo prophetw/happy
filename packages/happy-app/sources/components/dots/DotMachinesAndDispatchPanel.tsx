@@ -1,12 +1,13 @@
+import { t } from '@/text';
 import * as React from 'react';
-import { CodexSpeedPicker, speedLabel } from './CodexSpeedPicker';
+import { CodexSpeedPicker } from './CodexSpeedPicker';
 import { ActivityIndicator, Pressable, StyleSheet, Switch, Text, TextInput, View } from 'react-native';
 import { useUnistyles } from 'react-native-unistyles';
 import { randomUUID } from 'expo-crypto';
 import { DirectoryPicker } from '@/components/DirectoryPicker';
 import { PickerSheet, PickerSheetOption } from '@/components/PickerSheet';
 import { DotChoicePicker } from './DotDispatchDefaultsFields';
-import { dotExplicitPermissionLabel, dotInheritPermissionLabel, dotPermissionModeLabel } from './dotPermissionLabels';
+import { dotExplicitPermissionLabel, dotPermissionModeLabel } from './dotPermissionLabels';
 import { dotPanelColors } from './dotPanelColors';
 import { directoryAccess, dotHostReadError } from '@/sync/dotHostRead';
 import type { DotsWorkspaceCommandResult } from '@/sync/dotsWorkspaceCommand';
@@ -105,12 +106,8 @@ function sameShortcuts(a: readonly DotShortcutInput[], b: readonly DotShortcutIn
     ));
 }
 
-function formatDispatchSummary(value: DotDispatchValue | null | undefined, catalog?: DotDispatchMachineItem['rawCatalog']): string {
-    if (!value) return '跟随 Worker';
-    const agentEntry = catalog?.agents.find(a => a.agent === value.agent);
-    const modelText = value.model ? dispatchModelLabel(agentEntry, value.model) : undefined;
-    const permissionText = value.permissionMode ? dotPermissionModeLabel(value.agent, value.permissionMode) : undefined;
-    return [executorLabel(value.agent), modelText, value.effort, speedLabel(value.speed), permissionText].filter(Boolean).join(' / ');
+function effortLabel(value: string) {
+    return value === 'xhigh' ? 'XHigh' : value.charAt(0).toUpperCase() + value.slice(1);
 }
 
 /** Effective permission modes for one machine/executor, narrowed by the Dot's existing scope. */
@@ -155,19 +152,19 @@ function blockerDescription(machine: DotDispatchMachineItem, enabled: boolean): 
         }
         return {
             label: '在线 · 派活受阻（目录隔离拦截）',
-            detail: `该机器${reasons.length ? `（${reasons.join('、')}）` : ''}处于目录限制/撤销状态，当前执行器不支持目录隔离，已被服务端拒绝派活。`,
+            detail: `该机器${reasons.length ? `（${reasons.join('、')}）` : ''}处于目录限制/撤销状态，当前 Agent 不支持目录隔离，已被服务端拒绝派活。`,
         };
     }
     if (machine.controlBlocker === 'WORKER_HOST_READ_UPGRADE_REQUIRED') {
         return {
-            label: '在线 · 需升级 Worker',
+            label: '在线 · 需升级机器端软件',
             detail: '请升级目标机器的 happy-automation-worker 后重试。',
         };
     }
     if (machine.controlBlocker === 'DOT_PROJECT_METHODS_UNAVAILABLE') {
         return {
             label: '在线 · 接单权限未就绪',
-            detail: '请核对目标 Worker 的接单方法与授权设置。',
+            detail: '请核对目标机器的接单方法与授权设置。',
         };
     }
     if (!enabled) {
@@ -646,7 +643,18 @@ export function DotMachinesAndDispatchPanel({
                             ...permissionInfo.modes,
                             ...(permissionInfo.defaultMode ? [permissionInfo.defaultMode] : []),
                         ])];
-                        const inheritPermissionLabel = dotInheritPermissionLabel(selectedAgentEntry?.agent, permissionInfo.defaultMode);
+                        const inheritPermissionLabel = t('workspaces.usePermission');
+                        const defaultAgent = machine.rawCatalog?.defaultAgent;
+                        const displayedAgent = machineDefault?.agent ?? defaultAgent;
+                        const matchesAgent = selectedAgentEntry && selectedAgentEntry.agent === displayedAgent;
+                        const defaultModel = matchesAgent && dispatchModelLabel(selectedAgentEntry, selectedAgentEntry.defaultModel);
+                        const defaultEffort = matchesAgent && reasoning.defaultEffort;
+                        const effort = machineDefault?.effort || defaultEffort;
+                        const summary = [
+                            displayedAgent && executorLabel(displayedAgent),
+                            machineDefault?.model && dispatchModelLabel(matchesAgent ? selectedAgentEntry : undefined, machineDefault.model),
+                            effort && effortLabel(effort),
+                        ].filter(Boolean).join(' · ') || t('workspaces.unavailableDefault');
                         const savedPermission = machineDefault?.permissionMode;
                         const savedPermissionLabel = savedPermission && selectedAgentEntry
                             ? dotExplicitPermissionLabel(selectedAgentEntry.agent, savedPermission)
@@ -671,9 +679,9 @@ export function DotMachinesAndDispatchPanel({
                                 ]}
                             >
                                 <View style={styles.rowBetween}>
-                                    <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+                                    <View style={{ flexGrow: 1, flexBasis: 160, minWidth: 0, gap: 4 }}>
                                         <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
-                                            <Text style={{ color: colors.text, fontSize: 15, fontWeight: '600' }} numberOfLines={1}>
+                                            <Text style={{ color: colors.text, fontSize: 15, fontWeight: '600', flexShrink: 1 }}>
                                                 {displayName}
                                             </Text>
                                             {machine.isController && (
@@ -710,7 +718,10 @@ export function DotMachinesAndDispatchPanel({
                                 </View>
 
                                 <Text style={muted}>
-                                    默认执行：{formatDispatchSummary(machineDefault, machine.rawCatalog)} · 快捷目录：{machineShortcuts.length} 个
+                                    {t('workspaces.usesDefault')}{summary}
+                                </Text>
+                                <Text style={muted}>
+                                    快捷目录：{machineShortcuts.length} 个
                                     {allowedAgents !== null ? ` · 已勾选 ${allowedAgents.length} 个 Agent` : ''}
                                 </Text>
 
@@ -774,7 +785,7 @@ export function DotMachinesAndDispatchPanel({
                                         <View style={{ gap: 6 }}>
                                             <View style={styles.rowBetween}>
                                                 <Text style={{ color: colors.text, fontSize: 13, fontWeight: '600' }}>
-                                                    本 Dot 可用 Agent（可选）
+                                                    {t('workspaces.availableAgents')}
                                                 </Text>
                                                 {allowedAgents !== null && (
                                                     <Pressable
@@ -784,7 +795,7 @@ export function DotMachinesAndDispatchPanel({
                                                         onPress={() => resetMachineAgents(machine.machineID)}
                                                         style={styles.linkBtn}
                                                     >
-                                                        <Text style={{ color: colors.textLink, fontSize: 12 }}>恢复全部执行器</Text>
+                                                        <Text style={{ color: colors.textLink, fontSize: 12 }}>{t('workspaces.allAgents')}</Text>
                                                     </Pressable>
                                                 )}
                                             </View>
@@ -807,10 +818,9 @@ export function DotMachinesAndDispatchPanel({
                                                     </View>
                                                     <Text style={muted}>
                                                         {allowedAgents === null
-                                                            ? '未限定子集：沿用此机器全部已授权执行器。'
+                                                            ? t('workspaces.allAgentsHint')
                                                             : `仅允许本 Dot 在此机使用：${allowedAgents.length ? allowedAgents.map(executorLabel).join('、') : '无（将无法派活）'}。`}
                                                     </Text>
-                                                    <Text style={muted}>这里只选择可用执行器；已有权限范围由机主授权决定，保存或恢复执行器不会清除现有权限限制。</Text>
                                                 </>
                                             ) : (
                                                 <View style={{ gap: 6 }}>
@@ -836,34 +846,34 @@ export function DotMachinesAndDispatchPanel({
                                         {/* Section B: Per-machine default Agent / Model / Effort */}
                                         <View style={{ gap: 8, paddingTop: 8, borderTopWidth: 1, borderTopColor: colors.divider }}>
                                             <View style={styles.rowBetween}>
-                                                <Text style={{ color: colors.text, fontSize: 13, fontWeight: '600' }}>本机默认派活配置</Text>
+                                                <Text style={{ color: colors.text, fontSize: 13, fontWeight: '600' }}>{t('workspaces.dispatchSettings')}</Text>
                                                 {machineDefault && (
                                                     <Pressable
                                                         testID={`dot-machine-reset-default-${machine.machineID}`}
                                                         accessibilityRole="button"
-                                                        accessibilityLabel={`恢复 ${displayName} 跟随 Worker 默认`}
+                                                        accessibilityLabel={`${displayName} ${t('workspaces.restoreMachine')}`}
                                                         disabled={busy}
                                                         onPress={() => updateMachineDispatch(machine.machineID, null)}
                                                         style={styles.linkBtn}
                                                     >
-                                                        <Text style={{ color: colors.textLink, fontSize: 12 }}>恢复跟随 Worker</Text>
+                                                        <Text style={{ color: colors.textLink, fontSize: 12 }}>{t('workspaces.restoreMachine')}</Text>
                                                     </Pressable>
                                                 )}
                                             </View>
 
                                             {usableAgents.length > 0 && !machine.rawCatalog?.fixedAgent ? (
                                                 <>
-                                                    <Text style={muted}>默认 Agent</Text>
+                                                    <Text style={muted}>{t('workspaces.defaultAgent')}</Text>
                                                     <View style={[styles.field, { borderColor: colors.divider }]}>
                                                         <DotChoicePicker
-                                                            title="默认 Agent"
+                                                            title={t('workspaces.defaultAgent')}
                                                             source={displayName}
                                                             value={machineDefault?.agent ?? ''}
                                                             label={machineDefault?.agent
                                                                 ? executorLabel(machineDefault.agent)
-                                                                : `跟随 Worker（${executorLabel(machine.rawCatalog?.defaultAgent ?? usableAgents[0]!.agent)}）`}
+                                                                : t('workspaces.useAgent')}
                                                             choices={[
-                                                                { key: '', label: `跟随 Worker（${executorLabel(machine.rawCatalog?.defaultAgent ?? usableAgents[0]!.agent)}）` },
+                                                                { key: '', label: t('workspaces.useAgent') },
                                                                 ...usableAgents.map(a => ({ key: a.agent, label: executorLabel(a.agent) })),
                                                             ]}
                                                             disabled={busy || !enabled}
@@ -873,14 +883,17 @@ export function DotMachinesAndDispatchPanel({
                                                             }}
                                                         />
                                                     </View>
+                                                    {!machineDefault && defaultAgent ? (
+                                                        <Text style={muted}>{t('workspaces.currentDefault')}{executorLabel(defaultAgent)}</Text>
+                                                    ) : null}
 
                                                     {selectedAgentEntry && (
                                                         <>
-                                                            <Text style={muted}>默认模型</Text>
+                                                            <Text style={muted}>{t('workspaces.defaultModel')}</Text>
                                                             <Pressable
                                                                 testID={`dot-machine-model-btn-${machine.machineID}`}
                                                                 accessibilityRole="button"
-                                                                accessibilityLabel={`${displayName} 默认模型`}
+                                                                accessibilityLabel={`${displayName} ${t('workspaces.defaultModel')}`}
                                                                 disabled={busy || !enabled || selectedAgentEntry.models.length === 0}
                                                                 onPress={() => {
                                                                     setModelSearch('');
@@ -888,30 +901,32 @@ export function DotMachinesAndDispatchPanel({
                                                                 }}
                                                                 style={[styles.field, styles.pickerRow, { borderColor: colors.divider, opacity: busy || !enabled ? 0.5 : 1 }]}
                                                             >
-                                                                <Text numberOfLines={1} style={[body, { flex: 1 }]}>
+                                                                <Text style={[body, { flex: 1 }]}>
                                                                     {machineDefault?.model
                                                                         ? dispatchModelLabel(selectedAgentEntry, machineDefault.model)
-                                                                        : `跟随执行器默认（${dispatchModelLabel(selectedAgentEntry, selectedAgentEntry.defaultModel)}）`}
+                                                                        : t('workspaces.useModel')}
                                                                 </Text>
                                                                 <Text style={muted}>选择 ▾</Text>
                                                             </Pressable>
+                                                            {!machineDefault?.model && defaultModel ? (
+                                                                <Text style={muted}>{t('workspaces.currentDefault')}{defaultModel}</Text>
+                                                            ) : null}
                                                             {machineDefault?.model && resolveDispatchCatalogModel(selectedAgentEntry, machineDefault.model).status !== 'matched' && (
                                                                 <Text accessibilityRole="alert" style={{ color: colors.textDestructive, fontSize: 12, lineHeight: 18 }}>
-                                                                    已保存的默认模型「{machineDefault.model}」当前不在该机可用目录中（或无法唯一映射），派活会停止并提示修改；请重新选择可用模型或恢复跟随 Worker。
+                                                                    已保存的默认模型「{machineDefault.model}」当前不在该机可用目录中（或无法唯一映射），派活会停止并提示修改；请重新选择可用模型或恢复机器默认设置。
                                                                 </Text>
                                                             )}
 
-                                                            <Text style={muted}>默认推理强度</Text>
+                                                            <Text style={muted}>{t('workspaces.defaultEffort')}</Text>
                                                             <View style={[styles.field, { borderColor: colors.divider }]}>
                                                                 <DotChoicePicker
-                                                                    title="默认推理强度"
+                                                                    title={t('workspaces.defaultEffort')}
                                                                     source={displayName}
                                                                     value={machineDefault?.effort ?? ''}
-                                                                    label={machineDefault?.effort
-                                                                        ?? (reasoning.defaultEffort ? `跟随默认（${reasoning.defaultEffort}）` : reasoning.values.length ? '跟随默认' : '无可选档位')}
+                                                                    label={machineDefault?.effort ? effortLabel(machineDefault.effort) : t('workspaces.useEffort')}
                                                                     choices={[
-                                                                        { key: '', label: reasoning.defaultEffort ? `跟随默认（${reasoning.defaultEffort}）` : '跟随默认' },
-                                                                        ...reasoning.values.map(val => ({ key: val, label: val })),
+                                                                        { key: '', label: t('workspaces.useEffort') },
+                                                                        ...reasoning.values.map(val => ({ key: val, label: effortLabel(val) })),
                                                                     ]}
                                                                     disabled={busy || !enabled || (!reasoning.values.length && !machineDefault?.effort)}
                                                                     onSelect={effortKey => {
@@ -929,6 +944,9 @@ export function DotMachinesAndDispatchPanel({
                                                                     }}
                                                                 />
                                                             </View>
+                                                            {!machineDefault?.effort && defaultEffort ? (
+                                                                <Text style={muted}>{t('workspaces.currentDefault')}{effortLabel(defaultEffort)}</Text>
+                                                            ) : null}
 
                                                             <CodexSpeedPicker title="默认派活速度" disabled={busy || !enabled}
                                                                 supported={dispatchSupportsFast(selectedAgentEntry, machineDefault?.model)}
@@ -973,12 +991,12 @@ export function DotMachinesAndDispatchPanel({
                                                                     style={{ color: colors.textDestructive, fontSize: 12, lineHeight: 18 }}>
                                                                     {!permissionKnown
                                                                         ? `暂无法核对已保存的默认权限「${savedPermissionLabel}」，生效值待机器刷新确认；不会静默改用其他权限。`
-                                                                        : `已保存的默认权限「${savedPermissionLabel}」当前不在该执行器的生效授权范围内（可能已不支持或已撤销）。派活会停止并提示修改，不会静默改用其他权限；请重新选择或恢复跟随 Worker。`}
+                                                                        : `已保存的默认权限「${savedPermissionLabel}」当前不在该 Agent 的生效授权范围内（可能已不支持或已撤销）。派活会停止并提示修改，不会静默改用其他权限；请重新选择或恢复机器默认设置。`}
                                                                 </Text>
                                                             )}
-                                                            <Text style={muted}>
-                                                                “跟随 Worker”继承此机此执行器当前默认；选择具体权限（含显式 Default）只覆盖本 Dot 在此机该执行器的新任务默认，不改 Worker 或其他 Dot。生效值仍受机主授权限制。
-                                                            </Text>
+                                                            {!savedPermission && permissionInfo.defaultMode && (
+                                                                <Text style={muted}>{t('workspaces.currentDefault')}{dotPermissionModeLabel(selectedAgentEntry.agent, permissionInfo.defaultMode)}</Text>
+                                                            )}
                                                         </>
                                                     )}
                                                 </>
@@ -986,7 +1004,7 @@ export function DotMachinesAndDispatchPanel({
                                                 <Text style={muted}>
                                                     {machine.rawCatalog?.fixedAgent
                                                         ? `此机器锁定固定默认值：${executorLabel(machine.rawCatalog.defaultAgent)}。`
-                                                        : `当前默认：${formatDispatchSummary(machineDefault)}（需机器在线且有可用执行器后调整默认配置）。`}
+                                                        : `当前默认：${summary}（需机器在线且有可用 Agent 后调整默认配置）。`}
                                                 </Text>
                                             )}
                                         </View>
@@ -1104,7 +1122,7 @@ export function DotMachinesAndDispatchPanel({
 
             {activeModelMachine && activeSelectedAgent && (
                 <PickerSheet
-                    title={`选择 ${machineLabel(activeModelMachine.machineID, activeModelMachine.name)} 默认模型`}
+                    title={t('workspaces.defaultModel')}
                     visible
                     avoidKeyboard
                     onClose={() => setModelPickerMachine(null)}
@@ -1120,7 +1138,7 @@ export function DotMachinesAndDispatchPanel({
                         style={[styles.searchInput, { borderColor: colors.divider, color: colors.text }]}
                     />
                     <PickerSheetOption
-                        label={`跟随执行器默认（${dispatchModelLabel(activeSelectedAgent, activeSelectedAgent.defaultModel)}）`}
+                        label={t('workspaces.useModel')}
                         selected={activeModelDraft?.model === undefined}
                         onPress={() => {
                             if (activeModelDraft?.agent || activeModelDraft?.effort || activeModelDraft?.permissionMode) {
@@ -1140,6 +1158,7 @@ export function DotMachinesAndDispatchPanel({
                         const label = dispatchModelLabel(activeSelectedAgent, modelId);
                         return (
                             <PickerSheetOption
+                                wrapLabel
                                 key={modelId}
                                 label={label}
                                 description={label !== modelId ? modelId : undefined}
@@ -1174,7 +1193,7 @@ const styles = StyleSheet.create({
     alertBox: { gap: 8, padding: 10, borderRadius: 10, borderWidth: 1 },
     hintBox: { gap: 4, padding: 10, borderRadius: 10 },
     chip: { minHeight: 38, paddingHorizontal: 12, paddingVertical: 6, borderRadius: 10, borderWidth: 1, justifyContent: 'center' },
-    linkBtn: { minHeight: 36, justifyContent: 'center', paddingHorizontal: 4 },
+    linkBtn: { maxWidth: '100%', minHeight: 36, justifyContent: 'center', paddingHorizontal: 4 },
     field: { borderWidth: 1, borderRadius: 10, paddingHorizontal: 12, minWidth: 0 },
     pickerRow: { minHeight: 44, flexDirection: 'row', alignItems: 'center', gap: 8 },
     shortcutRow: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 10, paddingVertical: 8, borderRadius: 8, borderWidth: 1 },
