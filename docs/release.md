@@ -201,6 +201,8 @@ CLI、系统 Worker、Control、Owner、Relay、单机镜像和 TestLoop 宿主�
 
 入口复验交付和回执，在 `$O/accepted.json` 记录验收后立即尝试回收。同请求可用相同证据重试。清理失败单独输出 cleanupSkipped，先核实发布结果，切勿重发。保留 `source-sha`、release.json、manifest.json、日志、证据、回执和冷备。要延长某次保留可在受管输出根放置 `.keep`，在复核前会阻断该链的轮换。不能把资料放进 artifact 或固定目录。
 
+周期维护复查 Web 构建副本时，若 TestLoop 验收已满一小时且请求、源码、首页、回执摘要、封存文件和目录身份都通过复核，可提前回收 Happy 构建目录中的 `artifact`。其他副本沿用各自保留条件。发布请求的 `.keep`、活动引用、文件变化或无法确认的占用都会阻止回收。线上资源、验收证据与 TestLoop 回退资料保留。
+
 | 目标 | 验收后可回收 | 继续保留和恢复 |
 | --- | --- | --- |
 | Web | 发布时调用 TestLoop prepare-web，验收时调用 preview-web 和 accept-web，再核对在服清单，释放 Happy 构建副本 | TestLoop 负责暂存和首页冷备的退役。仍需其发布锁、原回执、前版首页及 gzip、网关资源。rollback 用原清单逐个复核在服文件，恢复原入口。下载区不清理 |
