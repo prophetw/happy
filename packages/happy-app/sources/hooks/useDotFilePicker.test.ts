@@ -90,5 +90,17 @@ describe('useDotFilePicker (native multi-select)', () => {
         hook.remove(firstId);
         expect(mocks.state).toHaveLength(1);
         expect(mocks.state[0].name).toBe('日志.log');
+
+        // Referencing an already-uploaded Dot file skips re-upload and deduplicates by ref.
+        const existingRef = 'happy-file:s/11111111-2222-3333-4444-555555555555';
+        expect(hook.addExisting!({ ref: existingRef, name: 'spec.md', size: 512, mimeType: 'text/markdown' })).toBe(true);
+        expect(hook.addExisting!({ ref: existingRef, name: 'spec.md', size: 512, mimeType: 'text/markdown' })).toBe(true);
+        expect(mocks.state).toHaveLength(2);
+        expect(mocks.state[1]).toMatchObject({
+            name: 'spec.md',
+            ref: existingRef,
+            status: 'uploaded',
+            progress: 1,
+        });
     });
 });

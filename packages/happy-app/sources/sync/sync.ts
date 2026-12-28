@@ -74,8 +74,8 @@ import { UserProfile } from './friendTypes';
 import { resolveControlHandoffDirection } from './controlHandoff';
 import { resolveMessageDeliveryMeta, resolveMessageModeMeta, UnsupportedPermissionModeError } from './messageMeta';
 import type { AttachmentPreview, UploadedAttachment } from './attachmentTypes';
-import { requestAttachmentUpload, uploadEncryptedBlob } from './apiAttachments';
-import { encryptBlob } from '@/encryption/blob';
+import { downloadEncryptedAttachment, requestAttachmentUpload, uploadEncryptedBlob } from './apiAttachments';
+import { decryptBlob, encryptBlob } from '@/encryption/blob';
 import { readFileBytes } from '@/utils/readFileBytes';
 import { Modal } from '@/modal';
 import { t } from '@/text';
@@ -1100,6 +1100,54 @@ class Sync {
         );
         check();
         return `happy-file:${sessionId}/${id}`;
+    }
+
+    /** Download and decrypt a Dot attachment (`happy-file:<session>/<uuid>`) using the account's machine keys. */
+    async downloadDotFile(
+        sessionId: string,
+        ref: string,
+    ): Promise<{ name: string; bytes: Uint8Array }> {
+        const match = /^happy-file:([A-Za-z0-9_-]{1,200})\/([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})$/.exec(ref.trim());
+        if (!match) throw new Error('Invalid Dot file reference');
+        const [, sourceSessionId, fileId] = match;
+        const credentials = this.credentials;
+        const dot = readTestloopDotsMetadata(storage.getState().sessions[sessionId]?.metadata);
+        if (!credentials || dot?.kind !== 'dot') throw new Error('Invalid Dot session');
+        const storageRef = `sessions/${sourceSessionId}/attachments/${fileId}.enc`;
+        const blob = await downloadEncryptedAttachment(credentials, sourceSessionId, storageRef);
+        const count = blob[1];
+        if (blob[0] !== 1 || !count || count > 32 || blob.length < 2 + 72 * count + 43) {
+            throw new Error('Invalid Dot file envelope');
+        }
+        const tryDecryptWithKnownMachines = async (): Promise<Uint8Array | null> => {
+            const machineIds = Object.keys(storage.getState().machines);
+            for (const machineId of machineIds) {
+                const machineKey = this.encryption.getMachineDataKey(machineId);
+                if (!machineKey) continue;
+                const wrappingKey = await deriveKey(machineKey, 'Happy Dot File', [dot.workspaceId, dot.dotId, sourceSessionId, fileId]);
+                for (let i = 0; i < count; i++) {
+                    const slot = blob.subarray(2 + i * 72, 2 + (i + 1) * 72);
+                    const fileKey = decryptBlob(slot, wrappingKey);
+                    if (fileKey && fileKey.length === 32) {
+                        return decryptBlob(blob.subarray(2 + count * 72), fileKey);
+                    }
+                }
+            }
+            return null;
+        };
+        let plain = await tryDecryptWithKnownMachines();
+        if (!plain) {
+            await this.fetchMachines();
+            plain = await tryDecryptWithKnownMachines();
+        }
+        if (!plain || plain.length < 3) throw new Error('Dot file decryption failed');
+        const nameLength = plain[0] * 256 + plain[1];
+        if (!nameLength || nameLength > 400 || nameLength + 2 > plain.length) {
+            throw new Error('Invalid Dot file name');
+        }
+        const name = new TextDecoder('utf-8', { fatal: true }).decode(plain.subarray(2, 2 + nameLength));
+        if (/[\\/\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name)) throw new Error('Invalid Dot file name');
+        return { name, bytes: plain.slice(2 + nameLength) };
     }
 
     /** A visible row alone is not enough to place a message safely. */

@@ -1091,7 +1091,7 @@ it('gates clone entries behind cloneDotEditor=1, supports dual entries, switches
     expect(summaryText).toContain('派活策略');
     expect(summaryText).toContain('MCP 与项目授权');
     expect(summaryText).toContain('Dot 级长期记忆');
-    expect(summaryText).toContain('TODO、聊天记录、历史任务、临时只读授权');
+    expect(summaryText).toContain('随记、文件、聊天记录、历史任务、临时只读授权');
     expect(summaryText).toContain('AGY（Antigravity）主对话暂不可用');
     await press(button(renderer, '关闭复制表单'));
     expect(management(renderer).props.visible).toBe(false);

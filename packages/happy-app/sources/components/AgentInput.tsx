@@ -146,6 +146,7 @@ interface AgentInputProps {
     /** Image attachments waiting to be sent. */
     selectedImages?: AttachmentPreview[];
     onPickFile?: () => void;
+    onPickExistingFile?: () => void;
     fileName?: string;
     selectedFiles?: SelectedDotFile[];
     onRemoveFile?: (id?: string) => void;
@@ -1712,6 +1713,17 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
         </button>
     );
 
+    const existingFileButton = Platform.OS === 'web' && props.onPickExistingFile && (
+        <button type="button" title="选择本 Dot 已有文件" aria-label="选择本 Dot 已有文件"
+            disabled={props.isSending} onClick={props.onPickExistingFile}
+            style={{ background: 'transparent', border: 0, padding: 0, width: 32, height: 32,
+                display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0,
+                cursor: props.isSending ? 'wait' : 'pointer' }}>
+            <Ionicons name="folder-open-outline" size={16}
+                color={theme.colors.button.secondary.tint} />
+        </button>
+    );
+
     const desktopActionControls = (
         <View style={styles.actionButtonsContainer}>
             <View style={{ flexDirection: 'column', flex: 1, gap: 2 }}>
@@ -1849,6 +1861,7 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                             </Pressable>
                         )}
                         {fileButton}
+                        {existingFileButton}
                     </View>}
 
                     {separateModelMenu && modelButton}
@@ -2240,7 +2253,7 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                                     : failed
                                         ? (file.error || '上传失败')
                                         : uploaded
-                                            ? '已上传'
+                                            ? (!file.file && !file.uri ? '已引用（无需重传）' : '已上传')
                                             : null;
                                 return (
                                     <View

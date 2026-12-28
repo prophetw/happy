@@ -196,5 +196,5 @@ export async function readLocalDotModel(): Promise<LocalDotModelInfo | null> {
 export function personalAssistant(workspaceId: string) {
     return { schemaVersion: 1 as const, action: 'create' as const,
         requestId: ((parseInt(workspaceId[0], 16) ^ 8).toString(16) + workspaceId.slice(1)),
-        name: '个人助手', instruction: '负责对话、记忆和待办。用户明确要求派活时交给本机 Worker，跟踪回执并如实汇报。' };
+        name: '个人助手', instruction: '负责对话、随记、文件、记忆与工作跟进。用户明确要求派活时交给本机 Worker，跟踪回执并如实汇报。' };
 }

@@ -53,6 +53,8 @@ export type UseImagePickerOptions = {
     persistKey?: string | null;
     /** Optional document picker callback shown as "Choose File" in the mobile attachment sheet. */
     onPickDocuments?: () => void;
+    /** Optional existing Dot file picker callback shown in the mobile attachment sheet. */
+    onPickExistingFiles?: () => void;
 };
 
 /** Splits `data:image/png;base64,AAAA` into its type and its bytes. */
@@ -181,6 +183,8 @@ export function useImagePicker(options: UseImagePickerOptions = {}): UseImagePic
     const selectedCountRef = useRef(0);
     const onPickDocumentsRef = useRef<(() => void) | undefined>(options.onPickDocuments);
     onPickDocumentsRef.current = options.onPickDocuments;
+    const onPickExistingFilesRef = useRef<(() => void) | undefined>(options.onPickExistingFiles);
+    onPickExistingFilesRef.current = options.onPickExistingFiles;
     const persistKeyRef = useRef<string | null>(persistKey);
     persistKeyRef.current = persistKey;
     useEffect(() => {
@@ -437,6 +441,9 @@ export function useImagePicker(options: UseImagePickerOptions = {}): UseImagePic
             { text: t('imageUpload.chooseFromLibrary'), onPress: () => { void pickImages(); } },
             ...(onPickDocumentsRef.current
                 ? [{ text: t('imageUpload.chooseFile'), onPress: () => { onPickDocumentsRef.current?.(); } }]
+                : []),
+            ...(onPickExistingFilesRef.current
+                ? [{ text: '选择本 Dot 已有文件', onPress: () => { onPickExistingFilesRef.current?.(); } }]
                 : []),
             { text: t('common.cancel'), style: 'cancel' },
         ]);

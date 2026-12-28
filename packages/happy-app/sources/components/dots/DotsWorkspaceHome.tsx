@@ -75,7 +75,7 @@ function DotCloneSummaryCard({ sourceName }: { sourceName: string }) {
             </View>
         </View>
         <Text style={{ color: theme.colors.textSecondary, fontSize: 12, lineHeight: 18 }}>
-            不复制：TODO、聊天记录、历史任务、临时只读授权
+            不复制：随记、文件、聊天记录、历史任务、临时只读授权
         </Text>
     </View>;
 }

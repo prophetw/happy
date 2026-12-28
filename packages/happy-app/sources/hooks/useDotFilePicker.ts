@@ -189,6 +189,33 @@ export function useDotFilePicker(scope: string | null, options: UseDotFilePicker
         })();
     }, [scope, addValidated]);
 
+    const addExisting = useCallback((existing: { ref: string; name: string; size: number; mimeType?: string }) => {
+        if (!scope) return false;
+        const current = filesRef.current;
+        if (current.some(item => item.ref === existing.ref)) return true;
+        if (current.length >= maxCountRef.current) {
+            reportRejectedFiles(
+                [`「${existing.name}」超过单条消息 ${maxCountRef.current} 个文件上限`],
+                maxBytesRef.current,
+                maxCountRef.current,
+            );
+            return false;
+        }
+        const entry: SelectedDotFile = {
+            id: makeFileId(),
+            name: safeFileName(existing.name),
+            size: existing.size,
+            mimeType: existing.mimeType || 'application/octet-stream',
+            ref: existing.ref,
+            status: 'uploaded',
+            progress: 1,
+        };
+        const next = [...current, entry];
+        filesRef.current = next;
+        setFiles(next);
+        return true;
+    }, [scope]);
+
     const update = useCallback((id: string, patch: Partial<SelectedDotFile>) => {
         const next = filesRef.current.map((item) => item.id === id ? { ...item, ...patch } : item);
         filesRef.current = next;
@@ -217,6 +244,7 @@ export function useDotFilePicker(scope: string | null, options: UseDotFilePicker
         files,
         selected: files[0],
         pick: scope ? pick : undefined,
+        addExisting: scope ? addExisting : undefined,
         remove,
         update,
         clear,

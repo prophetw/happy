@@ -38,19 +38,23 @@ import { dotPermissionModeLabel } from './dotPermissionLabels';
 import type { DotDispatchOverride } from '@slopus/happy-wire';
 import type { DotDispatchConfig } from '@/sync/dotsWorkspaceRead';
 import { DotPlanPanel } from './DotPlanPanel';
-import { DotTodoPanel } from './DotTodoPanel';
+import { DotFilesPanel } from './DotFilesPanel';
+import { DotNoteSaveContext } from './DotNoteSaveContext';
 import { DotObservationPanel } from './DotObservationPanel';
 import { dotPanelColors, dotPanelRowAccent } from './dotPanelColors';
 import { DotMemoryToolHint } from './DotMemoryToolHint';
 import { DotRecoveryNotice } from './DotRecoveryNotice';
 import { ToolCallRendererContext, type ToolCallRenderer } from '@/components/tools/ToolCallRendererContext';
 import { dotMemoryHint, type DotMemoryTarget } from '@/utils/dotMemoryTool';
+import { writeDotPlan } from '@/sync/dotPlans';
+import { extractChatDotFiles, listDotFiles, registerDotFile, type DotDeliveryFile, type DotFileEntry } from '@/sync/dotFiles';
+import { formatAttachmentSize } from '@/utils/dotFile';
 
 type DotMetadata = Extract<TestloopDotsMetadata, { kind: 'dot' }>;
-type SideTab = 'work' | 'plan' | 'todo' | 'memory' | 'activity' | 'about';
+type SideTab = 'work' | 'note' | 'files' | 'memory' | 'activity' | 'about';
 type Tab = 'chat' | SideTab;
 const SIDE_WIDTH = 320;
-const tabLabels = { chat: '对话', work: '工作', plan: '方案', todo: '待办', memory: '记忆', activity: '活动', about: '本 Dot' };
+const tabLabels = { chat: '对话', work: '工作', note: '随记', files: '文件', memory: '记忆', activity: '活动', about: '本 Dot' };
 const finishedWork = new Set(['completed', 'succeeded', 'failed', 'canceled', 'cancelled', 'unscheduled']);
 const workNeedingAttention = new Set(['blocked', 'paused', 'awaiting_user', 'awaiting_approval']);
 const workInProgress = new Set(['preparing', 'creating', 'running', 'executing', 'reviewing', 'repairing', 'canceling']);
@@ -108,6 +112,12 @@ export type DotComposerDispatchBridge = {
     onClearDispatchOverride: () => void;
 };
 
+export type DotComposerFilesBridge = {
+    attachFileRequest: { id: string; file: { ref: string; name: string; size: number; mimeType: string } } | null;
+    onPickExistingFile?: () => void;
+    onDotFileUploaded?: (file: { ref: string; name: string; size: number; mimeType: string }) => void;
+};
+
 /** Keep Happy's real conversation mounted while its host-backed work/memory panel changes. */
 export function DotSessionContent({ session, metadata, active, children, search, renderWebHeader, desktopTools, topInset = 0, retired = false, simple = false }: {
     renderWebHeader?: (column?: { visible: boolean; toggle: () => void }) => React.ReactNode;
@@ -116,7 +126,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
     simple?: boolean;
     session: Pick<Session, 'id' | 'presence'> & Partial<Pick<Session, 'metadata'>>;
     metadata: DotMetadata; active: boolean; retired?: boolean;
-    children: (request: { id: string; text: string } | null, dotDispatch?: DotComposerDispatchBridge) => React.ReactNode; topInset?: number;
+    children: (request: { id: string; text: string } | null, dotDispatch?: DotComposerDispatchBridge, dotFiles?: DotComposerFilesBridge) => React.ReactNode; topInset?: number;
 }) {
     const { theme } = useUnistyles();
     const { credentials, isAuthenticated } = useAuth(), server = getServerUrl();
@@ -154,6 +164,14 @@ export function DotSessionContent({ session, metadata, active, children, search,
     const [notice, setNotice] = React.useState<string | null>(null);
     const [clearConfirming, setClearConfirming] = React.useState(false);
     const [composeRequest, setComposeRequest] = React.useState<{ id: string; text: string } | null>(null);
+    const [attachFileRequest, setAttachFileRequest] = React.useState<{ id: string; file: { ref: string; name: string; size: number; mimeType: string } } | null>(null);
+    const [noteRefreshKey, setNoteRefreshKey] = React.useState(0);
+    const [filesRefreshKey, setFilesRefreshKey] = React.useState(0);
+    const [filePickerOpen, setFilePickerOpen] = React.useState(false);
+    const [filePickerLoading, setFilePickerLoading] = React.useState(false);
+    const [filePickerItems, setFilePickerItems] = React.useState<DotFileEntry[]>([]);
+    const [filePickerDeliveries, setFilePickerDeliveries] = React.useState<DotDeliveryFile[]>([]);
+    const [filePickerError, setFilePickerError] = React.useState('');
     const [oncePermission, setOncePermission] = React.useState<string>();
     const [dispatchOverride, setDispatchOverride] = React.useState<DotDispatchOverride | null>(null);
     const [dispatchConfig, setDispatchConfig] = React.useState<DotDispatchConfig | null>(null);
@@ -487,7 +505,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
         </Modal>;
     };
     const panelTab = wide ? sideTab : tab;
-    const sideTabs: SideTab[] = ['work', 'plan', 'todo', 'memory', 'about'];
+    const sideTabs: SideTab[] = ['work', 'note', 'files', 'memory', 'about'];
     const selectTab = (item: Tab) => {
         if (wide && item !== 'chat') setSideTab(item);
         else setTab(item);
@@ -511,40 +529,82 @@ export function DotSessionContent({ session, metadata, active, children, search,
             }} />
     </>;
     const workSelected = panelTab === 'work';
-    const todoSelected = panelTab === 'todo';
+    const filesSelected = panelTab === 'files';
     const encryption = sync.encryption;
-    const todoScope = React.useMemo(() => encryption ? {
+    const dotRecordScope = React.useMemo(() => encryption ? {
         serverUrl: server, sessionId: metadata.workspaceSessionId, workspaceId: metadata.workspaceId,
         dotId: metadata.dotId, dotSessionId: session.id, encryption,
     } : null, [encryption, server, metadata.workspaceSessionId, metadata.workspaceId, metadata.dotId, session.id]);
-    const planSelected = panelTab === 'plan';
-    const planPanel = own && !retired && isAuthenticated && credentials?.token && todoScope
-        ? <DotPlanPanel key={JSON.stringify([server, todoScope.encryption.anonID, metadata.workspaceSessionId, metadata.dotId, session.id])}
-            scope={todoScope} visible={active && (!wide || expanded) && !toolOpen} />
-        : <Text style={muted}>{data.ready ? '当前会话无法查看此 Dot 的方案。' : '正在读取方案…'}</Text>;
-    const todoPanel = own && !retired && isAuthenticated && credentials?.token && todoScope
-        ? active && (desktop || !wide || expanded) && <DotTodoPanel
-            key={JSON.stringify([server, todoScope.encryption.anonID, metadata.workspaceSessionId, metadata.dotId, session.id])}
-            scope={todoScope}
-            openSource={id => {
-                if (id === session.id) {
-                    if (wide) setExpanded(false);
-                    else setTab('chat');
-                    return;
-                }
-                const operation = navigation.begin();
-                if (!operation) return;
-                void operation.afterReady(() => sync.ensureSessionReady(id), () => {
-                    if (!storage.getState().sessions[id]) throw new Error('todo_source_unavailable');
-                    navigate(id);
-                }).catch(() => { if (operation.isCurrent()) setNotice('当前账号或服务器无法打开这条待办的来源会话。'); });
-            }}
-            continueTodo={item => {
-                toConversation('请先读取本 Dot 的待办 ' + item.id + '，查找原会话或工作项的上下文，再继续做这条。');
-                if (wide) setExpanded(false);
-            }} />
-        : <Text accessibilityLiveRegion="polite" style={muted}>{data.error || retired
-            ? '暂时无法读取此 Dot 的待办。' : data.ready ? '当前会话无法查看此 Dot 的待办。' : '正在读取待办…'}</Text>;
+    const noteSelected = panelTab === 'note';
+    const attachExistingFile = React.useCallback((file: { ref: string; name: string; size: number; mimeType: string }) => {
+        search?.close();
+        setAttachFileRequest({ id: `${session.id}:${Date.now()}:${Math.random().toString(36).slice(2, 6)}`, file });
+        setTab('chat');
+        setFilePickerOpen(false);
+        setNotice(`已引用「${file.name}」到输入框（无需重传）。`);
+    }, [search, session.id]);
+    const quoteDeliveryToChat = React.useCallback((delivery: DotDeliveryFile) => {
+        toConversation(`请参考本 Dot 交付文件「${delivery.name}」（路径：${delivery.path}，来源工作项：${delivery.taskTitle} / ${delivery.taskId}）：\n`);
+        setFilePickerOpen(false);
+    }, [toConversation]);
+    const saveMessageToNote = React.useCallback((text: string) => {
+        if (!dotRecordScope || !own || retired) return;
+        const body = text.trim().slice(0, 40000);
+        if (!body) return;
+        void writeDotPlan(dotRecordScope, randomUUID(), { operation: 'create', title: '', body })
+            .then(() => {
+                setNoteRefreshKey(v => v + 1);
+                setNotice('已保存到随记（不自动派活）。');
+            })
+            .catch(() => {
+                setNotice('保存到随记失败，请稍后重试。');
+            });
+    }, [dotRecordScope, own, retired]);
+    const onDotFileUploaded = React.useCallback((file: { ref: string; name: string; size: number; mimeType: string }) => {
+        if (!dotRecordScope || !own || retired) return;
+        void registerDotFile(dotRecordScope, {
+            ref: file.ref,
+            name: file.name,
+            size: file.size,
+            mimeType: file.mimeType,
+            source: 'chat',
+            sourceSessionId: session.id,
+        }).then(() => {
+            setFilesRefreshKey(v => v + 1);
+        }).catch(() => {});
+    }, [dotRecordScope, own, retired, session.id]);
+    const openExistingFilePicker = React.useCallback(() => {
+        if (!dotRecordScope || !own || retired) return;
+        setFilePickerOpen(true);
+        setFilePickerLoading(true);
+        setFilePickerError('');
+        void listDotFiles(dotRecordScope).then(res => {
+            const knownRefs = new Set(res.items.map(i => i.ref));
+            const chatExtra = extractChatDotFiles(storage.getState().sessionMessages[session.id]?.messages, session.id)
+                .filter(i => !knownRefs.has(i.ref));
+            setFilePickerItems([...res.items, ...chatExtra]);
+            setFilePickerDeliveries(res.deliveries ?? []);
+        }).catch(() => {
+            const chatExtra = extractChatDotFiles(storage.getState().sessionMessages[session.id]?.messages, session.id);
+            setFilePickerItems(chatExtra);
+            setFilePickerDeliveries([]);
+            if (!chatExtra.length) setFilePickerError('暂时无法读取当前 Dot 文件，请稍后重试。');
+        }).finally(() => setFilePickerLoading(false));
+    }, [dotRecordScope, own, retired, session.id]);
+    const notePanel = own && !retired && isAuthenticated && credentials?.token && dotRecordScope
+        ? <DotPlanPanel key={JSON.stringify([server, dotRecordScope.encryption.anonID, metadata.workspaceSessionId, metadata.dotId, session.id])}
+            scope={dotRecordScope} visible={active && (!wide || expanded) && !toolOpen} refreshKey={noteRefreshKey}
+            onQuoteToChat={text => { toConversation(text); if (wide) setExpanded(false); }} />
+        : <Text style={muted}>{data.ready ? '当前会话无法查看此 Dot 的随记。' : '正在读取随记…'}</Text>;
+    const filesPanel = own && !retired && isAuthenticated && credentials?.token && dotRecordScope
+        ? <DotFilesPanel key={JSON.stringify([server, dotRecordScope.encryption.anonID, metadata.workspaceSessionId, metadata.dotId, session.id])}
+            scope={dotRecordScope} sessionId={session.id} visible={active && (!wide || expanded) && !toolOpen}
+            refreshKey={filesRefreshKey}
+            onAttachExisting={attachExistingFile}
+            onQuoteDelivery={quoteDeliveryToChat}
+            onOpenFilePreview={openTaskRoute}
+            onFilesChanged={() => setFilesRefreshKey(v => v + 1)} />
+        : <Text style={muted}>{data.ready ? '当前会话无法查看此 Dot 的文件。' : '正在读取文件…'}</Text>;
     const aboutSelected = panelTab === 'about';
     const canEditDotInAbout = active && !retired && isAuthenticated && credentials?.token && snapshot?.instructionEditor
         && (snapshot.truncated !== true || snapshot.workbench?.detail?.dotId === profileDot?.id);
@@ -941,8 +1001,8 @@ export function DotSessionContent({ session, metadata, active, children, search,
             {compactPanel && showTools && <View style={{ width: '100%', flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>{tools}</View>}
         </View>}
         <ScrollView key={workSelected && workView ? JSON.stringify([panelTab, historyPage?.offset, filter?.section, filter?.query])
-            : compactPanel || aboutSelected ? panelTab : 'panel'} keyboardShouldPersistTaps={planSelected || todoSelected || aboutSelected ? 'handled' : undefined} contentContainerStyle={{ padding: compactPanel ? 12 : 16, gap: compactPanel ? 10 : 14 }}>
-            {!aboutSelected && !todoSelected && !planSelected && <>
+            : compactPanel || aboutSelected ? panelTab : 'panel'} keyboardShouldPersistTaps={noteSelected || filesSelected || aboutSelected ? 'handled' : undefined} contentContainerStyle={{ padding: compactPanel ? 12 : 16, gap: compactPanel ? 10 : 14 }}>
+            {!aboutSelected && !filesSelected && !noteSelected && <>
                 {data.refreshing && (!compactPanel || workSelected && detail) && <Text accessibilityLiveRegion="polite" style={muted}>{compactPanel ? '正在刷新工作…' : '正在刷新工作与记忆…'}</Text>}
                 {pending && <Text accessibilityLiveRegion="polite" style={body}>{pending.message}</Text>}
                 {workError && <Text accessibilityRole="alert" style={body}>{workError}</Text>}
@@ -960,7 +1020,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
                     }, pending.checking)}
                 </View>}
             </>}
-            {aboutSelected ? aboutPanel : planSelected ? planPanel : todoSelected ? todoPanel : compactPanel && panelTab === 'activity' ? <>
+            {aboutSelected ? aboutPanel : noteSelected ? notePanel : filesSelected ? filesPanel : compactPanel && panelTab === 'activity' ? <>
                 <Text accessibilityRole="header" style={heading}>{tabLabels.activity}</Text>
                 {own ? observationPanel('activity') : !workError && <Text accessibilityLiveRegion="polite" style={muted}>正在读取此 Dot 的活动…</Text>}
             </> : !workSelected ? (!compactPanel || own ? observationPanel('memory') : !workError && <Text style={muted}>正在读取此 Dot 的记忆…</Text>) : workView ? workHome : compactPanel || page ? <>
@@ -1048,6 +1108,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
             <View testID="dot-conversation" style={{ flex: 1, display: wide || tab === 'chat' ? 'flex' : 'none', minWidth: 0 }}>
                 <DotRecoveryNotice key={session.id} workspaceId={metadata.workspaceId} dotId={metadata.dotId} sessionId={session.id} online={session.presence === 'online'} />
                 <ChatContentWidthContext.Provider value={contentWidth}>
+                    <DotNoteSaveContext.Provider value={own && !retired && dotRecordScope ? saveMessageToNote : null}>
                     <ToolCallRendererContext.Provider value={renderDotMemoryTool}>
                         {children(composeRequest, !retired && loadDispatchConfig && !dispatchConfigUnsupported ? {
                             dispatchBar: <DotComposerDispatchBar
@@ -1068,8 +1129,13 @@ export function DotSessionContent({ session, metadata, active, children, search,
                             dispatchOverride,
                             oncePermission,
                             onClearDispatchOverride: () => { setDispatchOverride(null); setOncePermission(undefined); },
+                        } : undefined, !retired && own && dotRecordScope ? {
+                            attachFileRequest,
+                            onPickExistingFile: openExistingFilePicker,
+                            onDotFileUploaded,
                         } : undefined)}
                     </ToolCallRendererContext.Provider>
+                    </DotNoteSaveContext.Provider>
                 </ChatContentWidthContext.Provider>
                 {toolOpen && desktopTools.overlay}
             </View>
@@ -1081,6 +1147,44 @@ export function DotSessionContent({ session, metadata, active, children, search,
         </View>
         </View>
         {renderWebHeader?.(desktop ? { visible: columnVisible, toggle: toggleColumn } : undefined)}
+        {filePickerOpen && active && own && sheet('选择本 Dot 已有文件', () => setFilePickerOpen(false), <View testID="dot-existing-file-picker" style={{ gap: 10 }}>
+            <Text style={muted}>点击文件直接引用到对话输入框，派活时执行器自动取回原件，无需重新上传。</Text>
+            {filePickerLoading && <ActivityIndicator />}
+            {!!filePickerError && <Text accessibilityRole="alert" style={muted}>{filePickerError}</Text>}
+            {!filePickerLoading && filePickerItems.length === 0 && filePickerDeliveries.length === 0 && (
+                <View style={{ gap: 8 }}>
+                    <Text style={muted}>当前 Dot 还没有可引用的已有文件。</Text>
+                    {action('前往「文件」上传', () => {
+                        setFilePickerOpen(false);
+                        selectTab('files');
+                        if (wide) setExpanded(true);
+                    })}
+                </View>
+            )}
+            {filePickerItems.map(file => (
+                <Pressable key={file.ref} accessibilityRole="button" accessibilityLabel={`选择已有文件：${file.name}`}
+                    onPress={() => attachExistingFile({ ref: file.ref, name: file.name, size: file.size, mimeType: file.mimeType })}
+                    style={{ padding: 12, borderRadius: 10, borderWidth: 1, borderColor: colors.divider, backgroundColor: colors.surfaceHigh, gap: 2 }}>
+                    <Text style={[body, { fontWeight: '600' }]} numberOfLines={1}>{file.name}</Text>
+                    <Text style={muted}>
+                        {file.source === 'chat' ? '对话附件' : '已上传'}
+                        {file.size > 0 ? ` · ${formatAttachmentSize(file.size)}` : ''}
+                        {' · 无需重传'}
+                    </Text>
+                </Pressable>
+            ))}
+            {filePickerDeliveries.length > 0 && <>
+                <Text style={[muted, { marginTop: 4, fontWeight: '600' }]}>工作交付文件</Text>
+                {filePickerDeliveries.map(delivery => (
+                    <Pressable key={delivery.id} accessibilityRole="button" accessibilityLabel={`选择交付文件：${delivery.name}`}
+                        onPress={() => quoteDeliveryToChat(delivery)}
+                        style={{ padding: 12, borderRadius: 10, borderWidth: 1, borderColor: colors.divider, backgroundColor: colors.surfaceHigh, gap: 2 }}>
+                        <Text style={[body, { fontWeight: '600' }]} numberOfLines={1}>{delivery.name}</Text>
+                        <Text style={muted} numberOfLines={1}>交付 · {delivery.taskTitle} · {delivery.path}</Text>
+                    </Pressable>
+                ))}
+            </>}
+        </View>)}
         {diagnosticMode && active && own && sheet(compactPanel ? '本轮依据' : '诊断详情', () => setDiagnosticMode(null), <>
             {!compactPanel && <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
                 {action('活动记录', () => setDiagnosticMode('activity'))}{action('本轮依据', () => setDiagnosticMode('basis'))}

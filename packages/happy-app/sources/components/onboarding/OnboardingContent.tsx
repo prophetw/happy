@@ -29,7 +29,7 @@ export const WelcomeContent = React.memo(function WelcomeContent({ localDot = fa
                 {localDot ? '在这台电脑上创建 Dot' : t('onboarding.headline')}
             </Text>
             {localDot ? <View style={styles.props}>
-                <Text style={styles.prop}>Dot 负责对话、记忆、待办和跟进结果。</Text>
+                <Text style={styles.prop}>Dot 负责对话、工作、随记、文件与记忆。</Text>
                 <Text style={styles.prop}>本机 Worker 执行你交办的任务。</Text>
                 <Text style={styles.prop}>同一账号可在其他设备查看会话。</Text>
             </View> : <View style={styles.props}>

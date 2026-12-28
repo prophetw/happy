@@ -91,7 +91,7 @@ import { RigActivityBar } from '@/components/RigActivityBar';
 import { AnimatedFade } from '@/components/AnimatedOverlay';
 import { DotsWorkspacePanel, DotWorkspaceHeaderLink, DotWorkColumnToggle } from './DotsWorkspacePanel';
 import { DotExecutionSupplement } from '@/components/dots/DotWorkSupplement';
-import { DotSessionContent } from '@/components/dots/DotSessionContent';
+import { DotSessionContent, type DotComposerFilesBridge } from '@/components/dots/DotSessionContent';
 import type { DotDispatchOverride } from '@slopus/happy-wire';
 import { readTestloopDotsMetadata, type TestloopDotsMetadata } from '@/sync/testloopDots';
 import { isSleepingSession } from '@/sync/sessionArchive';
@@ -695,7 +695,7 @@ export const SessionView = React.memo((props: { id: string; dotExecution?: boole
                             metadata={testloopDots} simple={simple} active={isFocused} retired={Boolean(retiredDot)}
                             topInset={dotOwnsHeader ? safeArea.top + mobileHeaderHeight : contentRunsUnderHeader ? safeArea.top + mobileHeaderHeight + tabStripHeight
                                 + (realtimeStatus !== 'disconnected' ? VOICE_PILL_TOTAL_HEIGHT : 0) : 0}>
-                            {(request, dotDispatch) => session && <SessionViewLoaded
+                            {(request, dotDispatch, dotFiles) => session && <SessionViewLoaded
                                 sessionId={sessionId}
                                 session={session}
                                 active={isFocused}
@@ -705,6 +705,7 @@ export const SessionView = React.memo((props: { id: string; dotExecution?: boole
                                 dotDispatchOverride={dotDispatch?.dispatchOverride}
                                 oncePermission={dotDispatch?.oncePermission}
                                 onClearDotDispatchOverride={dotDispatch?.onClearDispatchOverride}
+                                dotFiles={dotFiles}
                             />}
                         </DotSessionContent> : <SessionViewLoaded
                             key={routeId}
@@ -908,6 +909,7 @@ export function SessionViewLoaded({
     dotDispatchOverride,
     oncePermission,
     onClearDotDispatchOverride,
+    dotFiles,
 }: {
     /** Null until the chat exists. */
     sessionId: string | null;
@@ -935,6 +937,7 @@ export function SessionViewLoaded({
     dotDispatchOverride?: DotDispatchOverride | null;
     oncePermission?: string;
     onClearDotDispatchOverride?: () => void;
+    dotFiles?: DotComposerFilesBridge;
 }) {
     const { theme } = useUnistyles();
     const router = useRouter();
@@ -1077,13 +1080,22 @@ export function SessionViewLoaded({
     const {
         files: selectedFiles,
         pick: pickFile,
+        addExisting: addExistingFile,
         remove: removeFile,
         update: updateFile,
         clear: clearFiles,
     } = useDotFilePicker(fileScope, { isDot: isDotSession });
+    const appliedAttachFileRequest = React.useRef<string | null>(null);
+    React.useEffect(() => {
+        const req = dotFiles?.attachFileRequest;
+        if (!sessionId || !req || appliedAttachFileRequest.current === req.id || !addExistingFile) return;
+        addExistingFile(req.file);
+        appliedAttachFileRequest.current = req.id;
+    }, [sessionId, dotFiles?.attachFileRequest, addExistingFile]);
     const { selectedImages, attachImages, removeImage, clearImages, addImages } = useImagePicker({
         persistKey: sessionId,
         onPickDocuments: pickFile,
+        onPickExistingFiles: dotFiles?.onPickExistingFile,
     });
     React.useEffect(() => {
         // Only a session that exists and says it cannot take pictures clears
@@ -1113,6 +1125,12 @@ export function SessionViewLoaded({
                     onProgress: (progress) => updateFile(fileItem.id, { progress }),
                 });
                 updateFile(fileItem.id, { ref, status: 'uploaded', progress: 1, error: undefined });
+                dotFiles?.onDotFileUploaded?.({
+                    ref,
+                    name: fileItem.name,
+                    size: fileItem.size,
+                    mimeType: fileItem.mimeType || 'application/octet-stream',
+                });
                 return { ref, name: fileItem.name, size: fileItem.size, mimeType: fileItem.mimeType, width: 0, height: 0 };
             }
             const uploaded = await sync.uploadSessionAttachment(sessionId, {
@@ -1131,7 +1149,7 @@ export function SessionViewLoaded({
             updateFile(fileItem.id, { status: 'failed', error: msg });
             throw error;
         }
-    }, [sessionId, isDotSession, updateFile]);
+    }, [sessionId, isDotSession, updateFile, dotFiles?.onDotFileUploaded]);
 
     const handleRetryFile = React.useCallback((id: string) => {
         const target = selectedFiles.find((item) => item.id === id);
@@ -1570,6 +1588,7 @@ export function SessionViewLoaded({
                 isSending={sendingFile}
                 isSendDisabled={sendingFile}
                 onPickFile={pickFile}
+                onPickExistingFile={dotFiles?.onPickExistingFile}
                 selectedFiles={canUseAttachments ? selectedFiles : undefined}
                 onRemoveFile={removeFile}
                 onRetryFile={handleRetryFile}

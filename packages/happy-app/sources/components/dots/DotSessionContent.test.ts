@@ -90,6 +90,9 @@ vi.mock('./DotRecoveryNotice', () => ({ DotRecoveryNotice: () => null }));
 vi.mock('./DotObservationPanel', async () => {
     const module = await import('react'); return { DotObservationPanel: (props: any) => module.createElement('ObservationPanel', props) };
 });
+vi.mock('./DotFilesPanel', async () => {
+    const module = await import('react'); return { DotFilesPanel: (props: any) => module.createElement('DotFilesPanel', props) };
+});
 vi.mock('@/components/markdown/MarkdownView', async () => {
     const { createElement } = await import('react');
     return { MarkdownView: (props: { markdown: string }) => createElement('ReportMarkdown', props) };
@@ -177,7 +180,7 @@ it('shares one desktop column with tools and keeps the chat mounted and sized to
     expect(renderer.root.findByType('Header').findByType('Pressable')).toBe(panelControl(renderer, '收起工作栏'));
     const panel = view('dot-side-panel');
     const tabs = () => panel.findAllByType('View').find((node: any) => node.props.accessibilityRole === 'tablist').findAllByType('Pressable');
-    expect(tabs().map((node: any) => node.findByType('Text').props.children)).toEqual(['工作', '方案', '待办', '记忆', '本 Dot']);
+    expect(tabs().map((node: any) => node.findByType('Text').props.children)).toEqual(['工作', '随记', '文件', '记忆', '本 Dot']);
     expect(panelControl(renderer, '活动')).toBeUndefined();
     await pressControl(renderer, '更多 Dot 操作');
     expect(panelControl(renderer, '活动').props.accessibilityRole).toBe('button');
@@ -237,7 +240,9 @@ it.each(['web', 'ios'])('reads only the bound Dot in the shared detail tab on %s
     const text = () => renderer.root.findAllByType('Text').map((node: any) => node.props.children);
     await pressControl(renderer, '工作');
     expect(text().some((value: unknown) => typeof value === 'string' && value.includes('第一段说明'))).toBe(false);
-    for (const tab of ['对话', '工作', '方案', '待办', '记忆', '本 Dot']) expect(panelControl(renderer, tab)).toBeTruthy();
+    for (const tab of ['对话', '工作', '随记', '文件', '记忆', '本 Dot']) expect(panelControl(renderer, tab)).toBeTruthy();
+    expect(panelControl(renderer, '待办')).toBeUndefined();
+    expect(panelControl(renderer, '方案')).toBeUndefined();
     await pressControl(renderer, '本 Dot');
     expect(text()).toContain('交付助理');
     expect(text()).toContain('账号默认\n  保留缩进');

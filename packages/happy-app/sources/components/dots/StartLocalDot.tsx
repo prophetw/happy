@@ -123,7 +123,7 @@ export function StartLocalDot({ account, token }: { account: string; token: stri
     const [model, setModel] = React.useState('deepseek-flash');
     const [key, setKey] = React.useState('');
     const [dotName, setDotName] = React.useState('个人助手');
-    const [dotInstruction, setDotInstruction] = React.useState('负责对话、记忆和待办。用户明确要求派活时交给本机 Worker，跟踪回执并如实汇报。');
+    const [dotInstruction, setDotInstruction] = React.useState('负责对话、随记、文件、记忆与工作跟进。用户明确要求派活时交给本机 Worker，跟踪回执并如实汇报。');
     const [loginAuthUrl, setLoginAuthUrl] = React.useState('');
     const alive = React.useRef(false);
     const lock = React.useRef(false);

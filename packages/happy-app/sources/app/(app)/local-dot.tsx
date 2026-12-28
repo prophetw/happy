@@ -30,7 +30,7 @@ function Setup({ account, token }: { account: string; token: string }) {
     const [busy, setBusy] = React.useState('');
     const [error, setError] = React.useState('');
     const [name, setName] = React.useState('本机助理');
-    const [instruction, setInstruction] = React.useState('负责整理我的工作和待办，按要求派给本机 Worker 执行，核对结果并向我汇报。');
+    const [instruction, setInstruction] = React.useState('负责整理我的工作、随记和文件，按要求派给本机 Worker 执行，核对结果并向我汇报。');
     const [pending, setPending] = React.useState(false);
     const [showResetConfirm, setShowResetConfirm] = React.useState(false);
     const [enrollConflict, setEnrollConflict] = React.useState(false);

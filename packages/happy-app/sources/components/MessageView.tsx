@@ -25,6 +25,7 @@ import { OutputTokenSpeed } from './usage/OutputTokenSpeed';
 import { toolPreview, type PreviewState, isToolConfirmationCommand, confirmationEchoLabel } from './toolConfirmation';
 import { ToolPreview } from './ToolPreview';
 import { getHostedInputMessageStatus } from '@/sync/hostedInputStatus';
+import { DotNoteSaveContext } from './dots/DotNoteSaveContext';
 
 
 export const MessageView = React.memo((props: {
@@ -298,6 +299,8 @@ function UserTextBlock(props: {
     );
   }
 
+  const saveToNote = React.useContext(DotNoteSaveContext);
+
   return (
     <UserMessageFrame pending={props.message.pending} queuedWhileBusy={props.message.meta?.queuedWhileBusy} createdAt={props.message.createdAt} sendError={props.message.sendError} hostedStatus={hostedStatus?.text} hostedAlert={hostedStatus?.alert} author={props.message.author}>
       {/* Long-press copies the whole message through our own menu rather than the
@@ -307,6 +310,11 @@ function UserTextBlock(props: {
           <MarkdownView externalCopyHandler markdown={parsed.text} onOptionPress={handleOptionPress} sessionId={props.sessionId} />
         </View>
       </LongPressCopyable>
+      {saveToNote && parsed.text.trim().length > 0 ? (
+        <View style={{ alignSelf: 'flex-end', marginTop: 2 }}>
+          <MessageSaveNoteButton text={parsed.text} onSave={saveToNote} />
+        </View>
+      ) : null}
     </UserMessageFrame>
   );
 }
@@ -324,6 +332,7 @@ function AgentTextBlock(props: {
     if (!isToolConfirmationCommand(option.title)) sync.sendMessage(props.sessionId, option.title, { source: 'option' });
   }, [props.sessionId]);
   const { theme } = useUnistyles();
+  const saveToNote = React.useContext(DotNoteSaveContext);
 
   // Hide thinking messages
   if (props.message.isThinking) {
@@ -342,6 +351,9 @@ function AgentTextBlock(props: {
         : <MarkdownView markdown={props.message.text} onOptionPress={handleOptionPress} sessionId={props.sessionId} />}
       <View style={styles.agentFooterRow}>
         <MessageCopyButton text={preview ? (preview.detail ? preview.title + '\n' + preview.detail : preview.title) : props.message.text} />
+        {saveToNote && !preview && props.message.text.trim().length > 0 ? (
+          <MessageSaveNoteButton text={props.message.text} onSave={saveToNote} />
+        ) : null}
         {metaText ? (
           <View style={styles.agentMetaRow}>
             {durationText ? (
@@ -400,6 +412,44 @@ function MessageCopyButton(props: { text: string }) {
         size={16}
         color={theme.colors.text}
       />
+    </Pressable>
+  );
+}
+
+function MessageSaveNoteButton(props: { text: string; onSave: (text: string) => void }) {
+  const { theme } = useUnistyles();
+  const [saved, setSaved] = React.useState(false);
+  const timerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  React.useEffect(() => () => {
+    if (timerRef.current) clearTimeout(timerRef.current);
+  }, []);
+
+  const handleSave = React.useCallback(() => {
+    props.onSave(props.text);
+    setSaved(true);
+    if (timerRef.current) clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(() => setSaved(false), 1800);
+  }, [props.text, props.onSave]);
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={saved ? '已保存到随记' : '存随记'}
+      hitSlop={COPY_HIT_SLOP}
+      onPress={handleSave}
+      style={({ pressed }) => [
+        styles.copyAction,
+        { flexDirection: 'row', alignItems: 'center', gap: 3, width: 'auto', paddingHorizontal: 6 },
+        pressed && styles.copyActionPressed,
+      ]}
+    >
+      <Ionicons
+        name={saved ? 'checkmark' : 'bookmark-outline'}
+        size={15}
+        color={theme.colors.textSecondary}
+      />
+      <Text style={{ fontSize: 11, color: theme.colors.textSecondary }}>{saved ? '已存随记' : '存随记'}</Text>
     </Pressable>
   );
 }
