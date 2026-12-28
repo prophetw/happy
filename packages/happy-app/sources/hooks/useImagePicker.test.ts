@@ -338,6 +338,18 @@ describe('useImagePicker pasting', () => {
         ]);
     });
 
+    it('keeps credentials and existing files separate in the iOS attachment menu', async () => {
+        const onPickCredential = vi.fn(), onPickExistingFiles = vi.fn(), onPickDocuments = vi.fn();
+        await useImagePicker({ onPickCredential, onPickExistingFiles, onPickDocuments }).attachImages();
+        const buttons = mocks.alert.mock.calls[0][2] as { text: string; onPress?: () => void }[];
+        buttons.find(b => b.text === '引用凭据')?.onPress?.();
+        expect(onPickCredential).toHaveBeenCalledOnce();
+        expect(onPickDocuments).not.toHaveBeenCalled();
+        expect(onPickExistingFiles).not.toHaveBeenCalled();
+        buttons.find(b => b.text === '选择本 Dot 已有文件')?.onPress?.();
+        expect(onPickExistingFiles).toHaveBeenCalledOnce();
+    });
+
     it('includes Choose File in the mobile sheet when onPickDocuments is provided', async () => {
         const onPickDocuments = vi.fn();
         await useImagePicker({ onPickDocuments }).attachImages();

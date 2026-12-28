@@ -28,6 +28,7 @@ import { useComposerModes } from '@/hooks/useComposerModes';
 import { useDraft } from '@/hooks/useDraft';
 import { useSessionVisibility } from '@/hooks/useSessionVisibility';
 import { useDotFilePicker } from '@/hooks/useDotFilePicker';
+import { credentialIntent } from '@/sync/dotCredentials';
 import { dotFilesMessage } from '@/utils/dotFile';
 import { useImagePicker } from '@/hooks/useImagePicker';
 import { Modal } from '@/modal';
@@ -1096,6 +1097,7 @@ export function SessionViewLoaded({
         persistKey: sessionId,
         onPickDocuments: pickFile,
         onPickExistingFiles: dotFiles?.onPickExistingFile,
+        onPickCredential: dotFiles?.onPickCredential,
     });
     React.useEffect(() => {
         // Only a session that exists and says it cannot take pictures clears
@@ -1248,6 +1250,20 @@ export function SessionViewLoaded({
         if (sendingSessionsRef.current.has(sessionId)) return;
         const liveMessage = composer?.getMessage() ?? '';
         const hasFiles = selectedFiles.length > 0;
+        // Only this explicit composer gesture can dispatch a credential task.
+        // Never forward it to an agent, even when the secure transport is offline.
+        const secureIntent = isDotSession && credentialIntent(liveMessage);
+        if (isDotSession && (secureIntent || /^\s*请?(?:使用|用)\s*凭据|(?:使用|用)\s*凭据[「“]/.test(liveMessage))) {
+            if (!dotFiles || !secureIntent || hasFiles || selectedImages.length || deliveryMode !== 'queue') {
+                Modal.alert('无法安全注入', '请从＋选择凭据，单独发送测试登录或验证 API 指令。');
+                return;
+            }
+            sendingSessionsRef.current.add(sessionId);
+            void dotFiles.sendCredential(liveMessage).then(done => {
+                if (done && currentSessionIdRef.current === sessionId && composer?.getMessage() === liveMessage) composer.clearMessage();
+            }).finally(() => sendingSessionsRef.current.delete(sessionId));
+            return;
+        }
         // Chat-local slash command: list the machine's native agent
         // conversations and mount the chosen one into a fresh Happy session.
         if (!hasFiles && liveMessage.trim() === '/resume' && (flavor === 'claude' || flavor === 'codex')) {
@@ -1337,7 +1353,7 @@ export function SessionViewLoaded({
                 }
             })();
         }
-    }, [sessionId, pendingChatId, selectedImages, removeImage, selectedFiles, clearFiles, uploadSingleFile, isDotSession, pendingCommunications, flavor, dotExecution, dotDispatchOverride, oncePermission, onClearDotDispatchOverride, speed, speedPick, supportsFast]);
+    }, [sessionId, pendingChatId, selectedImages, removeImage, selectedFiles, clearFiles, uploadSingleFile, isDotSession, dotFiles, pendingCommunications, flavor, dotExecution, dotDispatchOverride, oncePermission, onClearDotDispatchOverride, speed, speedPick, supportsFast]);
 
     const [stopEpoch, refreshAfterStop] = React.useReducer(n => n + 1, 0);
     const handleAbort = React.useCallback(() => {
@@ -1589,10 +1605,11 @@ export function SessionViewLoaded({
                 isSendDisabled={sendingFile}
                 onPickFile={pickFile}
                 onPickExistingFile={dotFiles?.onPickExistingFile}
+                onPickCredential={dotFiles?.onPickCredential}
                 selectedFiles={canUseAttachments ? selectedFiles : undefined}
                 onRemoveFile={removeFile}
                 onRetryFile={handleRetryFile}
-                onPickImages={canUseAttachments ? attachImages : undefined}
+                onPickImages={canUseAttachments ? attachImages : Platform.OS !== 'web' ? dotFiles?.onPickCredential : undefined}
                 onRemoveImage={canUseAttachments ? removeImage : undefined}
                 onAddImages={canUseAttachments ? addImages : undefined}
                 autocompletePrefixes={AGENT_INPUT_AUTOCOMPLETE_PREFIXES}

@@ -147,6 +147,7 @@ interface AgentInputProps {
     selectedImages?: AttachmentPreview[];
     onPickFile?: () => void;
     onPickExistingFile?: () => void;
+    onPickCredential?: () => void;
     fileName?: string;
     selectedFiles?: SelectedDotFile[];
     onRemoveFile?: (id?: string) => void;
@@ -1862,6 +1863,12 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                         )}
                         {fileButton}
                         {existingFileButton}
+                        {Platform.OS === 'web' && props.onPickCredential && (
+                            <Pressable accessibilityRole="button" accessibilityLabel="引用凭据" onPress={props.onPickCredential}
+                                disabled={props.isSending} style={{ padding: 6 }}>
+                                <Ionicons name="add" size={20} color={theme.colors.button.secondary.tint} />
+                            </Pressable>
+                        )}
                     </View>}
 
                     {separateModelMenu && modelButton}

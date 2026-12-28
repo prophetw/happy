@@ -38,6 +38,8 @@ import { dotPermissionModeLabel } from './dotPermissionLabels';
 import type { DotDispatchOverride } from '@slopus/happy-wire';
 import type { DotDispatchConfig } from '@/sync/dotsWorkspaceRead';
 import { DotPlanPanel } from './DotPlanPanel';
+import { DotCredentials } from './DotCredentials';
+import { credentialIntent, executeCredential, instruction, listCredentials, type Credential } from '@/sync/dotCredentials';
 import { DotFilesPanel } from './DotFilesPanel';
 import { DotNoteSaveContext } from './DotNoteSaveContext';
 import { DotObservationPanel } from './DotObservationPanel';
@@ -113,6 +115,8 @@ export type DotComposerDispatchBridge = {
 };
 
 export type DotComposerFilesBridge = {
+    onPickCredential: () => void;
+    sendCredential: (message: string) => Promise<boolean>;
     attachFileRequest: { id: string; file: { ref: string; name: string; size: number; mimeType: string } } | null;
     onPickExistingFile?: () => void;
     onDotFileUploaded?: (file: { ref: string; name: string; size: number; mimeType: string }) => void;
@@ -167,6 +171,8 @@ export function DotSessionContent({ session, metadata, active, children, search,
     const [attachFileRequest, setAttachFileRequest] = React.useState<{ id: string; file: { ref: string; name: string; size: number; mimeType: string } } | null>(null);
     const [noteRefreshKey, setNoteRefreshKey] = React.useState(0);
     const [filesRefreshKey, setFilesRefreshKey] = React.useState(0);
+    const [credentialMode, setCredentialMode] = React.useState<'manage' | 'pick' | 'history'>();
+    const chosenCredential = React.useRef<Credential | undefined>(undefined);
     const [filePickerOpen, setFilePickerOpen] = React.useState(false);
     const [filePickerLoading, setFilePickerLoading] = React.useState(false);
     const [filePickerItems, setFilePickerItems] = React.useState<DotFileEntry[]>([]);
@@ -535,6 +541,32 @@ export function DotSessionContent({ session, metadata, active, children, search,
         serverUrl: server, sessionId: metadata.workspaceSessionId, workspaceId: metadata.workspaceId,
         dotId: metadata.dotId, dotSessionId: session.id, encryption,
     } : null, [encryption, server, metadata.workspaceSessionId, metadata.workspaceId, metadata.dotId, session.id]);
+    const sendCredential = async (text: string) => {
+        const intent = credentialIntent(text);
+        if (!intent || !dotRecordScope || !memoryIsCurrent()) {
+            setNotice('暂时无法安全派活，请从＋选择凭据并单独发送。');
+            return false;
+        }
+        try {
+            const selected = chosenCredential.current;
+            const matches = selected && instruction(selected) === text.trim() ? [selected]
+                : (await listCredentials(dotRecordScope)).items.filter(r => r.name === intent.name);
+            if (!memoryIsCurrent()) return false;
+            if (matches.length !== 1 || intent.purpose !== matches[0].purpose) {
+                setNotice(matches.length > 1 ? '存在同名凭据，请清空输入框后从＋选定一条。' : '未找到名称和用途匹配的凭据，请从＋重新选择。');
+                return false;
+            }
+            setNotice('宿主正在执行凭据任务…');
+            const result = await executeCredential(dotRecordScope, matches[0]);
+            chosenCredential.current = undefined;
+            if (memoryIsCurrent()) setNotice('凭据「' + intent.name + '」' + (result.status === 'passed' ? '验证成功' : '未确认成功。仅支持指定接口，未尝试其他方式。')
+                + (result.delivered ? '' : ' 对话回传未确认，可在凭据中查看记录。'));
+            return true;
+        } catch (err) {
+            if (memoryIsCurrent()) setNotice(err instanceof Error ? err.message : '凭据任务未确认，请查看记录。');
+            return false;
+        }
+    };
     const noteSelected = panelTab === 'note';
     const attachExistingFile = React.useCallback((file: { ref: string; name: string; size: number; mimeType: string }) => {
         search?.close();
@@ -681,6 +713,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
         {compactPanel && !simple && action(tabLabels.activity, () => selectTab('activity'))}
         {!compactPanel && workSelected && action('刷新工作项', () => void data.refresh(), data.refreshing, !wide)}
         {!simple && !compactPanel && action('诊断详情', () => setDiagnosticMode('activity'), !data.ready || !own, !wide)}
+        {action('凭据', () => { setShowTools(false); setCredentialMode('manage'); }, !own || retired, !wide)}
         {action(compactPanel ? '管理连接与授权' : '可用连接与项目', () => { setShowTools(false); setManagingConnections(true); }, compactPanel && !own, !wide)}
         {action('清空当前对话', () => { setShowTools(false); void clearConversation(); }, !data.ready || !own || Boolean(pending) || clearConfirming, !wide)}
     </>;
@@ -928,6 +961,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
             {action('刷新工作项', () => void data.refresh(), data.refreshing, true)}
         </View>
         {historyPage ? <>
+            {own && !retired && action('凭据任务记录', () => setCredentialMode('history'))}
             <Text accessibilityRole="header" style={heading}>历史工作 · {workView.historyTotal}</Text>
             {sections.history.length ? sections.history.map(task => workRow(task, 'history')) : <Text style={muted}>暂无历史工作。</Text>}
             <View style={{ flexDirection: 'row', gap: 8, flexWrap: 'wrap' }}>
@@ -1130,6 +1164,8 @@ export function DotSessionContent({ session, metadata, active, children, search,
                             oncePermission,
                             onClearDispatchOverride: () => { setDispatchOverride(null); setOncePermission(undefined); },
                         } : undefined, !retired && own && dotRecordScope ? {
+                            onPickCredential: () => setCredentialMode('pick'),
+                            sendCredential,
                             attachFileRequest,
                             onPickExistingFile: openExistingFilePicker,
                             onDotFileUploaded,
@@ -1147,6 +1183,14 @@ export function DotSessionContent({ session, metadata, active, children, search,
         </View>
         </View>
         {renderWebHeader?.(desktop ? { visible: columnVisible, toggle: toggleColumn } : undefined)}
+        {credentialMode && active && own && !retired && dotRecordScope && isAuthenticated && credentials?.token &&
+            sheet(credentialMode === 'pick' ? '引用凭据' : credentialMode === 'history' ? '凭据任务记录' : '凭据', () => setCredentialMode(undefined),
+                <DotCredentials key={JSON.stringify([server, dotRecordScope.encryption.anonID, metadata.workspaceId, metadata.dotId, session.id])}
+                    scope={dotRecordScope} mode={credentialMode} reference={item => {
+                    chosenCredential.current = item;
+                    setCredentialMode(undefined);
+                    toConversation(instruction(item));
+                }} />)}
         {filePickerOpen && active && own && sheet('选择本 Dot 已有文件', () => setFilePickerOpen(false), <View testID="dot-existing-file-picker" style={{ gap: 10 }}>
             <Text style={muted}>点击文件直接引用到对话输入框，派活时执行器自动取回原件，无需重新上传。</Text>
             {filePickerLoading && <ActivityIndicator />}

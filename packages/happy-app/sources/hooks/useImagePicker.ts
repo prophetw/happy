@@ -55,6 +55,7 @@ export type UseImagePickerOptions = {
     onPickDocuments?: () => void;
     /** Optional existing Dot file picker callback shown in the mobile attachment sheet. */
     onPickExistingFiles?: () => void;
+    onPickCredential?: () => void;
 };
 
 /** Splits `data:image/png;base64,AAAA` into its type and its bytes. */
@@ -183,6 +184,8 @@ export function useImagePicker(options: UseImagePickerOptions = {}): UseImagePic
     const selectedCountRef = useRef(0);
     const onPickDocumentsRef = useRef<(() => void) | undefined>(options.onPickDocuments);
     onPickDocumentsRef.current = options.onPickDocuments;
+    const credentialPicker = useRef(options.onPickCredential);
+    credentialPicker.current = options.onPickCredential;
     const onPickExistingFilesRef = useRef<(() => void) | undefined>(options.onPickExistingFiles);
     onPickExistingFilesRef.current = options.onPickExistingFiles;
     const persistKeyRef = useRef<string | null>(persistKey);
@@ -442,6 +445,8 @@ export function useImagePicker(options: UseImagePickerOptions = {}): UseImagePic
             ...(onPickDocumentsRef.current
                 ? [{ text: t('imageUpload.chooseFile'), onPress: () => { onPickDocumentsRef.current?.(); } }]
                 : []),
+            ...(credentialPicker.current
+                ? [{ text: '引用凭据', onPress: () => credentialPicker.current?.() }] : []),
             ...(onPickExistingFilesRef.current
                 ? [{ text: '选择本 Dot 已有文件', onPress: () => { onPickExistingFilesRef.current?.(); } }]
                 : []),
