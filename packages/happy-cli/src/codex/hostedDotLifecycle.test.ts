@@ -1,10 +1,10 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { prepareHostedStorage, readHostedStorage, saveHostedStorage } from './hostedDotStorage';
-import { recoverHostedDot, statusHostedDot, startHostedDot, prepareHostedDotClear, clearHostedDot, readHostedDotEventReceipt } from './hostedDotLifecycle';
+import { prepareHostedCodexAuth, recoverHostedDot, statusHostedDot, startHostedDot, prepareHostedDotClear, clearHostedDot, readHostedDotEventReceipt } from './hostedDotLifecycle';
 import { AgyHostedDotConfig, checkHostedAgyHome, HOSTED_STATE_MAX_BYTES, hostedProducerIdentity, hash } from './hostedDotState';
 
 const hooks = vi.hoisted(() => ({
@@ -39,6 +39,49 @@ function fixture() {
 function replace(file: string, value: unknown, mode = 0o600) {
     const tmp = file + '.' + randomUUID(); writeFileSync(tmp, JSON.stringify(value), { mode }); chmodSync(tmp, mode); renameSync(tmp, file);
 }
+const login = (refresh_token: string, account_id = 'same') => ({ auth_mode: 'chatgpt', tokens: { refresh_token, account_id } });
+it('migrates an old login and shares atomic token replacements and the native refresh lock across homes', () => {
+    const { directory, config } = fixture();
+    try {
+        const source = join(directory, 'auth.json'), lock = join(directory, 'auth.lock');
+        const homes = [config.codexHome, join(directory, 'second')];
+        replace(source, login('current'));
+        writeFileSync(lock, '');
+        for (const home of homes) mkdirSync(home);
+        replace(join(config.codexHome, 'auth.json'), login('stale'));
+        writeFileSync(join(config.codexHome, 'auth.lock'), '');
+        for (const home of homes) prepareHostedCodexAuth(home, source);
+        replace(source, login('rotated'));
+        for (const home of homes) {
+            prepareHostedCodexAuth(home, source);
+            expect(readlinkSync(join(home, 'auth.lock'))).toBe(lock);
+            expect(readlinkSync(join(home, 'auth.json'))).toBe(source);
+            expect(JSON.parse(readFileSync(join(home, 'auth.json'), 'utf8'))).toEqual(login('rotated'));
+        }
+    } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+it('keeps static keys private and refuses to replace a different account or follow unexpected links', () => {
+    const { directory, config: { codexHome: home } } = fixture();
+    try {
+        mkdirSync(home);
+        const source = join(directory, 'auth.json'), target = join(home, 'auth.json');
+        replace(source, { OPENAI_API_KEY: 'fixture' });
+        prepareHostedCodexAuth(home, source);
+        expect(lstatSync(target).isFile()).toBe(true);
+        replace(source, login('current'));
+        replace(target, login('old', 'other'));
+        expect(() => prepareHostedCodexAuth(home, source)).toThrow('hosted_auth_account_mismatch');
+        expect(JSON.parse(readFileSync(target, 'utf8'))).toEqual(login('old', 'other'));
+        replace(target, login('old'));
+        symlinkSync(source, join(home, 'auth.lock'));
+        expect(() => prepareHostedCodexAuth(home, source)).toThrow('hosted_auth_link_mismatch');
+        expect(lstatSync(target).isFile()).toBe(true);
+        rmSync(target);
+        symlinkSync(join(directory, 'unexpected'), target);
+        expect(() => prepareHostedCodexAuth(home, source)).toThrow('hosted_auth_link_mismatch');
+        expect(JSON.parse(readFileSync(source, 'utf8'))).toEqual(login('current'));
+    } finally { rmSync(directory, { recursive: true, force: true }); }
+});
 it('queries only the exact bound notification, distinguishing durable reception from native acceptance', () => {
     const f = fixture(), eventId = 'task-' + 'a'.repeat(64);
     const key = { ...f.binding, eventId, epoch: 3 };

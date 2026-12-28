@@ -4,6 +4,7 @@ import { disabledTaskFeatures } from './restrictedTaskFeatures';
 import { checkpointHostedTaskInputs, checkpointHostedUserInputs, hostedInputCheckpointDue, hostedUnboundRecoveryTurns } from './hostedInputCheckpoint';
 import { createHostedAuthorityPublisher } from './hostedDotAuthorityPublisher';
 import { createHostedAdmission } from './hostedDotAdmission';
+import { prepareHostedCodexAuth } from './hostedDotLifecycle';
 import { hostedThreadHasDispatchedInput, isHostedDotRestart, isHostedDotUserStop } from './hostedDotState';
 import { HostedTaskInbox } from './hostedTaskInbox';
 import { HostedOutputDelivery } from './hostedOutputDelivery';
@@ -86,6 +87,8 @@ function describeInputFailure(error: unknown, phase: 'start' | 'steer' | 'model'
         : typeof data.message === 'string'
             ? data.message
             : '';
+    if (data.codexErrorInfo === 'unauthorized' || /refresh_token_reused|refresh token was already used|access token could not be refreshed/i.test(detailMessage))
+        return { code: 'hosted_model_unauthorized', reason: 'Codex 认证失败。请检查运行这条对话的机器上的 Codex 登录状态或 API 密钥，再重新发送。' };
     if (/service[_ -]?tier|priority (?:tier|processing)|fast mode/i.test(detailMessage))
         return { code: 'hosted_codex_speed_denied', reason: '账号或服务商拒绝了所选速度，请检查 Fast 权限或改用标准速度。' };
     const classified = classifyCodexErrorInfo(data.codexErrorInfo, Date.now(), detailMessage)
@@ -1772,8 +1775,9 @@ export async function main(): Promise<void> {
             return;
         }
         const parsed = z.object({ executable: z.string(), args: z.array(z.string()), provider: z.string(),
-            providerConfig: hostedDotProviderConfigSchema, codexHome: hostedAbsolutePathSchema }).parse(raw);
+            providerConfig: hostedDotProviderConfigSchema, codexHome: hostedAbsolutePathSchema, authFile: hostedAbsolutePathSchema.optional() }).parse(raw);
         validateHostedProviderConfig(parsed.provider, parsed.providerConfig);
+        if (parsed.authFile) prepareHostedCodexAuth(parsed.codexHome, parsed.authFile);
         const probe = new CodexAppServerClient(undefined, { executable: parsed.executable, args: [...parsed.args, ...codexProviderCliArgs(parsed.providerConfig)],
             env: { CODEX_HOME: parsed.codexHome }, config: { ...codexThreadProviderConfig(parsed.providerConfig), model_provider: parsed.provider,
                 features: Object.fromEntries(disabledTaskFeatures.map(name => [name, false])), mcp_servers: {}, web_search: 'disabled',

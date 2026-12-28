@@ -12,7 +12,8 @@ import {
     readHostedProcessIdentity,
     syncHostedDirectory,
 } from './hostedPlatform';
-import { type BigIntStats, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, rmSync } from 'node:fs';
+import { type BigIntStats, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, symlinkSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
@@ -91,6 +92,53 @@ function write(file: string, value: unknown) {
     if (present(file) && (!lstatSync(file).isFile() || lstatSync(file).nlink !== 1)) throw Error('hosted_lifecycle_file_invalid');
     if (Buffer.byteLength(JSON.stringify(value), 'utf8') > HOSTED_STATE_MAX_BYTES) throw Error('hosted_lifecycle_file_invalid');
     savePrivate(file, value); syncDirectory(dirname(file));
+}
+// Called under runtime.lock or in a fresh, private model probe directory.
+export function prepareHostedCodexAuth(home: string, source: string) {
+    safePath(home);
+    const target = join(home, 'auth.json');
+    const login = read(source, 1024 * 1024);
+    if (source === target) return;
+    if (login?.auth_mode !== 'chatgpt' && !login?.tokens?.refresh_token) {
+        if (!present(target)) write(target, login);
+        return;
+    }
+    // Codex resolves auth.json for atomic updates, but takes auth.lock relative
+    // to CODEX_HOME. This coordinates persistence, not the network requests.
+    const sourceLock = join(dirname(source), 'auth.lock');
+    const targetLock = join(home, 'auth.lock');
+    if (sourceLock === targetLock) throw Error('hosted_auth_source_in_dot_home');
+    safePath(sourceLock);
+    function checkLock(file: string) {
+        const stat = lstatSync(file, { throwIfNoEntry: false });
+        if (stat && (!stat.isFile() || stat.nlink !== 1 || stat.size !== 0 || (process.getuid && stat.uid !== process.getuid())))
+            throw Error('hosted_auth_lock_invalid');
+    }
+    checkLock(sourceLock);
+    // Only these two leaf links are permitted, and only to the configured paths.
+    function needsLink(file: string, destination: string) {
+        if (!lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) return true;
+        if (readlinkSync(file) !== destination) throw Error('hosted_auth_link_mismatch');
+        return false;
+    }
+    const linkAuth = needsLink(target, source), linkLock = needsLink(targetLock, sourceLock);
+    if (!linkAuth && !linkLock) return;
+    if (linkAuth && present(target)) {
+        const old = read(target, 1024 * 1024);
+        if (!old?.tokens?.account_id || old.tokens.account_id !== login.tokens?.account_id)
+            throw Error('hosted_auth_account_mismatch');
+    }
+    function install(file: string, destination: string) {
+        const tmp = file + '.' + randomUUID();
+        symlinkSync(destination, tmp, 'file');
+        try { renameSync(tmp, file); } finally { rmSync(tmp, { force: true }); }
+    }
+    if (linkLock) {
+        checkLock(targetLock);
+        install(targetLock, sourceLock);
+    }
+    if (linkAuth) install(target, source);
+    syncDirectory(home);
 }
 function lock(file: string, wait = 1000) {
     return acquireHostedFileLock(file, wait, 'hosted_lifecycle_lock_busy', 'hosted_lifecycle_lock_invalid', {
@@ -448,8 +496,10 @@ export function startHostedDot(raw: { config: HostedDotConfig; entrypoint: strin
             safePath(runtimeHome); mkdirSync(runtimeHome, { recursive: true, mode: 0o700 });
             if ('agyHome' in config) checkHostedAgyHome(runtimeHome, config.dotId, config.directory, true);
             if (raw.authFile) {
-                const authTarget = hostedDotRunner(config) === 'claude' ? join(runtimeHome, '.credentials.json') : join(runtimeHome, 'auth.json');
-                if (!present(authTarget)) write(authTarget, read(raw.authFile, 1024 * 1024));
+                if (hostedDotRunner(config) === 'claude') {
+                    const authTarget = join(runtimeHome, '.credentials.json');
+                    if (!present(authTarget)) write(authTarget, read(raw.authFile, 1024 * 1024));
+                } else prepareHostedCodexAuth(runtimeHome, raw.authFile);
             }
             write(join(b.directory, 'settings.json'), settingsSchema.parse(raw.settings ?? { model: config.model, effort: config.effort }));
             prepareHostedStorage(b.directory);

@@ -764,6 +764,21 @@ it('persists and dispatches complete ordinary input past the old UTF-16 limit', 
         expect(h.send).toHaveBeenCalledTimes(texts.length);
     } finally { await f.stop(); }
 });
+it('reports a login failure without echoing native error details or replaying the input', async () => {
+    h.send.mockImplementation(async () => {
+        emit('turn/started', { turn: { id: 'failed-auth' } });
+        emit('turn/completed', { turn: { id: 'failed-auth', status: 'failed',
+            error: { codexErrorInfo: 'unauthorized', message: 'private-provider-detail' } } });
+    });
+    const f = fixture();
+    try {
+        h.rows.push(row(1, 'first'));
+        await vi.waitFor(() => expect(JSON.stringify(h.sent)).toContain('Codex 认证失败'));
+        expect(JSON.stringify(h.sent)).not.toContain('private-provider-detail');
+        expect(f.state().inputs[0]).toMatchObject({ status: 'failed', error: 'hosted_model_unauthorized' });
+        expect(h.send).toHaveBeenCalledTimes(1);
+    } finally { await f.stop(); }
+});
 it('durably reports an explicit pre-turn RPC rejection, and can start a new turn after restart', async () => {
     const text = 'original body '.repeat(4000);
     h.send.mockRejectedValueOnce(new CodexRpcError('turn/start', text, -32602, {
