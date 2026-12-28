@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Run only in a private, newly materialized checkout.
+# Only the managed WSL checkout has verified dependencies before this step.
 set -euo pipefail
-pnpm install --frozen-lockfile --ignore-scripts --package-import-method=copy --prefer-offline
-SKIP_HAPPY_WIRE_BUILD=1 node scripts/postinstall.cjs
+if [[ ${2:-install} != prepared ]]; then
+  pnpm install --frozen-lockfile --ignore-scripts --package-import-method=copy --prefer-offline
+  SKIP_HAPPY_WIRE_BUILD=1 node scripts/postinstall.cjs
+fi
 node patches/verify.cjs all
 pnpm --filter @slopus/happy-wire run build
 if [[ $1 == android || $1 == ios || $1 == testflight ]]; then

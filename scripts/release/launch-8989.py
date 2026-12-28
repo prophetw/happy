@@ -312,7 +312,7 @@ def run_legacy_sealed(root: Path, port: str, test: bool):
                HAPPY_BUILD_COMMIT_TIMESTAMP=(root / 'build-time').read_text().strip())
     os.chdir(app)
     os.execve(node, [node, str(root / 'node_modules/expo/bin/cli'), 'start', '--web', '--port',
-                     port, '--max-workers', '4'] + (['--localhost'] if test else []), env)
+                     port, '--max-workers', '4', '--localhost'], env)
 
 
 def cmd_status(workspace: Path, verify_bundle: bool = False) -> dict:
@@ -455,6 +455,28 @@ def main():
         print(json.dumps(cmd_status(args.workspace, verify_bundle=args.verify_bundle), indent=2))
         return
     if args.ensure_live:
+        if args.workspace.resolve() == Path.home()/'code/dot-release/happy':
+            raise ValueError('The rotating release checkout cannot serve 8989')
+        if not re.search(r'/dot-publish-[0-9]+\.service$', Path('/proc/self/cgroup').read_text()):
+            queue = Path.home() / 'code/testLoop/scripts/dot-publish.py'
+            os.execv(sys.executable, [sys.executable, '-IB', str(queue), 'dev', str(here), *sys.argv[1:]])
+        directory = Path(_unit_state().get('WorkingDirectory', '/'))
+        if directory.is_relative_to(Path.home()/'.local/share/happy-dev-8989/releases'):
+            # Restart the installed snapshot without pointing the unit at a checkout.
+            sys.path.insert(0, str(here.parent))
+            import preview
+            commit = directory.parents[1].name
+            if not re.fullmatch('[a-f0-9]{40}', commit) or directory != preview.BASE/commit/'packages/happy-app':
+                raise ValueError('Unknown fixed 8989 directory')
+            preview.idle()
+            if args.clear_cache:
+                cache = preview.BASE/commit/'metro-8989'
+                if cache.is_dir() and cache.resolve() == cache:
+                    shutil.rmtree(cache)
+            _ctl('restart', UNIT)
+            _wait_port(8989)
+            preview.live(commit)
+            return
         print(json.dumps(cmd_ensure_live(args.workspace, restart=args.restart, clear_cache=args.clear_cache), indent=2))
         return
     run_live_server(args.workspace, args.port, test=args.test or args.port != '8989', clear_cache=args.clear_cache)

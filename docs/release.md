@@ -2,6 +2,8 @@
 
 Codex、Claude、Gemini、其它 Agent 和人工一律在 Happy 根目录调用 `scripts/happy-release 目标 动作`。省略动作只做本地 plan。先读本机 `~/.agent-policies/deployment-servers.md`、[部署约定](../DEPLOY.md)、[发布技能](../.agents/skills/release/SKILL.md) 和[专项审计](release-audit.md)。确认任务授权的具体目标，同一时间只让一人切换。不要沿用历史会话里的安装、重启、复制或 EAS 命令。
 
+4090 WSL 日常在任一开发仓执行 `pnpm run dot:release -- --only web,8989`，可加 `--dry-run`。两仓的 main 提交和范围在入队时固定，脏文件不带入。Linux 单目标命令也由 TestLoop `scripts/dot-publish.py` 排队，按命令持锁，嵌套调用沿用同一个临时用户单元。专用源码在 `~/code/dot-release/{testLoop,happy}`，禁止在其中手工开发或运行服务。等待位置与依赖耗时输出到 stderr，队列和最近阶段在 `~/.local/state/dot-quick-releases/{queue,progress}`。远端已前进时重新提交请求。回滚仍须原请求、seal 和目标确认。
+
 ## 准备干净源码
 
 在本机 WSL 的 Linux 文件系统执行，iOS 原生使用有个人签名权限的 Mac。需要 Git、Bash、Python 3.10+、Node 22.22.0、pnpm 10.11.0、tar 和充足磁盘。确认个人 Git SSH 可读，pnpm 和 Corepack 已按阿里源准备。不要复用工作区 node_modules，不要在共享脏目录切分支。下例各段在同一 Bash 中执行。
@@ -126,9 +128,7 @@ E="$O.browser.json"
 
 ## 8989
 
-日常开发预览默认运行**轻量 live-dev 模式**（单 drop-in `~999999-happy-dev-live.conf` 调用 `scripts/release/launch-8989.py` 直连当前仓库 `packages/happy-app`，仅监听 `127.0.0.1:8989`、`EXPO_NO_DOTENV=1` 且限制工作区在 `~/code` 下，启用 Metro watch/HMR 与持久化缓存 `~/.cache/happy-dev-8989/metro-tmp`）。普通 Web 改动保存即秒级热更新，无需复制 4.21GB 副本；依赖或配置变动时在 Happy 仓执行 `pnpm run dev:8989:status` / `pnpm run dev:8989:restart` / `pnpm run dev:8989:reset`（或 `pnpm run dot:release -- --only 8989`）。
-
-以下为历史固定目录发布方式（仅在确需离线冻结 8989 副本时使用）：
+受管 8989 从独立固定目录运行，开发目录的编辑不触发线上热更新。改动提交推送后运行 `pnpm run dot:release -- --only 8989`。若此前运行 live-dev，首次发布将迁移并保留旧覆盖配置以便回退。单目标切换沿用下列操作，首次迁移用 `OLD=live-dev`。
 
 ```bash
 D=$(systemctl --user show happy-dev-8989.service --property=WorkingDirectory --value)

@@ -61,8 +61,15 @@ def wait_port(port):
 
 
 def prepare(src, root, commit, env):
-    shutil.rmtree(src / '.git')
-    src.rename(root)
+    # The checkout is permanent. Only committed inputs, prepared dependencies
+    # and the just-built wire package may enter the fixed runtime.
+    root.mkdir(mode=0o700)
+    with subprocess.Popen(['git', 'archive', commit], cwd=src, stdout=subprocess.PIPE) as archive:
+        subprocess.run(['tar', '-x', '-C', root], stdin=archive.stdout, check=True)
+        require(archive.wait() == 0, 'Incomplete 8989 archive')
+    for path in [src/'node_modules', *(src/'packages').glob('*/node_modules'), src/'packages/happy-wire/dist']:
+        require(path.resolve() == path and path.is_dir(), 'Unsafe runtime input')
+        subprocess.run(['cp', '-a', '--reflink=auto', path, root/path.relative_to(src)], check=True)
     shutil.copyfile(ROOT / 'scripts/release/launch-8989.py', root / 'launch-8989.py')
     (root / 'node-path').write_text(str(Path(shutil.which('node')).resolve()))
     (root / 'source-sha').write_text(commit + '\n')
@@ -87,10 +94,25 @@ def state():
     return dict(line.split('=', 1) for line in ctl('show', UNIT, '-p', keys).splitlines())
 
 
+DEV = HOME / 'code/happy'
+DEV_DROP = OVERLAYS / '~999999-happy-dev-live.conf'
+
+
+def served_root(commit):
+    return DEV if commit == 'live-dev' else BASE / commit
+
+
 def live(commit):
     s = state()
-    root = BASE / commit
+    root = served_root(commit)
     pid = s['MainPID']
+    if commit == 'live-dev':
+        require(s['ActiveState'] == 'active' and s['WorkingDirectory'] == str(DEV/'packages/happy-app')
+                and str(DEV/'scripts/release/launch-8989.py') in s['ExecStart']
+                and Path('/proc', pid, 'cwd').resolve() == DEV/'packages/happy-app', 'Unexpected live-dev service')
+        with build_opener(ProxyHandler({})).open('http://127.0.0.1:8989/status', timeout=10) as response:
+            require(response.read() == b'packager-status:running', 'Metro status')
+        return s
     require(s['ActiveState'] == 'active' and s['NRestarts'] == '0' and
             s['WorkingDirectory'] == str(root / 'packages/happy-app') and
             str(root / 'launch-8989.py') in s['ExecStart'] and
@@ -157,14 +179,19 @@ def switch(args, meta, receipt, write, inventory):
                     'Later 8989 release')
             old, drop = r['old'], Path(r['drop'])
         else:
-            old = Path(state()['WorkingDirectory']).parents[1].name
-            require(re.fullmatch('[a-f0-9]{40}', old) and old == args.baseline, '8989 baseline changed')
-            subprocess.run(['git', 'merge-base', '--is-ancestor', old, commit], check=True)
-            count = max(int(x.name[1:7]) for x in OVERLAYS.glob('~??????-*.conf'))
-            drop = OVERLAYS / f'~{count+1:06d}-happy-{commit[:12]}.conf'
-            r = dict(old=old, drop=str(drop), seal=args.seal, rollback=sha(BASE / old / 'fixed-entry.sha256'))
-        require(sha(BASE / old / 'fixed-entry.sha256') == r['rollback'], 'Recovery manifest changed')
-        subprocess.run(['sha256sum', '--quiet', '-c', 'fixed-entry.sha256'], cwd=BASE / old, check=True)
+            current_app = Path(state()['WorkingDirectory'])
+            old = 'live-dev' if current_app == DEV/'packages/happy-app' else current_app.parents[1].name
+            require(old == args.baseline, '8989 baseline changed')
+            if old != 'live-dev':
+                require(re.fullmatch('[a-f0-9]{40}', old), 'Unknown 8989 source')
+                subprocess.run(['git', 'merge-base', '--is-ancestor', old, commit], check=True)
+            drop = OVERLAYS / f'~999999-release-{time.time_ns()}-{commit[:12]}.conf'
+            rollback = DEV_DROP if old == 'live-dev' else BASE / old / 'fixed-entry.sha256'
+            r = dict(old=old, drop=str(drop), seal=args.seal, rollback=sha(rollback))
+        rollback = DEV_DROP if old == 'live-dev' else BASE / old / 'fixed-entry.sha256'
+        require(sha(rollback) == r['rollback'], 'Recovery manifest changed')
+        if old != 'live-dev':
+            subprocess.run(['sha256sum', '--quiet', '-c', 'fixed-entry.sha256'], cwd=BASE / old, check=True)
         prev, next_commit = (commit, old) if undo else (old, commit)
         before = live(prev)
         contents = overlay(dest)
@@ -186,8 +213,8 @@ def switch(args, meta, receipt, write, inventory):
             ctl('daemon-reload')
             s = state()
             require(s['InvocationID'] == before['InvocationID'] and s['MainPID'] == before['MainPID'] and
-                    s['WorkingDirectory'] == str(BASE / next_commit / 'packages/happy-app') and
-                    str(BASE / next_commit / 'launch-8989.py') in s['ExecStart'], 'Unexpected effective unit')
+                    s['WorkingDirectory'] == str(served_root(next_commit) / 'packages/happy-app') and
+                    str(served_root(next_commit) / ('scripts/release/launch-8989.py' if next_commit == 'live-dev' else 'launch-8989.py')) in s['ExecStart'], 'Unexpected effective unit')
             idle()
             restarting = True
             ctl('restart', UNIT)

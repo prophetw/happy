@@ -1,4 +1,5 @@
 import argparse
+from contextlib import contextmanager
 import gzip
 import json
 import os
@@ -44,9 +45,19 @@ def environment(target, commit):
     return env
 
 
+def publishing():
+    return sys.platform == 'linux' and re.search(r'/dot-publish-[0-9]+\.service$', Path('/proc/self/cgroup').read_text())
+
+
+def snapshot():
+    return publishing() and ROOT == HOME/'code/dot-release/happy'
+
+
 def source(args, publish=False):
     commit = git('rev-parse', 'HEAD')
-    require(git('branch', '--show-current') == 'main' and not git('status', '--porcelain=v1', '-uall'),
+    branch = git('branch', '--show-current')
+    on_main = branch == 'main' or (snapshot() and not branch and git('rev-parse', 'fork/main') == commit)
+    require(on_main and not git('status', '--porcelain=v1', '-uall'),
             'Use a clean main clone, including untracked files')
     require(git('remote', 'get-url', 'fork') == FORK, 'Expected personal fork')
     if publish:
@@ -144,6 +155,18 @@ def inspect(target, root, meta):
         a.ipa(one(root.glob('*.ipa')), commit, os.environ['HAPPY_APPLE_TEAM_ID'], target == 'testflight')
 
 
+@contextmanager
+def build_source(out):
+    if snapshot():
+        yield ROOT
+        return
+    # Native Mac builds are outside the WSL release host.
+    with TemporaryDirectory(prefix='happy-build-', dir=out.parent) as tmp:
+        src = Path(tmp) / 'src'
+        subprocess.run(['git', 'clone', '--quiet', '--single-branch', '--no-hardlinks', '-b', 'main', ROOT, src], check=True)
+        yield src
+
+
 def build(args, commit):
     import storage as st
     target, out = args.target, args.out
@@ -154,14 +177,12 @@ def build(args, commit):
     env = environment(target, commit)
     meta = dict(target=target, sourceSHA=commit, lock=sha(ROOT / 'pnpm-lock.yaml'), node='22.22.0', pnpm='10.11.0')
     try:
-        with TemporaryDirectory(prefix='happy-build-', dir=out.parent) as tmp:
-            src = Path(tmp) / 'src'
-            subprocess.run(['git', 'clone', '--quiet', '--single-branch', '--no-hardlinks', '-b', 'main', ROOT, src], check=True)
+        with build_source(out) as src:
             app = src / 'packages/happy-app'
             require(git('rev-parse', 'HEAD', cwd=src) == commit, 'Source changed')
             def run(*cmd, cwd=src):
                 subprocess.run(cmd, cwd=cwd, env=env, check=True)
-            run('bash', 'scripts/release/prepare.sh', target)
+            run('bash', 'scripts/release/prepare.sh', target, 'prepared' if snapshot() else 'install')
             require(not git('status', '--porcelain=v1', '-uall', cwd=src), 'Preparation changed checkout')
             if target == '8989':
                 import preview
@@ -225,8 +246,11 @@ def verify(target, out, seal, commit, installed=None):
             for n in ('release.json', 'source-sha', 'manifest.json')), 'Invalid release paths')
     require(sha(out / 'release.json') == seal, 'Expected independent --seal from build')
     meta = read(out / 'release.json')
+    lock = sha(ROOT / 'pnpm-lock.yaml')
+    if snapshot() and re.fullmatch('[0-9a-f]{40}', commit):
+        lock = a.digest(subprocess.check_output(['git', 'show', commit + ':pnpm-lock.yaml'], cwd=ROOT))
     require(meta['target'] == target and meta['sourceSHA'] == commit == (out / 'source-sha').read_text().strip()
-            and meta['lock'] == sha(ROOT / 'pnpm-lock.yaml') and meta['manifestSHA256'] == sha(out / 'manifest.json'),
+            and meta['lock'] == lock and meta['manifestSHA256'] == sha(out / 'manifest.json'),
             'Release pins changed')
     root = installed or out / 'artifact'
     if installed and target == 'web':
@@ -252,6 +276,15 @@ def main():
     for name in ['seal', 'request', 'confirm', 'baseline']:
         p.add_argument('--' + name)
     args = p.parse_args()
+    if (sys.platform == 'linux' and not publishing() and args.target in TARGETS
+            and args.action in ('build', 'publish', 'rollback', 'accept', 'rehearse', 'check', 'live', 'remote', 'plan')):
+        # Resolve relative arguments before transferring to the clean checkout.
+        argv = [args.target, args.action]
+        for key, value in vars(args).items():
+            if key not in ('target', 'action') and value is not None:
+                argv.extend(['--' + key, str(value)])
+        queue = HOME / 'code/testLoop/scripts/dot-publish.py'
+        os.execv(sys.executable, [sys.executable, '-IB', str(queue), 'client', *argv])
     os.chdir(ROOT)
     os.umask(0o077)
     import retention
@@ -325,6 +358,13 @@ def run(args):
             build(args, commit)
         return
     commit = git('rev-parse', 'HEAD')
+    if snapshot() and args.action in ('rollback', 'accept', 'live') and args.out and args.seal:
+        # A later unrelated commit must not strand the original sealed request.
+        require(sha(args.out / 'release.json') == args.seal, 'Original seal required')
+        original = read(args.out / 'release.json')['sourceSHA']
+        require(re.fullmatch('[0-9a-f]{40}', original), 'Invalid original commit')
+        git('merge-base', '--is-ancestor', original, commit)
+        commit = original
     if args.action == 'remote':
         source(args)
         import mobile

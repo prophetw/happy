@@ -1626,6 +1626,10 @@ def main(argv=None):
     parser.add_argument('--processes-dir', help='Override sessions.json.processes directory for --verify-manifest')
     parser.add_argument('--existing-dropins', help='Directory of existing systemd drop-ins for --verify-manifest preview')
     args = parser.parse_args(argv)
+    if (argv is None and os.geteuid() != 0 and (args.install or args.launch or args.rollback_launch)
+            and not re.search(r'/dot-publish-[0-9]+\.service$', Path('/proc/self/cgroup').read_text())):
+        queue = Path.home() / 'code/testLoop/scripts/dot-publish.py'
+        os.execv(sys.executable, [sys.executable, '-IB', str(queue), 'worker', str(Path(__file__).resolve()), *sys.argv[1:]])
 
     env = default_runtime_env()
     if env.get('fromConfig'):
