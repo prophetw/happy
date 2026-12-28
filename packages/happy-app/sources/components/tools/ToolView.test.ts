@@ -304,6 +304,26 @@ describe('tool rendering on mobile and web', () => {
         expect(JSON.stringify(uncertain.toJSON())).not.toContain('本次续办未发送');
     });
 
+    it.each(['ios', 'web'])('explains pre-registration hosted_task_supplement_pending on host-read follow-up on %s', platform => {
+        settings.platform = platform;
+        const result = JSON.stringify({
+            version: 1, ok: false, dispatch: 'not_sent',
+            error: { code: 'hosted_task_supplement_pending', retryable: false },
+            data: {
+                registration: 'not_registered', receiptLookup: 'not_applicable', requestID: 'sup-2',
+                conflict: { kind: 'pending_supplement', priorRequestID: 'sup-1' },
+            },
+        });
+        const call = { ...tool('McpTool', { server: 'mcp_host_read', tool: 'happy_host_task_follow', args: { tool: 'happy_send' } }), input: { server: 'mcp_host_read', tool: 'happy_host_task_follow' }, state: 'error' as const, result };
+        // Direct happy_host_task_follow invocation shape
+        const hostCall = { ...tool('mcp__mcp_host_read__happy_host_task_follow', { tool: 'happy_send', args: { requestID: 'sup-2' } }), state: 'error' as const, result };
+        const row = render(React.createElement(ToolView, { tool: hostCall, metadata: null }));
+        expect(JSON.stringify(row.toJSON())).toMatch(/本次补充未发送.*上一条补充尚未确认送达/);
+        const full = render(React.createElement(ToolFullView, { tool: hostCall }));
+        expect(JSON.stringify(full.toJSON())).toMatch(/本次补充未发送.*原回查指引.*不要查回执或自动重发/);
+        expect(call.state).toBe('error');
+    });
+
     it('copies the complete input and output of a generic MCP tool detail', async () => {
         const input = { machineID: 'machineA', nested: { models: ['a', 'b'], limit: 10 } };
         const result = 'line one\nline two\n{"ok":true,"count":42}';

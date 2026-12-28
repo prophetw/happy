@@ -42,7 +42,8 @@ Earlier prompts can end while their tools or text are still streaming.
 Happy keeps one tool and approval lifecycle, separates native text messages,
 and uses the last valid prompt's result once all outstanding replies settle.
 A handoff during an active tool confirms delivery. During text generation
-the receipt can stay pending until the new prompt responds. Check the final
+the receipt stays pending until a post-handoff tool call starts under the new
+prompt or the new prompt responds. Check the final
 answer for actual adoption. An uncertain receipt is queried with the same
 request ID without resubmitting the text.
 

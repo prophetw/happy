@@ -120,7 +120,10 @@ export class AgyAcpBackend {
       this.releaseWarning(turn);
       // The shared ACP mapper treats these chunks as thought, not visible output.
       if (!/^\*\*[^*]+\*\*\n/.test(text)) turn.output = true;
-    } else if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update'
+    } else if (update.sessionUpdate === 'tool_call') {
+      turn.prompts?.observeToolStart();
+      this.releaseWarning(turn);
+    } else if (update.sessionUpdate === 'tool_call_update'
       || update.sessionUpdate === 'agent_thought_chunk') {
       this.releaseWarning(turn);
     }

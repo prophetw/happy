@@ -2,6 +2,7 @@ import type { ToolCall } from '@/sync/typesMessage';
 
 export const dispatchRefusals: Record<string, string> = {
     mandate_session_operation_unknown: '原会话有一条消息尚未确认送达',
+    hosted_task_supplement_pending: '上一条补充尚未确认送达，本次追加未发送',
     mandate_operation_unknown: '上一次创建会话的结果尚未确认',
     mandate_session_not_owned: '该会话不属于本次持续授权',
     mandate_concurrency_limit: '已达本次授权的并发上限，未入队',
@@ -26,6 +27,8 @@ export function dispatchGuidance(code: string) {
         case 'mandate_session_operation_unknown':
         case 'mandate_operation_unknown':
             return '请让 Dot 在原连接核对上一次请求的回执和任务进度。确认前不要重复发送或另开会话。';
+        case 'hosted_task_supplement_pending':
+            return '请先按原回查指引核对上一条待确认补充的回执；本次未登记的追加请求不要查回执或自动重发，待上一条补充确认后再继续。';
         case 'mandate_session_not_owned':
             return '请核对原会话和发起任务时的持续授权，不能跨授权续办。';
         case 'mandate_concurrency_limit':
@@ -43,8 +46,10 @@ export function dispatchGuidance(code: string) {
 
 // A request lookup can also describe a pending or uncertain send. Only summarize a proven refusal.
 export function dotDispatchRefusal(tool: ToolCall) {
-    const name = tool.name === 'McpTool' && /^happy_/.test(tool.input?.server ?? '')
-        ? tool.input.tool : tool.name.replace(/^mcp__happy[^ ]*__/, '');
+    const rawName = tool.name === 'McpTool' && /^(?:happy_|mcp_host_read)/.test(tool.input?.server ?? '')
+        ? tool.input.tool : tool.name.replace(/^mcp__(?:happy|mcp_host_read)[^ ]*__/, '');
+    const name = rawName === 'happy_host_task_follow' && typeof tool.input?.tool === 'string'
+        ? tool.input.tool : rawName;
     if (!['happy_create_task', 'happy_request_status', 'happy_send'].includes(name) || !tool.result) return;
     let reply;
     try { reply = typeof tool.result === 'string' ? JSON.parse(tool.result) : tool.result; } catch { return; }
@@ -60,6 +65,7 @@ export function dotDispatchRefusal(tool: ToolCall) {
     const choice = conflict?.requestedOptions ?? conflict?.savedDefaults;
     const fields = [choice?.agent, choice?.model, choice?.effort].filter(v => typeof v === 'string' && v.length <= 256);
     const title = reply.data?.firstMessage?.stage === 'blocked' ? '首次交办未发送'
+        : name === 'happy_send' && code === 'hosted_task_supplement_pending' ? '本次补充未发送'
         : name === 'happy_send' && code.startsWith('mandate_') ? '本次续办未发送'
         : name === 'happy_create_task' ? '创建请求未发送' : '请求未发送';
     return { title, reason: dispatchRefusals[code], choice: fields.join(' / '), code };

@@ -52,6 +52,20 @@ describe.runIf(process.platform !== 'win32')('AGY ACP over stdio', () => {
     expect(journal()).toEqual([{ method: 'initialize' }]);
   });
 
+  it('confirms text-phase AGY 1.6.4 steer when post-handoff tool starts and allows sequential supplement', async () => {
+    vi.stubEnv('AGY_TEST_VERSION', '1.6.4');
+    const { backend } = create();
+    await backend.startSession();
+    const input = { version: 1 as const, seq: 9, turnID: 't-text', sessionID: 's', messageID: 'm' };
+    const turn = backend.sendTurn('text-handoff', [], vi.fn(), input);
+    await vi.waitFor(() => expect(journal().some(e => e.text === 'text-handoff')).toBe(true));
+    expect(await backend.steer({ ...input, requestID: 'sup-1', text: 'first supplement' })).toBe('delivered');
+    expect(backend.isBusy()).toBe(true);
+    expect(await backend.steer({ ...input, requestID: 'sup-2', text: 'second supplement' })).toBe('delivered');
+    await turn;
+    expect(journal().filter(e => e.method === 'session/prompt')).toHaveLength(3);
+  });
+
   it('keeps the original pending on rejection and fences the turn on transport loss', async () => {
     vi.stubEnv('AGY_TEST_VERSION', '1.6.4');
     const { backend, messages } = create();

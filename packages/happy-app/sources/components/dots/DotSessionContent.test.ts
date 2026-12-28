@@ -837,6 +837,64 @@ it('binds execution composer to the original work and reconciles a lost acknowle
     await act(async () => renderer.unmount());
 });
 
+it('handles pre-registration hosted_task_supplement_pending without querying the rejected requestID and releases after prior confirmation', async () => {
+    const dotId = '22222222-2222-4222-8222-222222222222', workspaceId = '11111111-1111-4111-8111-111111111111';
+    const dotSessionId = 'dot-session', workspaceSessionId = 'workspace-session', turnID = 'turnA', sendRequestID = 'original-send';
+    mocks.sessions[dotSessionId] = { metadata: { testloopDots: { schemaVersion: 1, kind: 'dot', dotId, workspaceId, workspaceSessionId } } };
+    const baseTask = { id: '66666666-6666-4666-8666-666666666666', title: '兼容性', kind: 'delegate', status: 'running', needsReview: false,
+        projectID: 'project', goalPhase: null, instruction: '验收', runId: null, reason: null, nextWakeAt: null, finishedAt: null,
+        executionSessionId: 'actual-session', executionOutcome: null, businessVerification: 'unverified', steps: [], result: null,
+        resultTruncated: false, turnID, sendRequestID };
+    let priorStatus: 'pending' | 'delivered' = 'pending';
+    let readCount = 0;
+    mocks.rpc.mockImplementation(async (_session, method, req) => {
+        if (method === 'testloop-dots-read' && req.action === 'execution-work') {
+            readCount++;
+            return {
+                ...req, ok: true, executionSessionId: baseTask.executionSessionId,
+                work: {
+                    ...baseTask, taskId: baseTask.id, dotId, dotSessionId,
+                    // First read is stale (missing lastSupplement), refresh exposes the real registered prior pending supplement.
+                    ...(readCount >= 2 ? { lastSupplement: { requestID: 'prior-sup-1', status: priorStatus, delivery: 'immediate', turnID, ...(priorStatus === 'pending' ? { reason: 'steer_unconfirmed' } : {}) } } : {}),
+                },
+            };
+        }
+        if (req.operation === 'supplement' && priorStatus === 'pending') {
+            return { ok: false, error: 'hosted_task_supplement_pending' };
+        }
+        if (req.operation === 'supplement-receipt') {
+            expect(req.requestID).toBe('prior-sup-1');
+            priorStatus = 'delivered';
+            return { ok: true, data: { ...req, status: 'delivered', turnID } };
+        }
+        return { ok: true, data: { ...req, status: 'delivered', turnID } };
+    });
+    let draft = '第二条补充';
+    const input = { composer: { current: { getMessage: () => draft, clearMessage: () => { draft = ''; } } },
+        send: { current: null as (() => void) | null }, hasImages: false };
+    const props = { active: true, sessionId: baseTask.executionSessionId, dotSessionId, taskId: baseTask.id, turnID, sendRequestID, input };
+    let renderer!: ReturnType<typeof create>;
+    await act(async () => { renderer = create(React.createElement(DotExecutionSupplement, props)); });
+    await act(async () => { input.send.current!(); });
+    // Rejected requestID must never be queried; draft is preserved; refresh exposes prior registered supplement.
+    const writes = () => mocks.rpc.mock.calls.filter(call => call[1] === 'testloop-dots-command').map(call => call[2]);
+    expect(writes()).toHaveLength(1);
+    const rejectedID = writes()[0].requestID;
+    expect(draft).toBe('第二条补充');
+    expect(JSON.stringify(renderer.toJSON())).toContain('上一条补充尚待确认');
+    await pressControl(renderer, '核对补充回执');
+    expect(writes()).toHaveLength(2);
+    expect(writes()[1]).toMatchObject({ operation: 'supplement-receipt', requestID: 'prior-sup-1' });
+    expect(writes()[1].requestID).not.toBe(rejectedID);
+    expect(JSON.stringify(renderer.toJSON())).toContain('已送达当前轮次');
+    // Now state is released; sending the second supplement succeeds once.
+    await act(async () => { input.send.current!(); });
+    expect(writes()).toHaveLength(3);
+    expect(writes()[2]).toMatchObject({ operation: 'supplement', text: '第二条补充', delivery: 'immediate' });
+    expect(draft).toBe('');
+    await act(async () => renderer.unmount());
+});
+
 it('keeps a fast stop in checking mode until the original turn is recognized', async () => {
     const workspaceId = '11111111-1111-4111-8111-111111111111';
     mocks.sessions.ws = { id: 'ws', metadata: { testloopDots: { schemaVersion: 1, kind: 'workspace', workspaceId } } };

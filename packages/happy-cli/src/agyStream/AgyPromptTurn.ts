@@ -37,7 +37,16 @@ export class AgyPromptTurn {
 
   close() {
     this.accepting = false;
-    for (const prompt of this.prompts) prompt.receipt?.('pending');
+    for (const prompt of this.prompts) this.resolveReceipt(prompt, 'pending');
+  }
+
+  observeToolStart() {
+    if (!this.accepting) return;
+    const index = this.prompts.findIndex(prompt => !prompt.response && !prompt.error);
+    if (index <= 0) return;
+    if (this.prompts.slice(0, index).every(prompt => prompt.response?.stopReason === 'end_turn')) {
+      this.resolveReceipt(this.prompts[index], 'delivered');
+    }
   }
 
   steer(input: DotSteerRequest): Promise<SteerOutcome> {
@@ -47,6 +56,13 @@ export class AgyPromptTurn {
     return new Promise(resolve => this.issue([{ type: 'text', text: '用户对当前任务的补充要求：\n' + input.text }], resolve));
   }
 
+  private resolveReceipt(prompt: Prompt | undefined, outcome: SteerOutcome) {
+    if (!prompt?.receipt) return;
+    const callback = prompt.receipt;
+    prompt.receipt = undefined;
+    callback(outcome);
+  }
+
   private issue(content: ContentBlock[], receipt?: Prompt['receipt']) {
     const prompt: Prompt = { receipt };
     this.prompts.push(prompt);
@@ -54,10 +70,10 @@ export class AgyPromptTurn {
       if (receipt && response.stopReason === 'refusal') return this.refused(prompt, response);
       prompt.response = response;
       if (response.stopReason === 'end_turn') {
-        receipt?.('delivered');
+        this.resolveReceipt(prompt, 'delivered');
         // While a tool is still running its original request cannot be the
         // final answer. The handoff confirms delivery, never model adoption.
-        if (this.toolRunning()) this.successor(prompt)?.receipt?.('delivered');
+        if (this.toolRunning()) this.resolveReceipt(this.successor(prompt), 'delivered');
       }
       this.finish();
     }, error => {
@@ -77,7 +93,7 @@ export class AgyPromptTurn {
   }
 
   private refused(prompt: Prompt, reason: unknown) {
-    prompt.receipt?.('steer_rejected');
+    this.resolveReceipt(prompt, 'steer_rejected');
     const index = this.prompts.indexOf(prompt);
     // A refusal before handoff leaves the previous request in charge. A
     // refusal after handoff cannot turn an interim end_turn into success.

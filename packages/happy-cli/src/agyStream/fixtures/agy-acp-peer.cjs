@@ -79,6 +79,11 @@ frames.on('line', line => {
         update({ sessionUpdate: 'tool_call', toolCallId: 'only-tool', title: 'Test', kind: 'execute', status: 'in_progress' });
         break;
       }
+      if (params.prompt[0]?.text === 'text-handoff') {
+        active = { id, count: 0, textPhase: true };
+        update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking' } });
+        break;
+      }
       if (active?.count !== undefined) {
         if (params.prompt[0].text.endsWith('reject')) {
           send({ id, error: { code: -32602, message: 'Rejected' } });
@@ -87,7 +92,21 @@ frames.on('line', line => {
         if (params.prompt[0].text.endsWith('disconnect')) process.exit(0);
         reply(active.id, { stopReason: 'end_turn' });
         active.id = id;
-        if (++active.count === 2) {
+        const step = ++active.count;
+        if (active.textPhase) {
+          if (step === 1) {
+            setTimeout(() => {
+              update({ sessionUpdate: 'tool_call', toolCallId: 'post-handoff-tool', title: 'Run', kind: 'execute', status: 'in_progress' });
+            }, 30);
+          } else if (step === 2) {
+            update({ sessionUpdate: 'tool_call_update', toolCallId: 'post-handoff-tool', status: 'completed' });
+            update({ sessionUpdate: 'agent_message_chunk', messageId: 'step-2', content: { type: 'text', text: 'done' } });
+            reply(id, { stopReason: 'end_turn' });
+            active = undefined;
+          }
+          break;
+        }
+        if (step === 2) {
           update({ sessionUpdate: 'tool_call_update', toolCallId: 'only-tool', status: 'completed' });
           for (const [messageId, text] of [['step-1', 'earlier'], ['step-1', ' late'], ['step-4', 'combined']]) {
             update({ sessionUpdate: 'agent_message_chunk', messageId, content: { type: 'text', text } });

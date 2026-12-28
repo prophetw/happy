@@ -46,6 +46,34 @@ describe('AGY native prompt handoff', () => {
     expect(await done).toEqual({ stopReason: 'refusal' });
   });
 
+  it('confirms a text-phase handoff as soon as a post-handoff tool call starts under the new prompt', async () => {
+    const { replies, add, done, settled, turn } = start(false);
+    const ack = vi.fn();
+    const receipt = add('A').then(ack);
+    // A tool starting before prompt[0] resolves could still belong to prompt[0].
+    turn.observeToolStart();
+    await Promise.resolve();
+    expect(ack).not.toHaveBeenCalled();
+    // Prompt[0] hands off while no tool is running.
+    replies[0].resolve(end);
+    await Promise.resolve();
+    expect(ack).not.toHaveBeenCalled();
+    // Once a new tool starts after prompt[0] already ended, prompt[1] is proven active.
+    turn.observeToolStart();
+    await receipt;
+    expect(ack).toHaveBeenCalledTimes(1);
+    expect(ack).toHaveBeenCalledWith('delivered');
+    expect(settled).not.toHaveBeenCalled();
+    // A second sequential supplement can now be handed off cleanly.
+    const second = add('B');
+    replies[1].resolve(end);
+    await Promise.resolve();
+    turn.observeToolStart();
+    expect(await second).toBe('delivered');
+    replies[2].resolve(end);
+    expect(await done).toEqual(end);
+  });
+
   it('leaves the previous prompt in charge if a supplement is refused before handoff', async () => {
     const { replies, add, done, settled } = start(true);
     const receipt = add('A');
