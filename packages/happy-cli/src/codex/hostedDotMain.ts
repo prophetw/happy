@@ -1199,11 +1199,10 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
             enterprise = await hostedEnterprise(codex, () => {
                 for (let i = state.inputs.length - 1; i >= 0; i--) {
                     const row = state.inputs[i];
-                    if (row.epoch === state.epoch && row.origin !== 'task-result'
-                        && (row.status === 'accepted' || row.status === 'dispatching')) return row.id;
+                    if (row.epoch === state.epoch && (row.status === 'accepted' || row.status === 'dispatching')) return row.id;
                 }
                 return undefined;
-            });
+            }, id => state.inputs.some(row => row.id === id && row.origin === 'task-result'));
             backend = createCodexHostedBackend(backendHost, enterprise?.native ?? codex, {
                 localKey: enterprise?.localKey,
                 shouldStop: () => stop,

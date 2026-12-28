@@ -9,7 +9,7 @@ import { sameHostPath } from './win32Process';
 
 export function isSleepWorkspace(w: Workspace) {
     const { mode, candidate, handoff } = w.execution;
-    return !candidate && !handoff && !w.retirement
+    return !w.options?.enterprise && !candidate && !handoff && !w.retirement
         && ['legacy', 'integration', 'worktree', 'inspect', 'text'].includes(mode);
 }
 

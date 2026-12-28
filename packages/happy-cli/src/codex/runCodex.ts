@@ -1,3 +1,4 @@
+import { enterpriseWorker } from './enterpriseWorker';
 import { createRestrictedTaskClient, startInspectionServer } from './restrictedTask';
 import { releaseOwnProcessTree, snapshotOwnedDescendants, taskRunnerProcessesIdle, type ProcessProbe } from './taskSleepProcesses';
 import { isOrdinarySleepSession } from '@/daemon/sessionSleepPolicy';
@@ -175,9 +176,13 @@ export async function runCodex(opts: {
     const settings = await readSettings();
     let machineId = settings?.machineId;
     const rawRestriction = process.env.HAPPY_TASK_RESTRICTION;
-    if (rawRestriction !== undefined && rawRestriction !== 'text' && rawRestriction !== 'inspect')
+    const grant = rawRestriction?.startsWith('enterprise:') ? rawRestriction.slice('enterprise:'.length) : undefined;
+    if (rawRestriction !== undefined && rawRestriction !== 'text' && rawRestriction !== 'inspect' && !grant)
         throw Error('INVALID_TASK_RESTRICTION');
-    const restriction = rawRestriction;
+    if (grant && (!readAutomationCreateBinding() || opts.startedBy !== 'daemon' || opts.permissionMode !== 'read-only'
+        || !opts.model || opts.resumeThreadId || process.env.HAPPY_RECONNECT_SESSION_ID || process.env.HAPPY_FORK_CODEX_THREAD_ID))
+        throw Error('enterprise_worker_denied');
+    const restriction = grant ? 'enterprise' : rawRestriction as 'text' | 'inspect' | undefined;
     const sandboxConfig = restriction || opts.noSandbox ? undefined : settings?.sandboxConfig;
     if (!machineId) {
         console.error(`[START] No machine ID found in settings, which is unexpected since authAndSetupMachineIfNeeded should have created it. Please report this issue on https://github.com/slopus/happy-cli/issues`);
@@ -231,8 +236,8 @@ export async function runCodex(opts: {
     const sleepProcessScope = taskSleepSupported ? sleepScope : sleepGeneration ? { generation: sleepGeneration } : undefined;
 
     const skillCommands = restriction ? [] : await discoverCodexSkillCommands();
-    metadata.dotSteerVersion = 1;
-    metadata.codexCapabilities = { steering: true, asyncUserInput: !restriction };
+    if (!grant) metadata.dotSteerVersion = 1;
+    metadata.codexCapabilities = { steering: !grant, asyncUserInput: !restriction };
     if (skillCommands.length > 0) {
         metadata.skills = skillCommands;
         metadata.slashCommands = Array.from(new Set([...(metadata.slashCommands ?? []), ...skillCommands]));
@@ -278,6 +283,8 @@ export async function runCodex(opts: {
         }
         response = await api.getOrCreateSession({ tag: sessionTag, metadata, state });
     }
+
+    if (grant && !response) throw Error('enterprise_worker_denied');
 
     // Handle server unreachable case - create offline stub with hot reconnection
     let session: ApiSessionClient;
@@ -374,7 +381,8 @@ export async function runCodex(opts: {
         }
     };
     // Resumes become ready only after Codex has accepted the native thread.
-    if (!opts.resumeThreadId) await reportSessionStarted();
+    const worker = grant && response ? enterpriseWorker(configuration.happyHomeDir, grant, machineId, response.id, opts.model!) : undefined;
+    if (!opts.resumeThreadId && !await reportSessionStarted() && worker) throw Error('enterprise_worker_denied');
 
     const messageQueue = new MessageQueue2<EnhancedMode>(hashCodexEnhancedMode);
 
@@ -424,7 +432,15 @@ export async function runCodex(opts: {
 
     let inputHandlersPending = 0;
     let inputHandlingFailed = false;
+    let workerAccepted = false;
     const handleQueuedInput = async (message: UserMessage) => {
+        if (worker) {
+            if (workerAccepted || !message.seq || message.meta?.sentFrom !== 'happy-automation') return;
+            workerAccepted = true;
+            worker.bind(message.seq);
+            messageQueue.pushIsolated(message.content.text, { ...launchMode, permissionMode: 'read-only' }, undefined, message.seq);
+            return;
+        }
         if (message.content.text.trim() === SLEEP_COMMAND) {
             messageQueue.pushIsolated(SLEEP_COMMAND, {
                 permissionMode: remoteModeState.currentPermissionMode,
@@ -756,10 +772,10 @@ export async function runCodex(opts: {
     // Start Context 
     //
 
-    client = restriction
+    client = worker ? worker.client : restriction
         ? createRestrictedTaskClient(taskSleepSupported)
         : new CodexAppServerClient(sandboxConfig, { excludeResumeTurns: wakeAfterSeq !== undefined, taskSleep: taskSleepSupported });
-    session.rpcHandlerManager.registerHandler('dot-steer', createCodexDotSteerHandler(() => session, client, () => {
+    if (!worker) session.rpcHandlerManager.registerHandler('dot-steer', createCodexDotSteerHandler(() => session, client, () => {
         if (!wakeReady || isSleepClosing() || shouldExit || killRequested || abortInProgress || turnOutcome) return;
         return { originalSeq: activeTurnInput?.originalSeq, turnID: currentTurnId };
     }));
@@ -779,7 +795,7 @@ export async function runCodex(opts: {
         }
         return steered;
     }
-    communicationHandler = new CodexCommunicationHandler(session, async text => {
+    if (!worker) communicationHandler = new CodexCommunicationHandler(session, async text => {
         await deliverCodexUserInput({
             text,
             mode: {
@@ -1267,7 +1283,7 @@ export async function runCodex(opts: {
                     codexCapabilities: { ...metadata.codexCapabilities!, turnSpeed: client.supportsTurnSpeed } }));
             }).catch(error => logger.debug('[codex] Model catalog unavailable:', error));
         };
-        if (wakeAfterSeq === undefined) publishModelCatalog();
+        if (!worker && wakeAfterSeq === undefined) publishModelCatalog();
 
         if (opts.resumeThreadId) {
             if (taskSleepSupported && sandboxConfig?.enabled && !client.sandboxEnabled) {
@@ -1499,7 +1515,7 @@ export async function runCodex(opts: {
                 if (!client.hasActiveThread() || !activeThreadId) {
                     const startedThread = await client.startThread({
                         model: message.mode.model,
-                        cwd: process.cwd(),
+                        cwd: worker?.directory ?? process.cwd(),
                         approvalPolicy: executionPolicy.approvalPolicy,
                         sandbox: executionPolicy.sandbox,
                         mcpServers,
@@ -1644,6 +1660,7 @@ export async function runCodex(opts: {
                 } else {
                     taskSleep?.settledWithoutCheckpoint(settledSeq);
                 }
+                if (worker) shouldExit = true;
                 logActiveHandles('after-turn');
             }
         }

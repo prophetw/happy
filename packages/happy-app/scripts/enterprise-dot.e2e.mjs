@@ -127,7 +127,7 @@ const model = createServer(async (req, res) => {
 });
 const baseUrl = 'http://127.0.0.1:' + (await listen(model)) + '/v1';
 // Billing catalog and Codex transport are provisioned separately. Never direct a probe to the scripted provider.
-const lab = await sandbox(baseUrl + '/chat/completions');
+const lab = await sandbox(baseUrl + '/chat/completions,' + baseUrl + '/responses');
 const { crm, config } = lab;
 secrets.push(config.admin, ...Object.values(crm.tokens));
 let cookie = '';
@@ -396,7 +396,7 @@ try {
                     return row?.status === 'failed';
                 }, text);
                 console.log(text, '供应商收到', current.arrivals, '次，错误', row.error);
-                assert.equal(current.arrivals, local ? 0 : 1);
+                assert.equal(current.arrivals, receiptFailure ? 1 : 0);
                 assert.equal(row.error, receiptFailure ? 'hosted_enterprise_usage_unconfirmed' : 'hosted_enterprise_denied');
                 const notice = receiptFailure ? '企业模型用量回执未确认' : '企业模型授权未通过';
                 await page.getByText(notice, { exact: false }).last().waitFor({ timeout: 8000 });
@@ -481,9 +481,10 @@ try {
         }
     }
     const { summary } = await request('usage', { test: false });
-    assert.equal(summary.count, 0);
+    assert.equal(summary.count, events.size);
+    assert.equal(summary.tokens, tokens);
     assert.equal(tokens, 1296);
-    console.log('宿主自动回执', events.size, '笔，共', tokens, 'Token，Enterprise 自动入账 0 笔，无管理员代登记。');
+    console.log('宿主自动回执', events.size, '笔，共', tokens, 'Token，Enterprise 自动入账', summary.count, '笔，无管理员代登记。');
     if (errors.length) throw errors[0];
     assert.deepEqual(browserErrors, []);
     console.log('浏览器无异常，截图目录', dir.split('/').at(-1));

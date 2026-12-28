@@ -401,7 +401,7 @@ export type Metadata = {
   /** Server-verified timestamp of the newest visible chat message for cross-device list display/sorting. */
   lastMeaningfulMessageAt?: number,
   /** Trusted Happy Control task display and origin metadata. */
-  happyTaskRestriction?: 'text' | 'inspect',
+  happyTaskRestriction?: 'text' | 'inspect' | 'enterprise',
   automationTask?: true,
   happyTask?: {
     schemaVersion: 1,

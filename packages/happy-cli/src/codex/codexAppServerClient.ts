@@ -318,7 +318,7 @@ export class CodexAppServerClient {
         for (const id of ids) this.userInputResolvedHandler?.(String(id));
     }
 
-    constructor(sandboxConfig?: SandboxConfig, private readonly host?: { executable?: string; args?: string[]; env?: Record<string, string>; cwd?: string; config?: Record<string, unknown>; instructions?: string; excludeResumeTurns?: boolean; taskSleep?: boolean; disableApplyPatch?: boolean; onNotification?: (method: string, params: any) => void; onStderrLine?: (line: string) => void; onExit?: () => void; notificationTransaction?: (dispatch: () => void) => void }) {
+    constructor(sandboxConfig?: SandboxConfig, private readonly host?: { isolatedEnv?: boolean; executable?: string; args?: string[]; env?: Record<string, string>; cwd?: string; config?: Record<string, unknown>; instructions?: string; excludeResumeTurns?: boolean; taskSleep?: boolean; disableApplyPatch?: boolean; onNotification?: (method: string, params: any) => void; onStderrLine?: (line: string) => void; onExit?: () => void; notificationTransaction?: (dispatch: () => void) => void }) {
         this.sandboxConfig = sandboxConfig;
     }
 
@@ -825,6 +825,7 @@ export class CodexAppServerClient {
         // Build env — same filtering as the old MCP client
         const env: Record<string, string> = {};
         for (const [key, value] of Object.entries(process.env)) {
+            if (this.host?.isolatedEnv && !['PATH', 'LANG', 'SystemRoot'].includes(key)) continue;
             // Enterprise credentials stay with the trusted host, including during catalog probes.
             if (key.startsWith('TESTLOOP_ENTERPRISE_MODEL_') || key === 'HAPPY_ENTERPRISE_USAGE_MODULE') continue;
             if (typeof value === 'string') env[key] = value;

@@ -614,11 +614,12 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         // Apply latest private provider runtime env per harness so newly saved
         // provider credentials take effect on new sessions without interrupting
         // already-running sessions.
-        const dynamicProviderEnv = applyDynamicProviderRuntimeEnv(
-          agent,
-          ambientEnvironment,
-          readProviderRuntimeEnvFile(resolveProviderRuntimeEnvPath(configuration.happyHomeDir)),
-        );
+        // A managed child must never load the personal provider profile, including during startup.
+        const dynamicProviderEnv = taskEnvironment.HAPPY_TASK_RESTRICTION?.startsWith('enterprise:')
+          ? { env: { PATH: ambientEnvironment.PATH, HOME: configuration.happyHomeDir, HAPPY_HOME_DIR: configuration.happyHomeDir,
+              HAPPY_SERVER_URL: configuration.serverUrl, LANG: ambientEnvironment.LANG }, unsetKeys: [] }
+          : applyDynamicProviderRuntimeEnv(agent, ambientEnvironment,
+              readProviderRuntimeEnvFile(resolveProviderRuntimeEnvPath(configuration.happyHomeDir)));
         const sessionAmbientEnvironment = dynamicProviderEnv.env;
 
         // Expand ${VAR} references from the sanitized daemon environment.
@@ -1482,6 +1483,8 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           if (!parkedTask) metadata = { ...metadata, ...task.metadata };
         }
 
+        // A new enterprise assignment must obtain a fresh, bound Control launch.
+        if (metadata.happyTaskRestriction === 'enterprise') throw new Error('ENTERPRISE_RESUME_DENIED');
         // Persisted startup metadata may lack the provider ID even though the
         // client has it. Fill only that gap; keep the tracked path and live IDs.
         const flavor = metadata.flavor ?? 'claude';

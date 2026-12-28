@@ -1807,7 +1807,8 @@ export class ScopedWorker {
                             ? stopTarget(target) : {}),
                         ...(workspace ? { taskEnvironment: { TMPDIR: workspace.temporaryDirectory, TMP: workspace.temporaryDirectory, TEMP: workspace.temporaryDirectory, HAPPY_TASK_ID: workspace.id, HAPPY_TASK_PORT: String(workspace.port),
                     ...(restrictedExecution(workspace.execution.mode) ? { HAPPY_TASK_RESTRICTION: workspace.execution.mode } : {}),
-                    ...(isSleepWorkspace(workspace) ? { HAPPY_CODEX_TASK_SLEEP: '1' } : {}),
+                    ...(workspace.options?.enterprise === true ? { HAPPY_TASK_RESTRICTION: 'enterprise:' + live.id }
+                        : isSleepWorkspace(workspace) ? { HAPPY_CODEX_TASK_SLEEP: '1' } : {}),
                     ...(taskTitle ? { HAPPY_TASK_TITLE: taskTitle, HAPPY_TASK_ROOT: workspace.root } : {}) } } : {}), ...(typeof input.requestID === 'string' ? { requestID: remoteID(input.requestID) } : {}) },
                     live.options || live.codebuddyLaunch ? { codebuddyLaunch: live.codebuddyLaunch, options: live.options } : undefined);
                     if ((lookup || workspace) && (response.requestID !== undefined && response.requestID !== remoteID(String(input.requestID))
@@ -1880,6 +1881,11 @@ export class ScopedWorker {
             if (retiredCode && !workspaces.some(w => w.id === hash(live.id+'\n'+String(command.requestID))))
                 throw new ApiError(retiredCode, 409);
             const requested = taskOptionsSchema.parse(command.options ?? {});
+            if (requested.enterprise && (!live.dotBinding || live.credentialMode !== 'service-token-v1'
+                || requested.agent !== 'codex' || requested.permissionMode !== 'read-only' || !requested.model
+                || requested.speed || !capabilities.operations.includes('enterprise-codex-v1')
+                || (command.execution && obj(command.execution).mode !== 'legacy')))
+                throw new ApiError('OPTION_DENIED', 403);
             const anyOverride = Object.values(requested).some(v => v !== undefined);
             if (anyOverride || this.registration.launchOptions || live.options) {
                 const reply = await catalog();
@@ -2012,6 +2018,7 @@ export class ScopedWorker {
                 || !this.transport.taskSleepState?.(sessionID,session.metadata)))) return reply({});
             const directory = (session.metadata as { path: string }).path;
             const w = workspaces.find(w => w.sessionID === sessionID);
+            if (w?.options?.enterprise) throw new ApiError('OPTION_DENIED', 403);
             if (w && !sameHostPath(w.cwd, directory)) throw new ApiError('WORKTREE_BINDING_CHANGED', 403);
             const preparingTask = () => {
                 const task = this.queue.taskById(paused?.id ?? job.id);

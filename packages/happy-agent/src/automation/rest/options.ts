@@ -100,6 +100,8 @@ export function policyForCodeBuddyApproval(policy: LaunchOptionsPolicy | undefin
 
 /** Optional per-task overrides. Omitted fields always fall back to worker defaults. */
 export const taskOptionsSchema = z.object({
+    // Mandatory for host-managed inference. Older strict Workers must reject the launch.
+    enterprise: z.literal(true).optional(),
     agent: z.enum(launchAgents).optional(),
     model: launchModelValue.optional(),
     permissionMode: launchOptionValue.optional(),
@@ -209,7 +211,7 @@ function expandModelSet(
 ): Set<string> {
     return expandDispatchPolicyModelSet(entry.agent, entryIdentityCandidates(entry), values);
 }
-export const confirmedAgyOptionsSchema = taskOptionsSchema.omit({ speed: true }).required().extend({
+export const confirmedAgyOptionsSchema = taskOptionsSchema.omit({ speed: true, enterprise: true }).required().extend({
     agent: z.literal('agy'),
     effort: optionCatalogEntrySchema.shape.defaultEffort,
 });

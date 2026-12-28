@@ -240,12 +240,26 @@ describe('launch options: catalog discovery and owner allowlist enforcement', ()
         const control = createAutomationControl({ ...s, options: () => ({ defaultAgent: AUTOMATION_DEFAULT_AGENT, catalog, policy: p }) });
         return { ...s, control };
     }
+    it('requires both enterprise markers, read-only policy and a bound launch attempt', async () => {
+        const s = optionSetup({version:1, agents:[{agent:'codex',models:['gpt-6-sol'],permissionModes:['read-only','yolo']}]});
+        const enterprise = { ...create, createAttempt: { id: 'generation', digest: 'd'.repeat(64), previous: null },
+            options: { enterprise:true, agent:'codex', model:'gpt-6-sol', permissionMode:'read-only' },
+            taskEnvironment: { HAPPY_TASK_ID: 'a'.repeat(64), HAPPY_TASK_RESTRICTION:'enterprise:11111111-1111-4111-a111-111111111111' } };
+        for (const override of [{taskEnvironment:undefined},{createAttempt:undefined},
+            {options:{...enterprise.options,enterprise:undefined}}, {options:{...enterprise.options,permissionMode:'yolo'}}]) {
+            expect(await s.control({...enterprise,...override})).toHaveProperty('errorCode');
+        }
+        expect(s.spawn).not.toHaveBeenCalled();
+        expect(await s.control(enterprise)).toMatchObject({state:'confirmed'});
+        expect(s.spawn).toHaveBeenCalledTimes(1);
+    });
+
     it('advertises the options capability only with a catalog and serves keys-only entries', async () => {
         const legacy = setup();
         expect(await legacy.control({ version: 1, operation: 'capabilities' })).toMatchObject({ operations: ['create', 'withdraw-create', 'request', 'status', 'cancel'] });
         expect(await legacy.control({ version: 1, operation: 'options' })).toMatchObject({ errorCode: 'UNSUPPORTED_VERSION' });
         const s = optionSetup(policy);
-        expect(await s.control({ version: 1, operation: 'capabilities' })).toMatchObject({ operations: ['create', 'withdraw-create', 'request', 'status', 'cancel', 'options'] });
+        expect(await s.control({ version: 1, operation: 'capabilities' })).toMatchObject({ operations: ['create', 'withdraw-create', 'request', 'status', 'cancel', 'options', 'enterprise-codex-v1'] });
         const reply = await s.control({ version: 1, operation: 'options' }) as any;
         expect(reply.defaultAgent).toBe('codex');
         const codex = reply.agents.find((a: any) => a.agent === 'codex');

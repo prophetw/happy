@@ -227,7 +227,7 @@ export function createAutomationControl(deps: Dependencies) {
         try {
             const req = object(input);
             if (req.version !== 1) return { version: 1, errorCode: 'UNSUPPORTED_VERSION' };
-            if (req.operation === 'capabilities') return { version: 1, operations: ['create', 'withdraw-create', 'request', 'status', 'cancel', ...(deps.options ? ['options'] : [])] };
+            if (req.operation === 'capabilities') return { version: 1, operations: ['create', 'withdraw-create', 'request', 'status', 'cancel', ...(deps.options ? ['options', 'enterprise-codex-v1'] : [])] };
             if (req.operation === 'options') {
                 if (!deps.options) return { version: 1, errorCode: 'UNSUPPORTED_VERSION' };
                 const { defaultAgent, catalog, unavailable } = await deps.options();
@@ -279,7 +279,11 @@ export function createAutomationControl(deps: Dependencies) {
             if ((taskTitle !== undefined || taskRoot !== undefined)
                 && (!taskTitle || taskTitle.trim() !== taskTitle || taskTitle.length > 200 || !isAbsoluteSystemPath(taskRoot) || !environment?.HAPPY_TASK_ID)) throw new Error('INVALID_REQUEST');
             const restriction = environment?.HAPPY_TASK_RESTRICTION;
-            if (restriction !== undefined && ((restriction !== 'text' && restriction !== 'inspect')
+            const enterprise = typeof restriction === 'string' && /^enterprise:[a-f0-9-]{36}$/.test(restriction);
+            if (enterprise !== Boolean(parsed.data.enterprise) || enterprise && (!attempt || !environment?.HAPPY_TASK_ID
+                || environment.HAPPY_CODEX_TASK_SLEEP || launch.model !== parsed.data.model || parsed.data.speed))
+                throw new Error('INVALID_REQUEST');
+            if (restriction !== undefined && ((!enterprise && restriction !== 'text' && restriction !== 'inspect')
                 || operation !== 'create' || launch.agent !== 'codex' || launch.permissionMode !== 'read-only'))
                 throw new Error('INVALID_REQUEST');
             const fingerprint = digest(JSON.stringify({ operation, directory, sessionID, options: requested,
@@ -328,7 +332,7 @@ export function createAutomationControl(deps: Dependencies) {
                 }
                 return view(previous);
             } else if (attempt?.previous) return {version: 1, errorCode: 'REQUEST_ID_CONFLICT'};
-            if (restriction !== undefined && !previous)
+            if (restriction !== undefined && !enterprise && !previous)
                 return { version: 1, errorCode: restriction === 'text' ? 'TEXT_MODE_RETIRED_USE_AUTHORIZED_ORDINARY_DISPATCH' : 'INSPECT_MODE_RETIRED_USE_ORDINARY_DISPATCH' };
             const receipt: Receipt = { version: 1, requestID, fingerprint, operation, state: 'pending', sessionID, createAttempt: attempt,
                 ...(operation === 'create' ? { options: launch, launchID: randomUUID(), directoryHash: digest(directory!),

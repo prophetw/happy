@@ -3,6 +3,7 @@ import { pathToFileURL } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
+import { workerKey, workerRouteFile } from './enterpriseWorkerRoute';
 import { hostedEnterprise, responseCounts } from './hostedEnterprise';
 import type { CodexHostedDotConfig } from './hostedDotState';
 
@@ -16,19 +17,20 @@ describe('enterprise hosted Responses', () => {
         expect(responseCounts({ output_tokens: -1 })).toEqual({ input: null, output: null, cacheRead: null, cacheWrite: null });
     });
 
-    async function fixture() {
+    async function fixture(grant = '') {
         const root = mkdtempSync(join(tmpdir(), 'enterprise-host-'));
         const key = 'TESTLOOP_ENTERPRISE_MODEL_FIXTURE';
         const file = join(root, 'authority.mjs');
         writeFileSync(file, `
             export const writes = [], ledger = new Map(), requests = [];
+            export const enterpriseWorkerGrant = () => '${grant}' || undefined;
             export async function authorizeEnterpriseRequest(root, request) {
                 const { inputId, requestId } = request;
                 requests.push(requestId);
-                if (inputId === 'revoked') throw Error('enterprise_model_denied');
+                if (inputId === 'revoked' || (request.worker && requests.length > 1)) throw Error('enterprise_model_denied');
                 if (inputId === 'busy') throw Error('lock_held: private');
                 return { credentialEnv: '${key}', async record({ at, usage }) {
-                    const eventId = 'dot_' + requestId;
+                    const eventId = (request.worker ? 'worker_' : 'dot_') + requestId;
                     const receipt = { eventId, memberId: 'A', modelId: 'M', at, usage };
                     writes.push(JSON.stringify(receipt));
                     if (inputId === 'temporary' && writes.length === 1) throw Error('lock_held: private');
@@ -37,7 +39,7 @@ describe('enterprise hosted Responses', () => {
                     if (inputId === 'mismatch') return { ...receipt, at: at + 1 };
                     if (!ledger.has(eventId)) {
                         ledger.set(eventId, receipt);
-                        if (inputId === 'lost') throw Object.assign(Error('lost'), { code: 'ETIMEDOUT' });
+                        if (inputId === 'lost' || request.worker) throw Object.assign(Error('lost'), { code: 'ETIMEDOUT' });
                         if (inputId === 'missing') return;
                     }
                     return ledger.get(eventId);
@@ -46,7 +48,7 @@ describe('enterprise hosted Responses', () => {
         `);
         const authority = await import(pathToFileURL(file).href);
         const prefix = 'model_providers.fixture.';
-        const cfg = { directory: join(root, 'hosted-dots', 'dot'), dotId: 'dot', sessionId: 'session',
+        const cfg = { happyHome: root, directory: join(root, 'hosted-dots', 'dot'), dotId: 'dot', sessionId: 'session',
             environment: [key], args: [], provider: 'fixture', model: 'approved', providerConfig: {
                 [prefix + 'env_key']: key, [prefix + 'base_url']: 'https://fixture.invalid/v1',
                 [prefix + 'requires_openai_auth']: false, [prefix + 'wire_api']: 'responses',
@@ -69,13 +71,48 @@ describe('enterprise hosted Responses', () => {
             });
             return { status: res.status, body: await res.text() };
         };
-        return { post, upstream, authority, directory: cfg.directory, select(id: string) { input = id; }, close() {
+        return { root, localFetch, localKey, post, upstream, authority, directory: cfg.directory, select(id: string) { input = id; }, close() {
             bridge?.close();
             vi.unstubAllEnvs();
             vi.unstubAllGlobals();
             rmSync(root, { recursive: true, force: true });
         } };
     }
+
+    it('isolates Worker sessions, retries a lost receipt once and stops on a revoked next request', async () => {
+        const grant = '11111111-1111-4111-a111-111111111111';
+        const f = await fixture(grant);
+        try {
+            const descriptor = readFileSync(workerRouteFile(f.root, grant), 'utf8');
+            expect(descriptor).not.toContain('fixture-only');
+            const {port,secret} = JSON.parse(descriptor);
+            const path = '/worker/host/' + 'a'.repeat(64) + '/worker-session';
+            const bearer = workerKey(secret, path);
+            const post = async (token = bearer, target = path) => {
+                const response = await f.localFetch('http://127.0.0.1:' + port + target + '/3/v1/responses', {
+                    method:'POST', headers:{authorization:'Bearer ' + token}, body: JSON.stringify({model:'approved',stream:true,
+                        input:[{type:'message',role:'user',content:[{type:'input_text',text:'test'}]}],tools:[{type:'web_search'}]}),
+                });
+                await response.text();
+                return response.status;
+            };
+            expect(await post(f.localKey)).toBe(403);
+            expect(await post(bearer, path + '-other')).toBe(403);
+            expect((await f.post('approved',bearer)).status).toBe(403);
+            expect(f.authority.requests).toHaveLength(0);
+            expect(await post()).toBe(200);
+            expect(f.authority.writes).toHaveLength(2);
+            expect(f.authority.writes[0]).toEqual(f.authority.writes[1]);
+            expect(f.authority.ledger.size).toBe(1);
+            expect(JSON.parse(f.authority.writes[0]).eventId).toMatch(/^worker_/);
+            expect(await post()).toBe(403);
+            expect(await post()).toBe(403);
+            expect(f.authority.requests).toHaveLength(2);
+            expect(f.upstream).toHaveBeenCalledTimes(1);
+            expect(f.upstream).toHaveBeenCalledWith('https://fixture.invalid/v1/responses',
+                expect.objectContaining({body:expect.stringContaining('"tools":[]')}));
+        } finally { f.close(); }
+    });
 
     it('rechecks each request, blocks other models and keeps denied traffic away from the provider', async () => {
         const f = await fixture();
