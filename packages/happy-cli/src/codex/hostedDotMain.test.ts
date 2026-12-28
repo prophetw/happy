@@ -542,6 +542,10 @@ it.skipIf(!nativeExecutable)('samples the current hosted instructions over nativ
         expect(updated.developer).toContain('ACCOUNT_A_V4');
         expect(updated.developer).not.toContain('ACCOUNT_A_V3');
         expect(updated.developer).toContain('DUTY_A_CHANGED');
+        for (const sample of [first, reuse, resumed, updated]) {
+            expect(sample.developer).toContain('直接调用一次 happy_host_task');
+            expect(sample.developer).not.toContain('用 happy_host_machines 确认机器和快捷路径');
+        }
         expect(updated.developer.split('\n')).not.toContain('DUTY_A');
         expect(updated.user.filter(text => text === 'cold resume A')).toHaveLength(1);
         expect(a.state().threadId).not.toBe(aThread);
@@ -1270,7 +1274,11 @@ it('mounts the dedicated memory gateway on an existing thread without replacing 
         expect(instructions).toMatch(/首派用父请求号.*happy_send 用本次 callerRequestID.*happy_request_status.*happy_host_task_follow/);
         expect(instructions).toMatch(/自然语言分轮选择.*分组点名.*\/dispatch/);
         expect(instructions).toMatch(/userLaunchRequest 可选，不要求逐字引用/);
-        expect(instructions).toMatch(/交给你决定.*本 Dot 默认值、Worker 默认值.*两者都不可用才按任务从授权目录选择/);
+        expect(instructions).toMatch(/已获用户授权.*绝对目录明确.*执行机无歧义.*默认配置或指定选项已知可用.*一次 happy_host_task.*稳定 requestID 和完整 firstMessage/);
+        expect(instructions).toMatch(/机器名待解析.*happy_host_machines.*fixedAgent.*待核实时用 happy_host_task_options.*两类都缺.*实时校验授权和配置.*禁止试派探权/);
+        expect(instructions).not.toContain('用 happy_host_machines 确认机器和快捷路径，happy_host_task_options 查执行器');
+        expect(instructions).toMatch(/同一未完成待办跨轮继承.*可信 happy-file/);
+        expect(instructions).toMatch(/交给你决定.*本 Dot 默认值、Worker 默认值.*两者都未配置.*默认值失效时停止.*fixedAgent/);
         expect(instructions).toMatch(/结构化 machineID.*区分执行机与接收目标或目录名如 minineo-ssh/);
         expect(instructions).toMatch(/仅唯一可选机器可直接选，多台不明确时先请用户选择/);
         expect(instructions).toMatch(/排队绝不能说正在执行.*机器名、实际执行目录、模型.*相对路径会话链接.*工作项ID.*缺失项绝不猜测/);
