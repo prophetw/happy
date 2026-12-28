@@ -945,6 +945,24 @@ def ota_history(target, keep):
     return groups
 
 
+def accepted_web_copy(path, rec, pub, now):
+    """Only the extra build export can expire early. Stage and rollback stay with TestLoop."""
+    result = path.parent / 'web-stage-result.json'
+    if not result.is_file() or os.path.lexists(path.parent / '.keep'):
+        return False
+    s.identity(result)
+    proof = read(result)
+    return (rec.get('storageVersion') == 1 and rec.get('direction') == 'forward'
+            and rec.get('status') == 'deployed_pending_acceptance'
+            and not any(rec.get(key) for key in ('activeStep', 'submission', 'webRecovery', 'retryReceiptIssue'))
+            and rec.get('artifact') == str(path.parent / 'web-artifact')
+            and rec['readback']['indexSHA256'] == rec['target']['indexSHA256']
+            and rec['readback']['sourceSHA'] == pub['sourceSHA'] == proof.get('sourceSHA')
+            and proof.get('state') == 'released' and proof.get('id') == pub['request']
+            and proof.get('receiptSHA256') == pub['receipt'] == sha(path)
+            and now - result.stat().st_mtime >= 3600)
+
+
 def redundant(target, now, skipped):
     """Only disposable copies. Installed software has its own verified rollback chain."""
     root = s.STATE / target / 'builds'
@@ -968,8 +986,11 @@ def redundant(target, now, skipped):
             if retry and not seal:
                 require(rec['target']['indexSHA256'] == pub['indexSHA256'], 'Web 重试首页不符')
                 seal = sha(out/'release.json')
-            require(now - max(path.stat().st_mtime, (out/'published.json').stat().st_mtime) >= s.DAY,
-                    '发布后保留 24 小时')
+            age = now - max(path.stat().st_mtime, (out/'published.json').stat().st_mtime)
+            if target == 'web':
+                require(not os.path.lexists(path.parent / '.keep'), '发布请求标记保留')
+            require(age >= s.DAY or (target == 'web' and age >= 3600 and accepted_web_copy(path, rec, pub, now)),
+                    '发布后保留 24 小时，已验收 Web 构建副本至少保留 1 小时' if target == 'web' else '发布后保留 24 小时')
             meta = sealed_build(out, target, seal)
             commit = meta['sourceSHA']
             require(commit == pub['sourceSHA'], '发布源码不符')
@@ -1213,7 +1234,12 @@ def _maintain(apply=False, now=None):
     summary['reclaimedByCategory'][cat] = 0
     summary['estimatedByCategory'][cat] = 0
     try:
-        detail = s.collect(s.tests, automatic=apply, return_details=True)
+        held = []
+        def test_plan():
+            held.clear()
+            return s.tests(skipped=held)
+        detail = s.collect(test_plan, automatic=apply, return_details=True)
+        summary['skipped'].extend(held)
         summary['reclaimedByCategory'][cat] = detail['removedBytes']
         summary['estimatedByCategory'][cat] = detail['estimatedBytes']
         summary['reclaimedBytes'] += detail['removedBytes']

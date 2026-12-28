@@ -92,6 +92,8 @@ export function canSupplement(task: Work) {
 }
 
 function receiptText(receipt: Receipt, resume: boolean) {
+    if (receipt.delivery === 'turn-only' && receipt.status === 'pending')
+        return '补充仅发往原轮次，尚未确认送达，不会另行排队。请核对原回执，勿重发。';
     if (receipt.reason === 'continuation_confirmed') return '已确认关联，正在核对原任务结果';
     if (receipt.reason === 'continuation_submitted') return '续办已提交，正在核对新轮次';
     if (resume && receipt.status === 'pending') return '尚未确认续办是否送达。请等执行机恢复连接后核对回执，勿重复发送。';
@@ -268,7 +270,7 @@ export function DotWorkSupplement({ dotSessionId, dot, task, current, input, ref
                     : task.failureKind === 'verification_required' || task.reason === 'verification_required_awaiting_user'
                         ? '请先本人完成验证，再点击「验证后继续」沿用原会话继续。'
                         : '失败原因：' + (task.reason || task.queueReason || '执行器返回错误') + '。沿用原会话和权限，原失败历史会保留，结果回传给原 Dot。'
-                : '不支持即时补充时将排队，等本轮结束后处理；排队项需在工作详情核对后继续执行，不会自动投给无关轮次。'}</Text>
+                : '补充入队后，前序任务结束且资源可用时会自动继续。若排队期间有人在原会话手动续办，请按提示核对，避免重复执行。'}</Text>
             {resume && task.retryAt && <Text testID="dot-recovery-time" style={muted}>
                 可信恢复时间：{formatRetryTime(task.retryAt)}
                 {retryFuture ? `（约剩 ${formatCountdown(retryMs - clock)}${task.failureKind === 'rate_limited' ? '，可直接点击「继续执行」立即重试' : ''}）` : '（已到达，可直接继续）'}

@@ -9,7 +9,7 @@ import { storage } from './storage';
 import { MachinePresence, mergeMachineSnapshot } from './machinePresence';
 // Circular at module level (ops.ts imports sync) but safe: both sides only
 // touch each other's exports at runtime, never during module initialization.
-import { machineSetIdleSleepMinutes, sessionSetAgentModes } from './ops';
+import { machineSetIdleSleepMinutes, sessionSetAgentModes, sessionUpdateLastMeaningfulMessageAt } from './ops';
 import { isMachineOnline } from '@/utils/machineUtils';
 import { rigComposerClear } from './rigComposer';
 import { getImageAttachmentSendPlan, isAttachmentAllowedByPolicy } from './attachmentSupport';
@@ -92,8 +92,9 @@ import { sessionAvatarDescriptorSchema, sessionAvatarRevisionSchema, sameSession
 import { releaseSpawnedSession } from './spawnRequestId';
 import { fetchSessionById, fetchSessionDirectory, fetchSessionDirectoryPage, SessionDirectoryHttpError, type SessionHydrationRecord } from './sessionDirectory';
 import { readTestloopDotsMetadata } from './testloopDots';
+import { testloopDotsKind } from './testloopDotsList';
 import { isSleepingSession } from './sessionArchive';
-import { SESSION_MESSAGE_BATCH_BYTES, SESSION_MESSAGE_HTTP_BODY_LIMIT, SESSION_MESSAGE_POST_MAX_COUNT } from '@slopus/happy-wire';
+import { isMeaningfulSessionMessage, mergeActivityTimestamp, normalizeActivityTimestamp, SESSION_MESSAGE_BATCH_BYTES, SESSION_MESSAGE_HTTP_BODY_LIMIT, SESSION_MESSAGE_POST_MAX_COUNT } from '@slopus/happy-wire';
 
 type V3GetSessionMessagesResponse = {
     messages: ApiMessage[];
@@ -121,6 +122,7 @@ type OutboxMessage = {
     kind: 'user' | 'attachment' | 'notice';
     localId: string;
     content: string;
+    meaningful?: boolean;
     settleRelay?: (sent: boolean) => void;
 };
 
@@ -392,7 +394,7 @@ class Sync {
                 apiSocket.sendAppState(getCurrentAppState());
                 // A window can regain focus without AppState changing.
                 if (active && !state.appIsActive) {
-                    if (state.sessionsReadError) this.sessionsSync.invalidate();
+                    if (state.sessionsReadError || event.type === 'visibilitychange') this.sessionsSync.invalidate();
                     if (state.currentViewingSessionId) this.getMessagesSync(state.currentViewingSessionId).invalidate();
                 }
             };
@@ -608,7 +610,7 @@ class Sync {
 
     // Only coalesce the list projection. Keep lifecycle transitions synchronous
     // for unread detection and merge timestamps into the *current* session.
-    private streamActivity = new Map<string, { updatedAt: number; seq: number }>();
+    private streamActivity = new Map<string, { updatedAt: number; seq: number; meaningfulMessageAt?: number }>();
     private activityTimer?: ReturnType<typeof setTimeout>;
     private flushStreamActivity = () => {
         clearTimeout(this.activityTimer);
@@ -617,9 +619,16 @@ class Sync {
         const updates: Session[] = [];
         for (const [id, patch] of this.streamActivity) {
             const session = sessions[id];
-            if (session && (patch.updatedAt > session.updatedAt || patch.seq > session.seq)) {
-                updates.push({ ...session, updatedAt: Math.max(session.updatedAt, patch.updatedAt),
-                    seq: Math.max(session.seq, patch.seq) });
+            if (!session) continue;
+            const nextMeaningful = mergeActivityTimestamp(session.observedMeaningfulMessageAt, patch.meaningfulMessageAt);
+            const meaningfulChanged = nextMeaningful !== undefined && nextMeaningful !== session.observedMeaningfulMessageAt;
+            if (patch.updatedAt > session.updatedAt || patch.seq > session.seq || meaningfulChanged) {
+                updates.push({
+                    ...session,
+                    updatedAt: Math.max(session.updatedAt, patch.updatedAt),
+                    seq: Math.max(session.seq, patch.seq),
+                    ...(nextMeaningful !== undefined ? { observedMeaningfulMessageAt: nextMeaningful } : {}),
+                });
             }
         }
         this.streamActivity.clear();
@@ -1437,7 +1446,8 @@ class Sync {
         const outgoing: OutboxMessage = {
             kind: 'user',
             localId,
-            content: encryptedRawRecord
+            content: encryptedRawRecord,
+            meaningful: isMeaningfulSessionMessage(content),
         };
         // Keep the original Dot draft until Relay acknowledges the complete
         // message. A 413 can then leave the draft available and store only a notice.
@@ -1458,9 +1468,12 @@ class Sync {
         trackMessageSent(source, session.metadata, modeMeta,
             machineId ? storage.getState().machines[machineId]?.metadata?.platform : null);
 
-        // Stamp local activity time so the (opt-in) activity sort bubbles this session
-        // up on user action only — not on background agent output.
-        storage.getState().markSessionMessageSent(sessionId);
+        // Stamp local activity time for non-Dot sessions while Relay ACK is in flight.
+        // Hosted Dots use server-verified message timestamps only, so failed/offline sends
+        // never fabricate a cross-device bump.
+        if (!isDot) {
+            storage.getState().markSessionMessageSent(sessionId);
+        }
 
         if (relayReceipt) {
             this.getSendSync(sessionId).invalidate();
@@ -2971,6 +2984,29 @@ class Sync {
                 pending.splice(0, batch.length);
                 for (const message of batch) message.settleRelay?.(true);
                 if (!messages.length) continue;
+                const meaningfulLocalIds = new Set(
+                    batch.filter((message) => message.kind === 'user' && message.meaningful).map((message) => message.localId),
+                );
+                let maxMeaningfulCreatedAt: number | undefined;
+                for (const message of messages) {
+                    if (message.localId && meaningfulLocalIds.has(message.localId)) {
+                        maxMeaningfulCreatedAt = mergeActivityTimestamp(maxMeaningfulCreatedAt, message.createdAt);
+                    }
+                }
+                if (maxMeaningfulCreatedAt !== undefined) {
+                    const currentSession = storage.getState().sessions[sessionId];
+                    if (currentSession) {
+                        const nextObserved = mergeActivityTimestamp(currentSession.observedMeaningfulMessageAt, maxMeaningfulCreatedAt);
+                        if (nextObserved !== undefined && nextObserved !== currentSession.observedMeaningfulMessageAt) {
+                            this.applySessions([{ ...currentSession, observedMeaningfulMessageAt: nextObserved }]);
+                        }
+                        if (testloopDotsKind(currentSession) === 'dot') {
+                            void sessionUpdateLastMeaningfulMessageAt(sessionId, maxMeaningfulCreatedAt).catch(error => {
+                                log.log(`Failed to persist lastMeaningfulMessageAt for ${sessionId}: ${String(error)}`);
+                            });
+                        }
+                    }
+                }
                 // Join our local rows even if the socket echo is delayed or lost.
                 const userLocalIds = new Set(batch.filter((message) => message.kind === 'user').map((message) => message.localId));
                 const serverIdPairs = messages.flatMap((message) =>
@@ -3208,6 +3244,7 @@ class Sync {
         if (messages.length === 0) return;
         const orderedMessages = [...messages].sort((a, b) => a.seq - b.seq);
         const normalizedMessages: NormalizedMessage[] = [];
+        let latestMeaningfulAt: number | undefined;
         let sliceStarted = Date.now();
         for (let i = 0; i < orderedMessages.length; i += 24) {
             if (i && Date.now() - sliceStarted >= 6) {
@@ -3223,14 +3260,33 @@ class Sync {
                 // Do not advance either cursor past a failed encrypted row.
                 // Successfully decrypted protocol-only records may render nothing.
                 if (!row || row.content == null) throw new Error('History decryption failed');
+                if (isMeaningfulSessionMessage(row.content)) {
+                    const messageCreatedAt = normalizeActivityTimestamp(chunk[j].createdAt)
+                        ?? normalizeActivityTimestamp(row.createdAt);
+                    latestMeaningfulAt = mergeActivityTimestamp(latestMeaningfulAt, messageCreatedAt);
+                }
                 const normalized = normalizeRawMessage(row.id, row.localId, row.createdAt, row.content, row.seq ?? undefined);
                 if (normalized) normalizedMessages.push(normalized);
+            }
+        }
+        const source = preloadSignal && storage.getState().currentViewingSessionId !== sessionId ? 'preload' : 'sync';
+        if (latestMeaningfulAt !== undefined) {
+            const currentSession = storage.getState().sessions[sessionId];
+            if (currentSession) {
+                const nextObserved = mergeActivityTimestamp(currentSession.observedMeaningfulMessageAt, latestMeaningfulAt);
+                if (nextObserved !== undefined && nextObserved !== currentSession.observedMeaningfulMessageAt) {
+                    this.applySessions([{ ...currentSession, observedMeaningfulMessageAt: nextObserved }]);
+                }
+                if (testloopDotsKind(currentSession) === 'dot' && source !== 'preload') {
+                    void sessionUpdateLastMeaningfulMessageAt(sessionId, latestMeaningfulAt).catch(error => {
+                        log.log(`Failed to persist lastMeaningfulMessageAt for ${sessionId}: ${String(error)}`);
+                    });
+                }
             }
         }
         if (normalizedMessages.length > 0) {
             // Once the destination has focus this is an ordinary first page,
             // including voice updates if the call began before it arrived.
-            const source = preloadSignal && storage.getState().currentViewingSessionId !== sessionId ? 'preload' : 'sync';
             this.applyMessages(sessionId, normalizedMessages, source);
         }
     }
@@ -3477,11 +3533,16 @@ class Sync {
 
                     // Update session
                     const session = storage.getState().sessions[updateData.body.sid];
+                    const meaningfulMessageAt = isMeaningfulSessionMessage(decrypted.content)
+                        ? (normalizeActivityTimestamp(updateData.body.message.createdAt)
+                            ?? normalizeActivityTimestamp(decrypted.createdAt))
+                        : undefined;
                     if (session && !isTaskComplete && !isTaskStarted) {
                         const prior = this.streamActivity.get(session.id);
                         this.streamActivity.set(session.id, {
                             updatedAt: Math.max(prior?.updatedAt ?? 0, updateData.createdAt),
                             seq: Math.max(prior?.seq ?? 0, updateData.seq),
+                            meaningfulMessageAt: mergeActivityTimestamp(prior?.meaningfulMessageAt, meaningfulMessageAt),
                         });
                         this.activityTimer ??= setTimeout(this.flushStreamActivity, 180);
                     } else if (session && updateData.body.message.seq > (session.lastTurnSeq ?? -1)) {

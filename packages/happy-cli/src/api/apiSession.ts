@@ -20,7 +20,7 @@ import {
     retainReconnectCapabilityMonitor,
     shouldReconnect,
 } from '@/utils/lidState';
-import { createEnvelope, type CreateEnvelopeOptions, type ExecutorFailure, type SessionEnvelope, type SessionTurnEndStatus } from '@slopus/happy-wire';
+import { createEnvelope, isMeaningfulSessionMessage, mergeActivityTimestamp, type CreateEnvelopeOptions, type ExecutorFailure, type SessionEnvelope, type SessionTurnEndStatus } from '@slopus/happy-wire';
 import {
     closeClaudeTurnWithStatus,
     ensureTurn as ensureClaudeTurn,
@@ -99,7 +99,7 @@ export type LocalImageAttachment = {
     name: string;
 };
 
-export type ReceivedSessionMessage = { id: string; seq: number; localId: string | null; body: unknown };
+export type ReceivedSessionMessage = { id: string; seq: number; localId: string | null; createdAt?: number; body: unknown };
 export type SessionClientOptions = {
     serverUrl?: string;
     commonHandlers?: boolean;
@@ -111,6 +111,8 @@ export type SessionClientOptions = {
     requireOutboxReceipts?: boolean;
     /** Persist receipt and input together before the shared receive cursor advances. */
     receive?: { afterSeq: number; onMessage: (message: ReceivedSessionMessage) => void | Promise<void> };
+    /** Called after Relay commits an outgoing message with its authoritative server timestamp. */
+    onMessageCommitted?: (info: { localId: string; seq: number; createdAt: number }) => void;
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -779,6 +781,50 @@ export class ApiSessionClient extends EventEmitter {
         this.emit('message', message);
     }
 
+    /** One-shot bounded backward scan for the newest meaningful chat message's server timestamp. */
+    async findLatestMeaningfulMessageAt(options?: { maxPages?: number; pageSize?: number }): Promise<number | null> {
+        const maxPages = options?.maxPages ?? 5;
+        const pageSize = options?.pageSize ?? 50;
+        let beforeSeq = 2_147_483_647;
+        for (let page = 0; page < maxPages; page++) {
+            if (this.closed) return null;
+            const generation = this.relayGeneration;
+            const response = await axios.get<V3GetSessionMessagesResponse>(
+                `${relayTransportUrl(this.serverUrl, this.token)}/v3/sessions/${encodeURIComponent(this.sessionId)}/messages`,
+                {
+                    params: { before_seq: beforeSeq, limit: pageSize },
+                    headers: this.authHeaders(),
+                    signal: AbortSignal.timeout(8000),
+                    timeout: 8000,
+                },
+            );
+            if (generation !== this.relayGeneration) return null;
+            const rows = Array.isArray(response.data?.messages) ? response.data.messages : [];
+            if (rows.length === 0) return null;
+            let best: number | undefined;
+            let minSeq = beforeSeq;
+            for (const message of rows) {
+                if (Number.isSafeInteger(message.seq) && message.seq < minSeq) {
+                    minSeq = message.seq;
+                }
+                if (message.content?.t !== 'encrypted') continue;
+                let body: unknown;
+                try {
+                    body = decrypt(this.encryptionKey, this.encryptionVariant, decodeBase64(message.content.c));
+                } catch {
+                    continue;
+                }
+                if (isMeaningfulSessionMessage(body)) {
+                    best = mergeActivityTimestamp(best, message.createdAt);
+                }
+            }
+            if (best !== undefined) return best;
+            if (!response.data.hasMore || minSeq <= 1 || minSeq >= beforeSeq) return null;
+            beforeSeq = minSeq;
+        }
+        return null;
+    }
+
     private async readMessagePage(afterSeq: number, signal?: AbortSignal, limit = 100) {
         return axios.get<V3GetSessionMessagesResponse>(
             `${relayTransportUrl(this.serverUrl, this.token)}/v3/sessions/${encodeURIComponent(this.sessionId)}/messages`,
@@ -866,7 +912,7 @@ export class ApiSessionClient extends EventEmitter {
                     continue;
                 }
                 if (wakingFromCheckpoint && !isRecord(body)) throw new Error('session_message_decryption_failed');
-                if (this.options.receive) await this.options.receive.onMessage({ id: message.id, seq: message.seq, localId: message.localId, body });
+                if (this.options.receive) await this.options.receive.onMessage({ id: message.id, seq: message.seq, localId: message.localId, createdAt: message.createdAt, body });
                 else this.routeIncomingMessage(body, message.seq, message.id);
                 this.lastReceivedSeq = Math.max(this.lastReceivedSeq, message.seq);
             }
@@ -919,8 +965,16 @@ export class ApiSessionClient extends EventEmitter {
             // back over the socket like everyone else's and move the cursor
             // then, once they have actually been seen.
             if (generation !== this.relayGeneration) continue;
+            const responseMessages = Array.isArray(response?.data?.messages) ? response.data.messages : [];
+            const receiptByLocalId = new Map<string, { seq: number; createdAt: number }>();
+            for (const row of responseMessages) {
+                if (typeof row?.localId === 'string' && row.localId && Number.isSafeInteger(row.seq) && row.seq > 0
+                    && typeof row.createdAt === 'number' && Number.isFinite(row.createdAt) && row.createdAt > 0) {
+                    receiptByLocalId.set(row.localId, { seq: row.seq, createdAt: row.createdAt });
+                }
+            }
             const receipts = this.options.requireOutboxReceipts
-                ? new Set((Array.isArray(response.data?.messages) ? response.data.messages : [])
+                ? new Set(responseMessages
                     .filter(row => typeof row?.id === 'string' && row.id && Number.isSafeInteger(row.seq) && row.seq > 0)
                     .map(row => row.localId))
                 : null;
@@ -950,7 +1004,13 @@ export class ApiSessionClient extends EventEmitter {
             }
             if (generation !== this.relayGeneration) continue;
             this.pendingOutbox = this.pendingOutbox.filter(entry => !confirmed.has(entry));
-            for (const entry of confirmed) for (const delivered of this.deliveryWaiters.get(entry.localId) ?? []) delivered();
+            for (const entry of confirmed) {
+                const receipt = receiptByLocalId.get(entry.localId);
+                if (receipt && this.options.onMessageCommitted) {
+                    this.options.onMessageCommitted({ localId: entry.localId, seq: receipt.seq, createdAt: receipt.createdAt });
+                }
+                for (const delivered of this.deliveryWaiters.get(entry.localId) ?? []) delivered();
+            }
             if (confirmed.size !== batch.length) throw new Error('session_output_unconfirmed');
         }
     }
@@ -1336,12 +1396,13 @@ export class ApiSessionClient extends EventEmitter {
         return requireAck ? this.socket.timeout(10000).emitWithAck(event, payload) : this.socket.emitWithAck(event, payload);
     }
 
-    updateMetadata(handler: (metadata: Metadata) => Metadata, requireAck = Boolean(this.options.receive)) {
+    updateMetadata(handler: (metadata: Metadata) => Metadata, requireAck = Boolean(this.options.receive), skipIfUnchanged = false) {
         const deadline = requireAck ? AbortSignal.timeout(22_000) : undefined;
         const update = this.metadataLock.inLock(async () => {
             await this.synchronizeState(async () => {
                 if (deadline?.aborted) throw new Error('Session metadata acknowledgment timed out');
                 const updated = handler(this.metadata!);
+                if (skipIfUnchanged && updated === this.metadata) return;
                 const generation = this.relayGeneration;
                 const answer = await this.stateAck('update-metadata', { sid: this.sessionId, expectedVersion: this.metadataVersion, metadata: encodeBase64(encrypt(this.encryptionKey, this.encryptionVariant, updated)) }, requireAck);
                 if (generation !== this.relayGeneration) throw new Error('Relay changed during update');

@@ -518,6 +518,8 @@ export interface Session {
     /** Happy Agent only: service tier carried in the composer draft; the UI does not expose it. */
     serviceTier?: string | null;
     lastMessageSentAt?: number; // Local timestamp of last user-sent message, not synced to server; used for activity-based sort
+    /** In-memory monotonic server timestamp of the newest verified meaningful chat message seen on this device. */
+    observedMeaningfulMessageAt?: number;
     // IMPORTANT: latestUsage is extracted from reducerState.latestUsage after message processing.
     // We store it directly on Session to ensure it's available immediately on load.
     // Do NOT store reducerState itself on Session - it's mutable and should only exist in SessionMessages.

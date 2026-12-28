@@ -13,6 +13,7 @@ import { Metadata } from '@/sync/storageTypes';
 import { useRouter } from 'expo-router';
 import { PermissionFooter } from './PermissionFooter';
 import { parseToolUseError } from '@/utils/toolErrorParser';
+import { dotDispatchRefusal } from '@/utils/dotDispatchTool';
 import { t } from '@/text';
 import {
     formatMCPTitle,
@@ -178,10 +179,11 @@ export const ToolView = React.memo<ToolViewProps>((props) => {
     const isCompactTerminalTool = terminalCommand !== null;
     const SpecificToolView = getToolViewComponent(tool.name);
     const needsApprovalInput = tool.permission?.status === 'pending' && SpecificToolView === null;
-    const isCompactActivityTool = !needsApprovalInput && (shouldUseCompactToolRow(tool, compactToolCalls, SpecificToolView !== null)
+    const refusal = dotDispatchRefusal(tool);
+    const isCompactActivityTool = !needsApprovalInput && (!!refusal || shouldUseCompactToolRow(tool, compactToolCalls, SpecificToolView !== null)
         || minimal
         || isCompactTerminalTool);
-    const activityLabel = getToolActivityLabel(tool);
+    const activityLabel = refusal ? `${refusal.title} · ${refusal.reason}` : getToolActivityLabel(tool);
     const isInlineCodexPatch = Platform.OS === 'web' && (tool.name === 'CodexPatch' || tool.name === 'apply_patch');
     // A user attachment is shown as a bare picture, not inside a tool card.
     const isInlineAttachment = tool.name === 'file';
@@ -206,7 +208,7 @@ export const ToolView = React.memo<ToolViewProps>((props) => {
                     <View style={styles.compactIconContainer}>
                         {icon}
                     </View>
-                    <Text style={styles.compactActivityText} numberOfLines={1}>
+                    <Text style={styles.compactActivityText} numberOfLines={refusal ? 2 : 1}>
                         {activityLabel}
                     </Text>
                     {tool.state === 'running' && (

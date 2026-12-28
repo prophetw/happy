@@ -3,16 +3,115 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ClientSideConnection, type ContentBlock, type SessionConfigOption, type SessionNotification } from '@agentclientprotocol/sdk';
 import { classifyAgyFailure, classifyExecutorServiceError, createEnvelope, executorFailureWire, type ExecutorFailure, type SessionEnvelope } from '@slopus/happy-wire';
+import { redact, redactValue } from 'happy-agent/automation';
 import { flattenConfigSelectOptions } from '../agent/acp/sessionConfigMetadata';
 import { AgyHostedLaunch, hash, hostedDotEffortSchema, type AgyHostedDotConfig } from '../codex/hostedDotState';
 import { CodexSessionTextStream } from '../codex/utils/sessionTextStream';
 import type { HostedDotBackend, HostedDotBackendHost, HostedDotInputRow, HostedDotSettings, HostedModelOption } from '../codex/hostedDotBackend';
 import { requireAgyAcp } from './engine';
-import { openHostedAgyTransport } from './hostedAgyTransport';
+import { openHostedAgyTransport, type HostedAgyMcpToolEvent } from './hostedAgyTransport';
 
 type Transport = Awaited<ReturnType<typeof openHostedAgyTransport>>;
 type Servers = Record<string, unknown>;
 const nativeNotFound = '\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n';
+const TOOL_TEXT_LIMIT = 16_000;
+const TRUNCATED_SUFFIX = '…[truncated]';
+
+function stringifyValue(value: unknown): string | undefined {
+    if (value === undefined) return undefined;
+    if (typeof value === 'string') return value;
+    try { return JSON.stringify(value); } catch { return String(value); }
+}
+
+function truncateText(text: string, limit = TOOL_TEXT_LIMIT): string {
+    if (text.length <= limit) return text;
+    let end = Math.max(0, limit - TRUNCATED_SUFFIX.length);
+    if (end > 0) {
+        const code = text.charCodeAt(end - 1);
+        if (code >= 0xd800 && code <= 0xdbff) end--;
+    }
+    return text.slice(0, end) + TRUNCATED_SUFFIX;
+}
+
+function extractContentText(content: unknown): string | undefined {
+    if (!Array.isArray(content)) return undefined;
+    const parts: string[] = [];
+    for (const item of content) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+        const block = item as Record<string, unknown>;
+        const inner = block.type === 'content' && block.content && typeof block.content === 'object' && !Array.isArray(block.content)
+            ? block.content as Record<string, unknown>
+            : block;
+        if (inner.type === 'text' && typeof inner.text === 'string' && inner.text.length > 0) parts.push(inner.text);
+    }
+    return parts.length > 0 ? parts.join('\n') : undefined;
+}
+
+function formatMcpArgs(server: string, tool: string, rawArgs: unknown): Record<string, unknown> {
+    const safeArgs = redactValue(rawArgs ?? {});
+    const payload: Record<string, unknown> = { server, tool, arguments: safeArgs };
+    if ((stringifyValue(payload)?.length ?? 0) <= TOOL_TEXT_LIMIT) return payload;
+    const overhead = stringifyValue({ server, tool, arguments: '' })?.length ?? 0;
+    const serialized = stringifyValue(safeArgs) ?? '';
+    let budget = Math.max(0, TOOL_TEXT_LIMIT - overhead);
+    let result: Record<string, unknown> = { server, tool, arguments: truncateText(serialized, budget) };
+    while (budget > TRUNCATED_SUFFIX.length) {
+        const overflow = (stringifyValue(result)?.length ?? 0) - TOOL_TEXT_LIMIT;
+        if (overflow <= 0) break;
+        budget = Math.max(TRUNCATED_SUFFIX.length, budget - overflow);
+        result = { server, tool, arguments: truncateText(serialized, budget) };
+    }
+    return result;
+}
+
+function formatFallbackStartArgs(rawInput: unknown, content: unknown): Record<string, unknown> {
+    const hasInput = rawInput !== undefined && rawInput !== null
+        && !(typeof rawInput === 'object' && !Array.isArray(rawInput) && Object.keys(rawInput).length === 0);
+    if (hasInput) {
+        const safe = redactValue(rawInput);
+        const asObject = safe !== null && typeof safe === 'object' && !Array.isArray(safe)
+            ? safe as Record<string, unknown>
+            : { value: safe };
+        const serialized = stringifyValue(asObject) ?? '{}';
+        return serialized.length <= TOOL_TEXT_LIMIT ? asObject : { truncated: true, text: truncateText(serialized) };
+    }
+    const text = extractContentText(content);
+    return text !== undefined ? { content: truncateText(redact(text)) } : {};
+}
+
+function formatResultText(raw: unknown): string | undefined {
+    if (raw === undefined || raw === null) return undefined;
+    const safe = redactValue(raw);
+    let text: string | undefined;
+    if (typeof safe === 'string') {
+        text = safe;
+    } else if (typeof safe === 'object' && !Array.isArray(safe)) {
+        const value = safe as Record<string, unknown>;
+        const structured = value.structuredContent ?? value.structured_content;
+        text = structured !== undefined && structured !== null
+            ? stringifyValue(structured)
+            : extractContentText(value.content) ?? stringifyValue(value);
+    } else {
+        text = stringifyValue(safe);
+    }
+    return text === undefined ? undefined : truncateText(text);
+}
+
+function formatContentFallback(content: unknown): string | undefined {
+    const text = extractContentText(content);
+    return text === undefined ? undefined : truncateText(redact(text));
+}
+
+function boundMcpFromRawInput(
+    rawInput: unknown,
+    resolveGateway?: (alias: string) => string | undefined,
+): { server: string; tool: string; args: unknown } | undefined {
+    if (!resolveGateway || !rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) return undefined;
+    const input = rawInput as Record<string, unknown>;
+    if (typeof input.ServerName !== 'string' || typeof input.ToolName !== 'string') return undefined;
+    const server = resolveGateway(input.ServerName);
+    return server ? { server, tool: input.ToolName, args: input.Arguments ?? {} } : undefined;
+}
 
 // The installed SDK leaves a request pending if its peer exits. Every RPC is also fenced by its transport.
 function rpc<T>(operation: Promise<T>, signal: AbortSignal, timeoutMs?: number): Promise<T> {
@@ -155,9 +254,22 @@ async function discoverHostedModels(executable: string, defaults: HostedDotSetti
     }
 }
 
+type McpCallRecord = {
+    started: boolean;
+    updateSeq: number;
+    server?: string;
+    tool?: string;
+    args?: unknown;
+    publishedArgs?: string;
+    hasEnd?: boolean;
+    rawResult?: unknown;
+    isError?: boolean;
+};
+
 type LiveTurn = {
     id: string; row: HostedDotInputRow; number: number; text: string; warning: boolean;
     started: boolean; textStream: CodexSessionTextStream; closed: Promise<void>;
+    mcpCalls: Map<string, McpCallRecord>;
 };
 
 export function createAgyHostedBackend(host: HostedDotBackendHost, config: AgyHostedDotConfig, currentServers: () => Servers): HostedDotBackend {
@@ -198,12 +310,52 @@ export function createAgyHostedBackend(host: HostedDotBackendHost, config: AgyHo
                 add(createEnvelope('agent', { t: 'text', text: u.content.text, thinking: true },
                     { id: turn.id + ':thought:' + turn.number++, turn: turn.id }));
             } else if (u.sessionUpdate === 'tool_call') {
-                const name = u.title || 'MCP';
-                add(createEnvelope('agent', { t: 'tool-call-start', call: u.toolCallId, name, title: name, description: name, args: {} },
+                const entry = turn.mcpCalls.get(u.toolCallId) ?? { started: false, updateSeq: 0 };
+                const fromRaw = entry.server && entry.tool && entry.args !== undefined
+                    ? undefined
+                    : boundMcpFromRawInput(u.rawInput, session?.transport.resolveGateway);
+                const server = entry.server ?? fromRaw?.server;
+                const tool = entry.tool ?? fromRaw?.tool;
+                const rawArgs = entry.args ?? fromRaw?.args;
+                let name: string;
+                let args: Record<string, unknown>;
+                if (server && tool) {
+                    name = 'McpTool';
+                    args = formatMcpArgs(server, tool, rawArgs);
+                    entry.server = server;
+                    entry.tool = tool;
+                    entry.args = rawArgs;
+                } else {
+                    name = u.title || 'MCP';
+                    args = formatFallbackStartArgs(u.rawInput, u.content);
+                }
+                const title = server && tool ? `${server}.${tool}` : name;
+                entry.started = true;
+                entry.publishedArgs = stringifyValue(args);
+                turn.mcpCalls.set(u.toolCallId, entry);
+                add(createEnvelope('agent', { t: 'tool-call-start', call: u.toolCallId, name, title, description: title, args },
                     { id: turn.id + ':call:' + u.toolCallId, turn: turn.id }));
-            } else if (u.sessionUpdate === 'tool_call_update' && (u.status === 'completed' || u.status === 'failed')) {
-                add(createEnvelope('agent', { t: 'tool-call-end', call: u.toolCallId, isError: u.status === 'failed' },
-                    { id: turn.id + ':result:' + u.toolCallId, turn: turn.id }));
+            } else if (u.sessionUpdate === 'tool_call_update'
+                && (u.status === 'completed' || u.status === 'failed' || (u.status as string) === 'cancelled')) {
+                const meta = u._meta && typeof u._meta === 'object' && !Array.isArray(u._meta)
+                    ? u._meta as Record<string, unknown> : undefined;
+                const cancelled = (u.status as string) === 'cancelled' || meta?.['happy/toolStatus'] === 'cancelled';
+                const mcp = turn.mcpCalls.get(u.toolCallId);
+                const result = mcp?.hasEnd && mcp.rawResult !== undefined && mcp.rawResult !== null
+                    ? formatResultText(mcp.rawResult)
+                    : u.rawOutput !== undefined && u.rawOutput !== null
+                        ? formatResultText(u.rawOutput)
+                        : formatContentFallback(u.content);
+                const isError = u.status === 'failed' || cancelled || mcp?.isError === true
+                    || (u.rawOutput !== null && typeof u.rawOutput === 'object' && !Array.isArray(u.rawOutput)
+                        && (u.rawOutput as Record<string, unknown>).isError === true);
+                turn.mcpCalls.delete(u.toolCallId);
+                add(createEnvelope('agent', {
+                    t: 'tool-call-end',
+                    call: u.toolCallId,
+                    ...(result !== undefined ? { result } : {}),
+                    isError,
+                }, { id: turn.id + ':result:' + u.toolCallId, turn: turn.id }));
             }
         });
     }
@@ -219,8 +371,41 @@ export function createAgyHostedBackend(host: HostedDotBackendHost, config: AgyHo
         await disconnect();
         if (!state.threadId && (state.creating || state.inputs.some(row => ['dispatching', 'accepted', 'unknown'].includes(row.status))))
             throw Error('hosted_thread_creation_unconfirmed');
-        const native = new AgySession(await openHostedAgyTransport({ executable: config.executable, agyHome: config.agyHome,
-            instructions, servers: nextServers, currentServers }), update);
+        let native!: AgySession;
+        const onMcpToolEvent = (event: HostedAgyMcpToolEvent) => {
+            if (session !== native) return;
+            const turn = live;
+            if (!turn) return;
+            const entry = turn.mcpCalls.get(event.toolCallId) ?? { started: false, updateSeq: 0 };
+            if (event.phase === 'start') {
+                entry.server = event.server;
+                entry.tool = event.tool;
+                entry.args = event.args;
+                turn.mcpCalls.set(event.toolCallId, entry);
+                if (!entry.started) return;
+                const formattedArgs = formatMcpArgs(event.server, event.tool, event.args);
+                const signature = stringifyValue(formattedArgs);
+                if (entry.publishedArgs === signature) return;
+                entry.publishedArgs = signature;
+                host.notificationTransaction(() => {
+                    if (live !== turn) return;
+                    started(turn);
+                    visible(turn);
+                    // Never pass `name` here; the app reducer overwrites `tool.title` when `name` is present.
+                    add(createEnvelope('agent', { t: 'tool-call-update', call: event.toolCallId, args: formattedArgs },
+                        { id: turn.id + ':call-update:' + event.toolCallId + ':' + entry.updateSeq++, turn: turn.id }));
+                });
+                return;
+            }
+            if (event.server !== undefined && entry.server === undefined) entry.server = event.server;
+            if (event.tool !== undefined && entry.tool === undefined) entry.tool = event.tool;
+            entry.hasEnd = true;
+            entry.rawResult = event.rawResult;
+            entry.isError = event.isError;
+            turn.mcpCalls.set(event.toolCallId, entry);
+        };
+        native = new AgySession(await openHostedAgyTransport({ executable: config.executable, agyHome: config.agyHome,
+            instructions, servers: nextServers, currentServers, onMcpToolEvent }), update);
         try {
             await native.start(state.threadId ?? undefined, () => { state.creating = true; host.persist(); });
             // Persist the returned anchor as soon as new/load succeeds, before a separate model RPC can fail.
@@ -289,7 +474,7 @@ export function createAgyHostedBackend(host: HostedDotBackendHost, config: AgyHo
             let settled!: () => void;
             const closed = new Promise<void>(resolve => { settled = resolve; });
             const turn: LiveTurn = { id: 'agy-' + hash([state.epoch, row.id]), row, started: false, number: 0, text: '',
-                warning: false, textStream: new CodexSessionTextStream(), closed };
+                warning: false, textStream: new CodexSessionTextStream(), closed, mcpCalls: new Map() };
             row.status = 'dispatching'; row.turnId = turn.id; row.beforeTurns = []; state.status = 'running';
             host.persist(); // Durable intent precedes the only native send. Never replay it from session/load history.
             live = turn;
@@ -345,7 +530,7 @@ export function createAgyHostedBackend(host: HostedDotBackendHost, config: AgyHo
                     finish('failed', classifyExecutorServiceError(payload));
                 }
                 else { host.markUnconfirmed(row, 'hosted_input_unconfirmed'); host.persist(); }
-            } finally { live = undefined; settled(); }
+            } finally { turn.mcpCalls.clear(); live = undefined; settled(); }
         },
         async abortTurn(options) {
             const turn = live, native = session;

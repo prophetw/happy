@@ -26,6 +26,7 @@ import { didSessionCompleteTurn } from './sessionCompletion';
 import { getSessionAttentionKind, mergeAttentionRecord, readAttentionRecord, reconcileSessionAttention, type RelaySessionAttention, type SessionAttentionRecords } from './sessionAttention';
 import { isWebTabActive } from './webTabTitle';
 import { getSessionActivityAt } from '@/utils/sessionActivity';
+import { mergeActivityTimestamp } from '@slopus/happy-wire';
 import { applySettings, Settings } from "./settings";
 import { LocalSettings, applyLocalSettings } from "./localSettings";
 import { Purchases, customerInfoToPurchases } from "./purchases";
@@ -633,6 +634,11 @@ export const storage = create<StorageState>()((set, get) => {
                 };
                 // Local activity timestamp — preserve in-memory value, else restore from MMKV.
                 const resolvedLastMessageSentAt = state.sessions[session.id]?.lastMessageSentAt ?? savedLastMessageSentAt[session.id];
+                // Server-verified meaningful message timestamp — strictly monotonic across out-of-order updates.
+                const resolvedObservedMeaningfulMessageAt = mergeActivityTimestamp(
+                    existing?.observedMeaningfulMessageAt,
+                    session.observedMeaningfulMessageAt,
+                );
 
                 if (isRigMetadataV1(session.metadata)) {
                     // Happy Agent syncs the whole composer through metadata.
@@ -660,6 +666,7 @@ export const storage = create<StorageState>()((set, get) => {
                         effortLevel: composer && !keepClearedMode ? composer.effortLevel : existing?.effortLevel ?? saved?.effortLevel ?? null,
                         serviceTier: composer && !keepClearedMode ? composer.serviceTier : existing?.serviceTier ?? saved?.serviceTier,
                         lastMessageSentAt: resolvedLastMessageSentAt,
+                        ...(resolvedObservedMeaningfulMessageAt !== undefined ? { observedMeaningfulMessageAt: resolvedObservedMeaningfulMessageAt } : {}),
                     };
                     if (!existing && !adopt && localStamp !== null && (remoteStamp === null || localStamp > remoteStamp)) {
                         pendingComposerWrites.push(session.id);
@@ -679,6 +686,7 @@ export const storage = create<StorageState>()((set, get) => {
                     modelMode: resolvedModelMode,
                     effortLevel: resolvedEffortLevel,
                     lastMessageSentAt: resolvedLastMessageSentAt,
+                    ...(resolvedObservedMeaningfulMessageAt !== undefined ? { observedMeaningfulMessageAt: resolvedObservedMeaningfulMessageAt } : {}),
                 };
             });
 

@@ -15,12 +15,17 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprot
 import { linuxChildPids } from '../codex/taskSleepProcesses';
 import { HostedTaskGateway } from '../codex/hostedDotState';
 
+export type HostedAgyMcpToolEvent =
+    | { phase: 'start'; toolCallId: string; server: string; tool: string; args: Record<string, unknown> }
+    | { phase: 'end'; toolCallId: string; server?: string; tool?: string; rawResult: unknown; isError: boolean };
+
 type Options = {
     executable: string;
     agyHome: string;
     instructions: string;
     servers: Record<string, unknown>;
     currentServers(): Record<string, unknown>;
+    onMcpToolEvent?(event: HostedAgyMcpToolEvent): void;
 };
 
 type McpCall = { ServerName: string; ToolName: string; Arguments: Record<string, unknown> };
@@ -44,7 +49,10 @@ class AgyApprovals {
     private observed = new Map<string, McpCall>();
     private issued = new Set<string>();
     private pending = new Map<string, McpCall>();
-    constructor(private allows: (call: McpCall) => boolean) {}
+    constructor(
+        private allows: (call: McpCall) => boolean,
+        private onReject?: (toolCallId: string, call: McpCall, reason: string) => void,
+    ) {}
 
     reset() {
         this.session = undefined;
@@ -75,7 +83,7 @@ class AgyApprovals {
             const tool = record(params.update);
             const id = tool.toolCallId;
             if (typeof id !== 'string' || !['tool_call', 'tool_call_update'].includes(String(tool.sessionUpdate))) return;
-            if (tool.status === 'completed' || tool.status === 'failed') {
+            if (tool.status === 'completed' || tool.status === 'failed' || tool.status === 'cancelled') {
                 this.observed.delete(id); this.pending.delete(id); return;
             }
             const call = nativeMcpCall(tool);
@@ -91,17 +99,18 @@ class AgyApprovals {
         const option = Array.isArray(params.options) ? params.options.find(o => record(o).kind === kind) : undefined;
         const optionId = record(option).optionId;
         if (accept && typeof optionId === 'string') { this.issued.add(id); this.pending.set(id, call); }
+        else if (typeof id === 'string' && call) this.onReject?.(id, call, 'hosted_agy_tool_not_approved');
         return { jsonrpc: '2.0', id: message.id, result: { outcome: typeof optionId === 'string'
             ? { outcome: 'selected', optionId } : { outcome: 'cancelled' } } };
     }
 
-    consume(call: McpCall) {
+    consume(call: McpCall): string | undefined {
         for (const [id, approved] of this.pending) {
             if (!isDeepStrictEqual(approved, call)) continue;
             this.pending.delete(id);
-            return this.allows(call);
+            return this.allows(call) ? id : undefined;
         }
-        return false;
+        return undefined;
     }
 }
 
@@ -112,7 +121,11 @@ async function writeProfileFile(profile: string, name: string, text: string) {
 }
 
 export async function openHostedAgyTransport(options: Options): Promise<{
-    stream: AcpStream; mcpServers: NewSessionRequest['mcpServers']; idle(): Promise<boolean>; close(): Promise<void>;
+    stream: AcpStream;
+    mcpServers: NewSessionRequest['mcpServers'];
+    resolveGateway?(alias: string): string | undefined;
+    idle(): Promise<boolean>;
+    close(): Promise<void>;
 }> {
     if (!isAbsolute(options.executable) || !isAbsolute(options.agyHome) || !options.instructions.trim()) throw Error('hosted_agy_profile_invalid');
     const servers = HostedTaskGateway.shape.servers.parse(options.servers);
@@ -142,9 +155,24 @@ export async function openHostedAgyTransport(options: Options): Promise<{
         }
         catch { return false; }
     };
+    const emitMcpToolEvent = (event: HostedAgyMcpToolEvent) => {
+        try { options.onMcpToolEvent?.(event); } catch {}
+    };
     const catalogs = new Map<string, Set<string>>();
-    const approvals = new AgyApprovals(call => current(call.ServerName) && catalogs.get(call.ServerName)?.has(call.ToolName) === true);
+    const approvals = new AgyApprovals(
+        call => current(call.ServerName) && catalogs.get(call.ServerName)?.has(call.ToolName) === true,
+        (toolCallId, call, reason) => {
+            const binding = gateways.get(call.ServerName);
+            if (!binding) return;
+            emitMcpToolEvent({ phase: 'end', toolCallId, server: binding.sourceName, tool: call.ToolName, rawResult: reason, isError: true });
+        },
+    );
     const tokens = new Map([...gateways.keys()].map(name => [name, randomBytes(32).toString('base64url')]));
+    const scrubToken = (name: string, text: string) => {
+        const token = tokens.get(name);
+        return token ? text.replaceAll(token, '[REDACTED]') : text;
+    };
+    const resolveGateway = (alias: string) => gateways.get(alias)?.sourceName;
     let activeCalls = 0;
     const clients = new Map<string, { client: Client; transport: StdioClientTransport; ready: Promise<void> }>();
     async function idle() {
@@ -189,10 +217,22 @@ export async function openHostedAgyTransport(options: Options): Promise<{
         });
         server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
             const client = await clientFor(name);
-            if (!approvals.consume({ ServerName: name, ToolName: params.name, Arguments: params.arguments ?? {} })) throw Error('hosted_agy_tool_not_approved');
+            const args = params.arguments ?? {};
+            const toolCallId = approvals.consume({ ServerName: name, ToolName: params.name, Arguments: args });
+            if (!toolCallId) throw Error('hosted_agy_tool_not_approved');
+            const binding = gateways.get(name)!;
             activeCalls++;
-            try { return await client.callTool(params, undefined, { timeout: gateways.get(name)!.config.tool_timeout_sec * 1000 }); }
-            finally { activeCalls--; }
+            emitMcpToolEvent({ phase: 'start', toolCallId, server: binding.sourceName, tool: params.name, args });
+            try {
+                const rawResult = await client.callTool(params, undefined, { timeout: binding.config.tool_timeout_sec * 1000 });
+                emitMcpToolEvent({ phase: 'end', toolCallId, server: binding.sourceName, tool: params.name, rawResult,
+                    isError: record(rawResult).isError === true });
+                return rawResult;
+            } catch (error) {
+                const message = scrubToken(name, error instanceof Error ? error.message : String(error));
+                emitMcpToolEvent({ phase: 'end', toolCallId, server: binding.sourceName, tool: params.name, rawResult: message, isError: true });
+                throw error;
+            } finally { activeCalls--; }
         });
         try {
             await server.connect(transport);
@@ -243,8 +283,25 @@ export async function openHostedAgyTransport(options: Options): Promise<{
         writable: new WritableStream({ async write(message) { approvals.outgoing(message); await writer.write(message); } }),
         readable: raw.readable.pipeThrough(new TransformStream({ async transform(message, controller) {
             const reply = approvals.incoming(message);
-            if (reply) await writer.write(reply); else controller.enqueue(message);
+            if (reply) { await writer.write(reply); return; }
+            // @agentclientprotocol/sdk only accepts pending|in_progress|completed|failed.
+            // Preserve cancelled tool_call_update frames so ClientSideConnection does not drop them with -32602.
+            if ('method' in message && message.method === 'session/update') {
+                const params = record(message.params);
+                const update = record(params.update);
+                if (update.sessionUpdate === 'tool_call_update' && update.status === 'cancelled') {
+                    controller.enqueue({
+                        ...message,
+                        params: {
+                            ...params,
+                            update: { ...update, status: 'failed', _meta: { ...record(update._meta), 'happy/toolStatus': 'cancelled' } },
+                        },
+                    } as AcpMessage);
+                    return;
+                }
+            }
+            controller.enqueue(message);
         } })),
     };
-    return { stream, mcpServers, idle, close };
+    return { stream, mcpServers, resolveGateway, idle, close };
 }

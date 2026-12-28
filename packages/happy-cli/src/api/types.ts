@@ -398,6 +398,8 @@ export type Metadata = {
     text: string,
     updatedAt: number
   },
+  /** Server-verified timestamp of the newest visible chat message for cross-device list display/sorting. */
+  lastMeaningfulMessageAt?: number,
   /** Trusted Happy Control task display and origin metadata. */
   happyTaskRestriction?: 'text' | 'inspect',
   automationTask?: true,

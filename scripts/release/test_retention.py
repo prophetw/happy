@@ -445,7 +445,11 @@ class Rotation(unittest.TestCase):
         path.mkdir(parents=True, mode=0o700)
         (path/'out.log').write_bytes(b'x')
         s.finish(path)
-        self.assertFalse(s.tests())
+        (parent / 'unmarked').mkdir()
+        (parent / 'happy-test-active').mkdir()
+        skipped = []
+        self.assertFalse(s.tests(skipped=skipped))
+        self.assertEqual([row['count'] for row in skipped], [1, 1, 1])
         with patch.object(s, 'DAY', 0):
             s.collect(s.tests)
             token = json.loads(self.log.getvalue().splitlines()[-1])['plan']
@@ -462,6 +466,42 @@ class Rotation(unittest.TestCase):
             (path/'escape').unlink()
             self.assertGreater(s.collect(s.tests, automatic=True), 0)
             self.assertFalse(path.exists())
+
+    def test_accepted_web_duplicate_requires_bound_proof_and_preserves_stage(self):
+        a = self.make(1, 'web')
+        root = s.TESTLOOP / a.request
+        stage = root / 'web-artifact'
+        stage.mkdir(parents=True)
+        (stage / 'backup').write_bytes(b'kept')
+        target = dict(indexSHA256='a'*64, sourceSHA=self.rev)
+        receipt = root / 'receipt.json'
+        m.write(receipt, dict(component='web', requestId=a.request, storageVersion=1, direction='forward',
+                status='deployed_pending_acceptance', target=target, readback=target, artifact=str(stage),
+                pins=dict(manifestSHA256=m.sha(a.out / 'manifest.json'))))
+        pub = dict(target='web', request=a.request, sourceSHA=self.rev, seal=a.seal, receipt=m.sha(receipt))
+        m.write(a.out / 'published.json', pub)
+        proof = dict(state='released', id=a.request, sourceSHA=self.rev, receiptSHA256=pub['receipt'])
+        marker = root / 'web-stage-result.json'
+        plan = lambda: r.redundant('web', time.time() + 3601, [])
+        self.assertFalse(plan())
+        for bad in [dict(id='another'), dict(state='review'), dict(receiptSHA256='changed')]:
+            marker.write_text(json.dumps({**proof, **bad}))
+            self.assertFalse(plan())
+        marker.write_text(json.dumps(proof))
+        self.assertFalse(r.redundant('web', time.time(), []))
+        (root / '.keep').touch()
+        self.assertFalse(plan())
+        (root / '.keep').unlink()
+        self.assertEqual(set(plan()), {a.out / 'artifact'})
+        (a.out / 'artifact' / 'file').write_text('unsaved')
+        self.assertFalse(plan())
+        (a.out / 'artifact' / 'file').write_text(self.rev)
+        estimate = s.collect(plan, return_details=True)['estimatedBytes']
+        self.assertGreater(estimate, 0)
+        self.assertEqual(s.collect(plan, automatic=True), estimate)
+        self.assertEqual(s.collect(plan, automatic=True), 0)
+        self.assertEqual((stage / 'backup').read_bytes(), b'kept')
+        self.assertTrue(receipt.exists() and marker.exists() and (a.out / 'release.json').exists())
 
     def test_web_cache_and_backup(self):
         import gzip

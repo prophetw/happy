@@ -28,7 +28,7 @@ vi.mock('@/utils/platform', () => ({ isRunningOnMac: () => false }));
 vi.mock('@/sync/apiSocket', () => ({ apiSocket: { request: mocks.request }, getCurrentAppState: () => 'active', getHappyClientId: () => 'test' }));
 vi.mock('@/sync/webTabTitle', () => ({ notifyUnreadMessage: vi.fn() }));
 vi.mock('@/sync/storage', () => ({ storage: { getState: () => mocks.state } }));
-vi.mock('@/sync/ops', () => ({ sessionSetAgentModes: vi.fn() }));
+vi.mock('@/sync/ops', () => ({ sessionSetAgentModes: vi.fn(), sessionUpdateLastMeaningfulMessageAt: vi.fn(async () => {}) }));
 vi.mock('@/sync/rigComposer', () => ({ rigComposerClear: mocks.clearDraft }));
 vi.mock('@/sync/persistence', () => ({ loadPendingSettings: () => ({}), savePendingSettings: vi.fn() }));
 vi.mock('@/sync/revenueCat', () => ({ RevenueCat: {}, LogLevel: {}, PaywallResult: {} }));

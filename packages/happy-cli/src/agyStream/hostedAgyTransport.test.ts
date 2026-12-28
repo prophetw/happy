@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
-import { openHostedAgyTransport } from './hostedAgyTransport';
+import { openHostedAgyTransport, type HostedAgyMcpToolEvent } from './hostedAgyTransport';
 
 it('binds gateway calls to the prompt and retries only the failed MCP close', async () => {
     const root = await mkdtemp(join(tmpdir(), 'hosted-agy-authority-'));
@@ -37,11 +37,15 @@ for await(const text of createInterface({input:process.stdin})) {
     const sourceName = 'happy_mcp-139600ec-9661-4adc-9b81-3f074bba36b1';
     const servers = { [sourceName]: descriptor, happy_second: descriptor };
     let current: Record<string, unknown> = servers;
+    const mcpEvents: HostedAgyMcpToolEvent[] = [];
     const peer = await openHostedAgyTransport({ executable, agyHome: join(root, 'profile'),
-        instructions: 'Fixture duty', servers, currentServers: () => current });
+        instructions: 'Fixture duty', servers, currentServers: () => current,
+        onMcpToolEvent: event => { mcpEvents.push(event); } });
     try {
         const http = peer.mcpServers[0];
         if (!('url' in http)) throw Error('HTTP MCP endpoint missing');
+        const gatewayToken = http.headers[0].value.replace(/^Bearer\s+/, '');
+        expect(peer.resolveGateway?.(http.name)).toBe(sourceName);
         expect(('mcp_' + sourceName + '_happy_create_task').length).toBeGreaterThan(64);
         expect('mcp_' + http.name + '_happy_create_task').toMatch(/^[a-zA-Z0-9_-]{1,64}$/);
         const exchange = async (method: string, params: unknown, authenticated = true, endpoint = http) => {
@@ -77,6 +81,14 @@ for await(const text of createInterface({input:process.stdin})) {
         await writeFile(calls + '.release', '');
         expect((await request).body).toMatchObject({ result: { content: [{ text: 'fixture receipt' }] } });
         expect(await peer.idle()).toBe(true);
+        expect(mcpEvents.some(e => e.phase === 'end' && e.toolCallId === 'one' && e.server === sourceName
+            && e.tool === 'read' && e.isError === true && e.rawResult === 'hosted_agy_tool_not_approved')).toBe(true);
+        expect(mcpEvents.some(e => e.phase === 'start' && e.toolCallId === 'one' && e.server === sourceName
+            && e.tool === 'read' && Object.keys(e.args).length === 0)).toBe(true);
+        expect(mcpEvents.some(e => e.phase === 'end' && e.toolCallId === 'one' && e.server === sourceName
+            && e.tool === 'read' && e.isError === false
+            && (e.rawResult as { content?: Array<{ text?: string }> })?.content?.[0]?.text === 'fixture receipt')).toBe(true);
+        expect(JSON.stringify(mcpEvents)).not.toContain(gatewayToken);
         expect((await invoke()).body).toHaveProperty('error');
         expect(await ask(native, native)).toBe('yes');
         current = { [sourceName]: { ...descriptor, args: [gateway, 'different-target'] } };
@@ -99,6 +111,97 @@ for await(const text of createInterface({input:process.stdin})) {
         expect(close).toHaveBeenCalledTimes(3);
         expect(close.mock.instances[2]).toBe(close.mock.instances[0]);
         for (const pid of pids) expect(() => process.kill(pid, 0)).toThrow(/ESRCH/);
+    } finally {
+        vi.restoreAllMocks();
+        await peer.close();
+        await rm(root, { recursive: true, force: true });
+    }
+});
+
+it('reports dot_memory business isError results and thrown errors without leaking bearer tokens', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'hosted-agy-events-'));
+    const executable = join(root, 'agent.mjs'), gateway = join(root, 'gateway.mjs');
+    const fixture = "import {createInterface} from 'node:readline';\nconst line=(m)=>console.log(JSON.stringify({jsonrpc:'2.0',...m}));\n";
+    await writeFile(executable, '#!' + process.execPath + '\n' + fixture + `
+for await (const text of createInterface({input:process.stdin})) {
+    const m=JSON.parse(text);
+    if(m.method==='session/prompt') {
+        const {sessionId,callId,tool,cancelUpdate}=m.params;
+        if(cancelUpdate) { line({method:'session/update',params:{sessionId,update:cancelUpdate}}); continue; }
+        line({method:'session/update',params:{sessionId,update:{...tool,sessionUpdate:'tool_call',toolCallId:callId,status:'in_progress'}}});
+        line({id:'ask',method:'session/request_permission',params:{sessionId,toolCall:{...tool,toolCallId:callId,status:'pending'},options:[
+            {kind:'allow_once',optionId:'yes'}, {kind:'reject_once',optionId:'no'}]}});
+    } else if(m.id==='ask') line({method:'fixture/decision',params:m.result});
+}`, { mode: 0o700 });
+    await writeFile(gateway, fixture + `
+for await(const text of createInterface({input:process.stdin})) {
+    const m=JSON.parse(text); if(!('id' in m))continue;
+    if(m.method==='initialize') line({id:m.id,result:{protocolVersion:m.params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:'mem',version:'1'}}});
+    else if(m.method==='tools/list') line({id:m.id,result:{tools:[{name:'dot_memory_recall',inputSchema:{type:'object',properties:{}}}]}});
+    else if(m.method==='tools/call') {
+        if(m.params.arguments?.mode==='throw') line({id:m.id,error:{code:-32000,message:'boom '+(m.params.arguments.echo ?? '')}});
+        else line({id:m.id,result:{isError:true,content:[{type:'text',text:'{"ok":false,"error":{"code":"unavailable"}}'}]}});
+    } else line({id:m.id,result:{}});
+}`);
+    const servers = { dot_memory: { command: process.execPath, args: [gateway],
+        startup_timeout_sec: 30, tool_timeout_sec: 30, required: true, default_tools_approval_mode: 'approve' } };
+    const mcpEvents: HostedAgyMcpToolEvent[] = [];
+    const peer = await openHostedAgyTransport({ executable, agyHome: join(root, 'profile'),
+        instructions: 'Memory duty', servers, currentServers: () => servers,
+        onMcpToolEvent: event => { mcpEvents.push(event); } });
+    try {
+        const http = peer.mcpServers[0];
+        if (!('url' in http)) throw Error('HTTP MCP endpoint missing');
+        const bearerToken = http.headers[0].value.replace(/^Bearer\s+/, '');
+        expect(peer.resolveGateway?.(http.name)).toBe('dot_memory');
+        expect(peer.resolveGateway?.('unknown-alias')).toBeUndefined();
+        const exchange = async (method: string, params: unknown) => {
+            const res = await fetch(http.url, { method: 'POST', headers: { 'content-type': 'application/json',
+                accept: 'application/json, text/event-stream', authorization: http.headers[0].value },
+                body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
+            return await res.json();
+        };
+        await exchange('tools/list', {});
+        const reader = peer.stream.readable.getReader(), writer = peer.stream.writable.getWriter();
+        const approveAndCall = async (callId: string, toolArgs: Record<string, unknown>) => {
+            const call = { ServerName: http.name, ToolName: 'dot_memory_recall', Arguments: toolArgs };
+            await writer.write({ jsonrpc: '2.0', id: 1, method: 'session/prompt',
+                params: { sessionId: 'native', callId, tool: { name: 'call_mcp_tool', kind: 'execute', args: call, rawInput: call } } });
+            for (;;) {
+                const { value } = await reader.read();
+                if (!value) throw Error('unexpected EOF');
+                if ('method' in value && value.method === 'fixture/decision') {
+                    expect((value.params as { outcome: { optionId: string } }).outcome.optionId).toBe('yes');
+                    break;
+                }
+            }
+            return await exchange('tools/call', { name: 'dot_memory_recall', arguments: toolArgs });
+        };
+
+        const business = await approveAndCall('call-biz-err', { query: 'prefs' });
+        expect(business).toMatchObject({ result: { isError: true } });
+        expect(mcpEvents.slice(-2)).toMatchObject([
+            { phase: 'start', toolCallId: 'call-biz-err', server: 'dot_memory', tool: 'dot_memory_recall', args: { query: 'prefs' } },
+            { phase: 'end', toolCallId: 'call-biz-err', server: 'dot_memory', tool: 'dot_memory_recall', isError: true,
+                rawResult: { isError: true, content: [{ type: 'text', text: '{"ok":false,"error":{"code":"unavailable"}}' }] } },
+        ]);
+
+        const thrown = await approveAndCall('call-throw', { mode: 'throw', echo: bearerToken });
+        expect(thrown).toHaveProperty('error');
+        const throwEnd = mcpEvents.at(-1);
+        expect(throwEnd).toMatchObject({ phase: 'end', toolCallId: 'call-throw', server: 'dot_memory', tool: 'dot_memory_recall', isError: true });
+        expect(String(throwEnd?.phase === 'end' ? throwEnd.rawResult : '')).toContain('boom');
+        expect(String(throwEnd?.phase === 'end' ? throwEnd.rawResult : '')).toContain('[REDACTED]');
+        expect(JSON.stringify(mcpEvents.filter(e => e.phase === 'end'))).not.toContain(bearerToken);
+
+        await writer.write({ jsonrpc: '2.0', id: 2, method: 'session/prompt',
+            params: { sessionId: 'native', cancelUpdate: { sessionUpdate: 'tool_call_update', toolCallId: 'cancel-1', status: 'cancelled' } } });
+        const { value: cancelledMsg } = await reader.read();
+        expect(cancelledMsg).toMatchObject({
+            method: 'session/update',
+            params: { sessionId: 'native', update: { sessionUpdate: 'tool_call_update', toolCallId: 'cancel-1',
+                status: 'failed', _meta: { 'happy/toolStatus': 'cancelled' } } },
+        });
     } finally {
         vi.restoreAllMocks();
         await peer.close();

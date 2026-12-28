@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { collectingWorkResult, dotProjectError, dotsWorkspaceCommandTarget, formatDotCloneWarning, projectTestloopDotsMessages, readTestloopDotsMetadata, testloopDotsCommand, testloopDotsLimitsText,
-    TestloopDotsRequestSchema, TESTLOOP_DOTS_PREFIX, testloopWorkQueueReason, testloopWorkStatus } from './testloopDots';
+    TestloopDotsRequestSchema, TESTLOOP_DOTS_PREFIX, testloopWorkQueueReason, testloopWorkStatus, dotSupplementReceipt } from './testloopDots';
 
 const workspaceId = '11111111-1111-4111-8111-111111111111';
 const otherWorkspace = '22222222-2222-4222-8222-222222222222';
@@ -412,6 +412,12 @@ it('supports selectable claude chat agent and agentModelOptions while keeping co
 });
 
 it('maps pre-dispatch denial reasons concretely without misattributing them to authorization revocation', () => {
+    expect(dotSupplementReceipt.parse({ requestID: 'pending-note', delivery: 'turn-only', status: 'pending' }).delivery).toBe('turn-only');
+    expect(testloopWorkQueueReason('DOT_AGENT_NOT_ALLOWED')).toMatch(/执行器.*机器与派活/);
+    expect(testloopWorkQueueReason('mandate_session_operation_unknown')).toMatch(/原会话.*上一次请求.*不要重复发送/);
+    expect(testloopWorkQueueReason('mandate_concurrency_limit')).toMatch(/并发上限，未入队.*不会自动执行.*等待空出名额/);
+    expect(testloopWorkQueueReason('mandate_session_not_owned')).toContain('不能跨授权续办');
+    expect(testloopWorkQueueReason('DOT_PERMISSION_NOT_ALLOWED')).toContain('权限');
     expect(testloopWorkQueueReason('OPTION_DENIED')).toContain('启动选项');
     expect(testloopWorkQueueReason('OPTION_DENIED')).not.toContain('执行授权已失效');
     expect(testloopWorkQueueReason('SCOPE_DENIED')).toContain('授权范围');

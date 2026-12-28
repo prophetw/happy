@@ -737,25 +737,27 @@ def finish(path):
     write(path / '.discard.json', dict(owner=identity(path), ended=time.time(), files=fingerprint(files)))
 
 
-def tests():
+def tests(skipped=None):
     jobs = {}
     for parent in E2E:
         if not parent.exists():
             continue
         identity(parent)
-        unowned = 0
+        unowned = unfinished = protected = 0
         for path in sorted(parent.iterdir()):
             if not path.name.startswith('happy-test-') or not path.is_dir() or path.is_symlink():
                 unowned += 1
                 continue
             marker = path / '.discard.json'
             if not marker.exists():
+                unfinished += 1
                 emit(path=str(path), retained='未结束或未登记')
                 continue
             private(path)
             identity(marker)
             rec = read(marker)
             if max(marker.stat().st_mtime, rec['ended']) + 30 * DAY > time.time():
+                protected += 1
                 emit(path=str(path), retained='测试保留期 30 天')
                 continue
             files = [f for f in inventory(path) if f['path'] != marker.name]
@@ -763,6 +765,11 @@ def tests():
             jobs[path] = (sha(marker), False)
         if unowned:
             emit(path=str(parent), retained='非专用临时测试目录', count=unowned)
+        if skipped is not None:
+            for count, reason in ((unowned, '未登记为可丢弃的验收产物'), (unfinished, '缺少测试结束凭据'),
+                                  (protected, '测试保留期 30 天')):
+                if count:
+                    skipped.append(dict(category='e2e', path=str(parent), count=count, reason=reason))
     return jobs
 
 

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { dispatchGuidance, dispatchRefusals } from '../utils/dotDispatchTool';
 import { dispatchModelOptionSchema, codeBuddyModelEfforts, defaultCodeBuddyEffort, resolveUniqueModelKey, workspaceCreationScopeSchema, workspaceCardTargetSchema, workspaceCloseoutChoice, workspaceDeliveryReceiptSchema, workspaceReleaseKindSchema } from '@slopus/happy-wire';
 
 export const TESTLOOP_DOTS_PREFIX = 'TESTLOOP_DOTS_V1\n';
@@ -315,7 +316,7 @@ const hostedWorkerInstructions = z.object({
     inputDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
 }).refine(value => Boolean(value.account || value.dot), 'hosted_worker_instructions_empty');
 export const dotSupplementReceipt = z.object({
-    delivery: z.enum(['immediate', 'queue', 'continue', 'confirm']).optional(),
+    delivery: z.enum(['immediate', 'queue', 'continue', 'confirm', 'turn-only']).optional(),
     requestID: dispatchTargetID, turnID: z.string().min(1).max(200).optional(),
     status: z.enum(['delivered', 'pending', 'queued', 'failed']), reason: z.string().max(500).optional(),
 });
@@ -608,6 +609,7 @@ export function testloopWorkStatus(task: WorkStatus) {
 }
 
 export function testloopWorkQueueReason(reason: string): string {
+    if (Object.hasOwn(dispatchRefusals, reason)) return dispatchRefusals[reason] + '。' + dispatchGuidance(reason);
     if (reason.startsWith('execution_unavailable:')) return reason.endsWith(':UNSUPPORTED_VERSION')
         ? '执行端协议版本不匹配；交办已保留，版本匹配后自动继续。'
         : `执行条件暂未满足（${reason.slice('execution_unavailable:'.length)}），系统会自动重新核对。`;

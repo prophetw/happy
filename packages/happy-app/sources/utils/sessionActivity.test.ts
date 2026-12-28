@@ -52,4 +52,25 @@ describe('getSessionActivityAt', () => {
         }));
         expect(value).toBe(200);
     });
+
+    it('keeps the newest server-verified timestamp across published and observed updates', () => {
+        expect(getSessionActivityAt(session({
+            metadata: { path: '/repo', host: 'host', lastMeaningfulMessageAt: 200 },
+            observedMeaningfulMessageAt: 900,
+            lastMessageSentAt: 1500,
+        }))).toBe(900);
+
+        expect(getSessionActivityAt(session({
+            metadata: { path: '/repo', host: 'host', lastMeaningfulMessageAt: 900 },
+            observedMeaningfulMessageAt: 200,
+        }))).toBe(900);
+    });
+
+    it('ignores invalid timestamps and falls back cleanly', () => {
+        expect(getSessionActivityAt(session({
+            metadata: { path: '/repo', host: 'host', lastMeaningfulMessageAt: 0 },
+            observedMeaningfulMessageAt: Number.NaN,
+            lastMessageSentAt: 300,
+        }))).toBe(300);
+    });
 });
