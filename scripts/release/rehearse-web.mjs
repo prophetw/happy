@@ -1,5 +1,6 @@
 // Exercise TestLoop's real backup, copy, readback and rollback with synthetic local evidence.
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -13,7 +14,11 @@ const { prepareWebStage, webStage } = await import(pathToFileURL(join(peer, 'scr
 const hash = data => createHash('sha256').update(data).digest('hex');
 const live = join(directory, 'fixture');
 const config = JSON.parse(readFileSync(join(artifact, 'release.json')));
-const old = 'a'.repeat(40);
+// The managed publisher verifies ancestry for the isolated rollback exercise too.
+assert.match(config.sourceSHA, /^[a-f0-9]{40}$/);
+const old = execFileSync('git', ['rev-parse', '--verify', config.sourceSHA + '^1'], {
+    cwd: new URL('../../', import.meta.url), encoding: 'utf8', timeout: 10000,
+}).trim();
 const js = '_expo/static/js/web/baseline.js';
 const html = '<head><script>window.__HAPPY_CONFIG__={"serverUrl":"https://szsp.suitbim.com.cn:7100/home-relay"};</script></head>' +
     '<script src="/happy/' + js + '"></script>';
@@ -50,7 +55,7 @@ try {
     const result = await runRelease('deploy', id, {
         ...receipt, component: 'web', artifact: stage, acceptanceScope: 'temporary test'
     }, sandbox);
-    assert.equal(result.status, 'deployed_pending_acceptance', result.error);
+    assert.equal(result.status, 'deployed_pending_acceptance', result.error ?? result.wait?.reason);
     const manifestEntries = JSON.parse(readFileSync(join(artifact, 'manifest.json')));
     for (const file of manifestEntries) {
         assert.equal(hash(readFileSync(join(live, file.path))), file.sha256);
