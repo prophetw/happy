@@ -26,6 +26,7 @@ import type { HappyAgentSpawnTarget } from './happyAgentSpawn';
 import { encodeBase64 } from '@/encryption/base64';
 import { readTestloopDotsMetadata } from './testloopDots';
 import { isSleepingSession } from './sessionArchive';
+import { normalizeActivityTimestamp } from '@slopus/happy-wire';
 
 export type { SessionAgentModesPatch };
 
@@ -976,6 +977,7 @@ async function sessionUpdateMetadata(
     sessionId: string,
     apply: (metadata: Record<string, unknown>) => Record<string, unknown>,
     maxRetries: number = 3,
+    options?: { skipIfUnchanged?: boolean },
 ): Promise<void> {
     const encryption = sync.encryption.getSessionEncryption(sessionId);
     const session = storage.getState().sessions[sessionId];
@@ -984,7 +986,13 @@ async function sessionUpdateMetadata(
     }
 
     let currentVersion = session.metadataVersion;
-    let currentMetadata = apply({ ...session.metadata });
+    const baseMetadata = options?.skipIfUnchanged
+        ? session.metadata as unknown as Record<string, unknown>
+        : { ...session.metadata };
+    let currentMetadata = apply(baseMetadata);
+    if (options?.skipIfUnchanged && currentMetadata === baseMetadata) {
+        return;
+    }
     for (let attempt = 0; attempt < maxRetries; attempt++) {
         const encrypted = await encryption.encryptRaw(currentMetadata);
         const result = await apiSocket.emitWithAck<{
@@ -1008,9 +1016,41 @@ async function sessionUpdateMetadata(
             throw new Error('Failed to decrypt latest session metadata');
         }
         currentMetadata = apply(latest);
+        if (options?.skipIfUnchanged && currentMetadata === latest) {
+            return;
+        }
     }
 
     throw new Error(`Failed to update session metadata after ${maxRetries} retries due to version conflicts`);
+}
+
+const pendingMeaningfulMessageWrites = new Map<string, number>();
+
+/** Monotonically publishes a server-verified meaningful chat timestamp across devices. */
+export async function sessionUpdateLastMeaningfulMessageAt(
+    sessionId: string,
+    timestamp: number,
+    maxRetries: number = 3,
+): Promise<void> {
+    const next = normalizeActivityTimestamp(timestamp);
+    if (next === undefined) return;
+    const session = storage.getState().sessions[sessionId];
+    const current = normalizeActivityTimestamp(session?.metadata?.lastMeaningfulMessageAt) ?? 0;
+    const inFlight = pendingMeaningfulMessageWrites.get(sessionId) ?? 0;
+    if (next <= current || next <= inFlight) return;
+    pendingMeaningfulMessageWrites.set(sessionId, next);
+    try {
+        await sessionUpdateMetadata(sessionId, metadata => {
+            const latest = normalizeActivityTimestamp(metadata.lastMeaningfulMessageAt) ?? 0;
+            const target = Math.max(next, pendingMeaningfulMessageWrites.get(sessionId) ?? 0);
+            if (target <= latest) return metadata;
+            return { ...metadata, lastMeaningfulMessageAt: target };
+        }, maxRetries, { skipIfUnchanged: true });
+    } finally {
+        if (pendingMeaningfulMessageWrites.get(sessionId) === next) {
+            pendingMeaningfulMessageWrites.delete(sessionId);
+        }
+    }
 }
 
 /**

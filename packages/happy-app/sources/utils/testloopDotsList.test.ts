@@ -77,6 +77,18 @@ describe('Dots presentation does not imply an unknown development machine', () =
         expect(group.sessions.map(s => s.id)).toEqual(['workspace', 'dot']);
         expect(buildTestloopDotsListItem([archivedWs, archivedDot], row)).toBeNull();
     });
+    it('keeps workspace pinned first and orders Dots by lastActivityAt descending then id', () => {
+        const dotOld = session('dot-old', { schemaVersion: 1, kind: 'dot', workspaceId, workspaceSessionId: 'workspace', dotId: '11909737-fb01-4dbb-9bf0-d6cf344e8531' });
+        const dotNew = session('dot-new', { schemaVersion: 1, kind: 'dot', workspaceId, workspaceSessionId: 'workspace', dotId: '11909737-fb01-4dbb-9bf0-d6cf344e8532' });
+        const dotTieA = session('dot-tie-a', { schemaVersion: 1, kind: 'dot', workspaceId, workspaceSessionId: 'workspace', dotId: '11909737-fb01-4dbb-9bf0-d6cf344e8533' });
+        const dotTieB = session('dot-tie-b', { schemaVersion: 1, kind: 'dot', workspaceId, workspaceSessionId: 'workspace', dotId: '11909737-fb01-4dbb-9bf0-d6cf344e8534' });
+        const stamps: Record<string, number> = { workspace: 100, 'dot-old': 200, 'dot-new': 900, 'dot-tie-a': 500, 'dot-tie-b': 500 };
+        const group = buildTestloopDotsListItem(
+            [dotOld, dotTieB, dotNew, workspace, dotTieA],
+            value => ({ ...row(value), lastActivityAt: stamps[value.id] }),
+        )!;
+        expect(group.sessions.map(s => s.id)).toEqual(['workspace', 'dot-new', 'dot-tie-a', 'dot-tie-b', 'dot-old']);
+    });
 });
 
 

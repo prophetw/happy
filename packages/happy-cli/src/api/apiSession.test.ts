@@ -564,6 +564,77 @@ describe('ApiSessionClient v3 messages API migration', () => {
         } finally { await client.close(); }
     });
 
+    it('skips emitting metadata updates when skipIfUnchanged returns the same reference', async () => {
+        const client = new ApiSessionClient('fake-token', session, undefined, { commonHandlers: false, receive: { afterSeq: 0, onMessage: () => {} } });
+        try {
+            mockSocket.emitWithAck.mockClear();
+            await client.updateMetadata(metadata => metadata, undefined, true);
+            expect(mockSocket.emitWithAck).not.toHaveBeenCalled();
+        } finally { await client.close(); }
+    });
+
+    it('scans backward for the newest meaningful message timestamp and ignores non-chat rows', async () => {
+        const client = new ApiSessionClient('fake-token', session, undefined, { commonHandlers: false });
+        const enc = (body: unknown) => encodeBase64(encrypt(session.encryptionKey, session.encryptionVariant, body));
+        mockAxiosGet
+            .mockResolvedValueOnce({
+                data: {
+                    hasMore: true,
+                    messages: [
+                        { id: 'e3', seq: 5, localId: null, createdAt: 9000, updatedAt: 9000, content: { t: 'encrypted', c: enc({ role: 'session', content: { type: 'session', data: { id: 'e3', time: 9000, role: 'agent', turn: 't1', ev: { t: 'turn-end', status: 'completed' } } } }) } },
+                        { id: 'e2', seq: 4, localId: null, createdAt: 8000, updatedAt: 8000, content: { t: 'encrypted', c: enc({ role: 'session', content: { type: 'session', data: { id: 'e2', time: 8000, role: 'agent', turn: 't1', ev: { t: 'tool-call-start', call: 'c1', name: 'bash', title: 'bash', description: 'run', args: {} } } } }) } },
+                    ],
+                },
+            })
+            .mockResolvedValueOnce({
+                data: {
+                    hasMore: false,
+                    messages: [
+                        { id: 'm2', seq: 3, localId: null, createdAt: 7000, updatedAt: 7000, content: { t: 'encrypted', c: enc({ role: 'session', content: { type: 'session', data: { id: 'm2', time: 7000, role: 'agent', turn: 't1', ev: { t: 'text', text: '09:03 回复' } } } }) } },
+                        { id: 'm1', seq: 2, localId: null, createdAt: 6000, updatedAt: 6000, content: { t: 'encrypted', c: enc({ role: 'user', content: { type: 'text', text: '你好' } }) } },
+                    ],
+                },
+            });
+        try {
+            expect(await client.findLatestMeaningfulMessageAt({ maxPages: 3, pageSize: 2 })).toBe(7000);
+            expect(mockAxiosGet).toHaveBeenCalledTimes(2);
+            expect(mockAxiosGet.mock.calls[0]?.[1]?.params).toEqual({ before_seq: 2_147_483_647, limit: 2 });
+            expect(mockAxiosGet.mock.calls[1]?.[1]?.params).toEqual({ before_seq: 4, limit: 2 });
+        } finally { await client.close(); }
+    });
+
+    it('passes server createdAt to receive.onMessage and onMessageCommitted', async () => {
+        const received: any[] = [];
+        const committed: any[] = [];
+        const enc = (body: unknown) => encodeBase64(encrypt(session.encryptionKey, session.encryptionVariant, body));
+        mockAxiosGet.mockResolvedValue({
+            data: {
+                hasMore: false,
+                messages: [
+                    { id: 'in-1', seq: 1, localId: 'l-in', createdAt: 4200, updatedAt: 4200, content: { t: 'encrypted', c: enc({ role: 'user', content: { type: 'text', text: 'hi' } }) } },
+                ],
+            },
+        });
+        mockAxiosPost.mockImplementation(async (_url, body) => ({
+            data: {
+                messages: body.messages.map((row: any, idx: number) => ({
+                    id: `out-${idx}`, seq: 2 + idx, localId: row.localId, createdAt: 5500 + idx, updatedAt: 5500 + idx,
+                })),
+            },
+        }));
+        const client = new ApiSessionClient('fake-token', session, undefined, {
+            commonHandlers: false,
+            receive: { afterSeq: 0, onMessage: msg => { received.push(msg); } },
+            onMessageCommitted: info => { committed.push(info); },
+        });
+        try {
+            await (client as any).fetchMessages();
+            expect(received[0]).toMatchObject({ id: 'in-1', seq: 1, createdAt: 4200 });
+            client.sendSessionProtocolMessage({ id: 'env-1', time: 5000, role: 'agent', turn: 't1', ev: { t: 'text', text: 'ok' } });
+            await vi.waitFor(() => expect(committed).toEqual([expect.objectContaining({ seq: 2, createdAt: 5500 })]));
+        } finally { await client.close(); }
+    });
+
     it('registers core socket handlers and connects', () => {
         new ApiSessionClient('fake-token', session);
 

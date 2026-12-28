@@ -14,7 +14,7 @@ import { z } from 'zod';
 import { acquireHostedFileLock, assertSafeHostedPath, hostedAbsolutePathSchema, isHostedAbsolutePath, isHostedPrivateFileStat, readHostedCachedSession } from './hostedPlatform';
 import { mkdirSync, existsSync, lstatSync, realpathSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { classifyCodexErrorInfo, classifyExecutorServiceError, createEnvelope, executorFailureWire, readDotGlobalInstructions, type DotGlobalInstructions } from '@slopus/happy-wire';
+import { classifyCodexErrorInfo, classifyExecutorServiceError, createEnvelope, executorFailureWire, isMeaningfulSessionMessage, normalizeActivityTimestamp, readDotGlobalInstructions, type DotGlobalInstructions } from '@slopus/happy-wire';
 import { readCodexModelCatalog } from './discoverModels';
 import { CodexAppServerClient, CodexRpcError, CodexTurnSpeedError } from './codexAppServerClient';
 import { ApiClient } from '../api/api';
@@ -640,6 +640,62 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
     let delivery: HostedOutputDelivery | undefined;
     let notificationDepth = 0, notificationDirty = false, logicalBytes = 0;
     let ackTimer: ReturnType<typeof setTimeout> | undefined;
+    let knownMeaningfulAt = 0;
+    let pendingMeaningfulAt = 0;
+    let meaningfulWriteInFlight = false;
+    let meaningfulFlushPending = false;
+    let meaningfulTimer: ReturnType<typeof setTimeout> | undefined;
+    let sessionReadyForMeaningful = false;
+    const activeOutputMeta = new Map<string, { meaningful: boolean; turnEnd: boolean; flushNow: boolean }>();
+    const flushMeaningfulMessageAt = async (): Promise<void> => {
+        clearTimeout(meaningfulTimer);
+        meaningfulTimer = undefined;
+        if (!sessionReadyForMeaningful || !session) return;
+        if (meaningfulWriteInFlight) {
+            meaningfulFlushPending = true;
+            return;
+        }
+        if (pendingMeaningfulAt <= knownMeaningfulAt) return;
+        const target = pendingMeaningfulAt;
+        meaningfulWriteInFlight = true;
+        let retry = false;
+        try {
+            await session.updateMetadata(value => {
+                const current = normalizeActivityTimestamp(value.lastMeaningfulMessageAt) ?? 0;
+                const desired = Math.max(target, pendingMeaningfulAt);
+                if (desired <= current) {
+                    knownMeaningfulAt = Math.max(knownMeaningfulAt, current);
+                    return value;
+                }
+                return { ...value, lastMeaningfulMessageAt: desired };
+            }, undefined, true);
+            knownMeaningfulAt = Math.max(knownMeaningfulAt, target);
+            if (pendingMeaningfulAt > knownMeaningfulAt) retry = true;
+        } catch {
+            // Best-effort metadata mirror; never block or fail the hosted Dot turn.
+        } finally {
+            meaningfulWriteInFlight = false;
+            const followUp = meaningfulFlushPending || retry;
+            meaningfulFlushPending = false;
+            if (followUp && sessionReadyForMeaningful && pendingMeaningfulAt > knownMeaningfulAt) {
+                void flushMeaningfulMessageAt();
+            }
+        }
+    };
+    const noteMeaningfulMessageAt = (candidate: unknown, immediate = false) => {
+        const ts = normalizeActivityTimestamp(candidate);
+        if (ts === undefined || ts <= Math.max(knownMeaningfulAt, pendingMeaningfulAt)) return;
+        pendingMeaningfulAt = ts;
+        if (!sessionReadyForMeaningful) return;
+        if (immediate) {
+            void flushMeaningfulMessageAt();
+        } else if (!meaningfulTimer) {
+            meaningfulTimer = setTimeout(() => {
+                meaningfulTimer = undefined;
+                void flushMeaningfulMessageAt();
+            }, 1000);
+        }
+    };
     let ackWaiters: Array<{ resolve: () => void; reject: (error: unknown) => void }> = [];
     const observe = process.env.HAPPY_HOSTED_STREAM_STATS === '1';
     const stats = { commits: 0, commitMs: 0, frames: 0, unchangedFrames: 0 };
@@ -971,6 +1027,9 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
             addOutput(state, receipt);
         }
         advanceAfterSeq(message); persist();
+        if (parsed.success && !failure && isMeaningfulSessionMessage(message.body)) {
+            noteMeaningfulMessageAt(message.createdAt, true);
+        }
         refreshInputStatus();
         wakeLoop();
     };
@@ -1209,7 +1268,13 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
         }
         if (sqlite && reclaimDeliveredOutputPrefix(state)) persist();
         session = new ApiSessionClient(credentials.token, attached, undefined, {
-            serverUrl: config.serverUrl, commonHandlers: false, receive: { afterSeq: state.afterSeq, onMessage: receive },
+            serverUrl: config.serverUrl,
+            commonHandlers: false,
+            receive: { afterSeq: state.afterSeq, onMessage: receive },
+            onMessageCommitted: ({ localId, createdAt }) => {
+                const info = activeOutputMeta.get(localId);
+                if (info?.meaningful) noteMeaningfulMessageAt(createdAt, info.flushNow);
+            },
         });
         session.rpcHandlerManager.registerHandler('abort', async () => {
             await backend!.abortTurn({ gracePeriodMs: 3000, forceRestartOnTimeout: true }); return { success: true };
@@ -1222,6 +1287,20 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
             await session!.updateAgentState(() => ({ controlledByUser: false, requests: {} }));
         };
         await session.waitForConnection(); await metadata();
+        knownMeaningfulAt = normalizeActivityTimestamp(session.getMetadata?.()?.lastMeaningfulMessageAt) ?? 0;
+        sessionReadyForMeaningful = true;
+        if (pendingMeaningfulAt > knownMeaningfulAt) {
+            void flushMeaningfulMessageAt();
+        }
+        if (typeof session.findLatestMeaningfulMessageAt === 'function') {
+            void session.findLatestMeaningfulMessageAt()
+                .then(latest => {
+                    if (!stop && !signal?.aborted && latest !== null) {
+                        noteMeaningfulMessageAt(latest, true);
+                    }
+                })
+                .catch(() => { /* Best-effort startup backfill; never block the Dot. */ });
+        }
         if (state.status !== 'blocked') { state.status = 'ready'; state.error = null; } persist();
         publishStatus = true;
         refreshInputStatus();
@@ -1232,7 +1311,25 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
             // Only journal here. Dispatch still requires idle admission below.
             if (active) collectTaskEvents();
         }, HEARTBEAT_MS);
-        delivery = new HostedOutputDelivery(state.outputs, rows => session!.sendSessionProtocolMessagesVerified(rows), persistAcknowledgements);
+        delivery = new HostedOutputDelivery(state.outputs, async rows => {
+            for (const row of rows) {
+                const ev = row.envelope.ev;
+                activeOutputMeta.set(row.localId, {
+                    meaningful: isMeaningfulSessionMessage({ role: 'session', content: { type: 'session', data: row.envelope } }),
+                    turnEnd: ev.t === 'turn-end',
+                    flushNow: ev.t !== 'text' || ev.textSnapshot === true || ev.textOffset === undefined,
+                });
+            }
+            try {
+                const verified = await session!.sendSessionProtocolMessagesVerified(rows);
+                if (verified.some(localId => activeOutputMeta.get(localId)?.turnEnd) && pendingMeaningfulAt > knownMeaningfulAt) {
+                    void flushMeaningfulMessageAt();
+                }
+                return verified;
+            } finally {
+                for (const row of rows) activeOutputMeta.delete(row.localId);
+            }
+        }, persistAcknowledgements);
         delivery.durable();
         const updateDeliveryPressure = () => {
             const high = state.outputs.length >= OUTPUT_QUEUE_HIGH_ROWS || logicalBytes >= OUTPUT_QUEUE_HIGH_BYTES;
@@ -1633,6 +1730,9 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
         throw new Error(detail === state.error ? detail : `${state.error}: ${detail}`);
     } finally {
         publishStatus = false;
+        sessionReadyForMeaningful = false;
+        clearTimeout(meaningfulTimer);
+        meaningfulTimer = undefined;
         clearTimeout(statusTimer);
         endRetryWait();
         clearInterval(heartbeat);

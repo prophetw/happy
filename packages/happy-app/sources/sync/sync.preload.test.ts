@@ -48,7 +48,7 @@ vi.mock('@/sync/storage', () => ({ storage: { setState: (patch: object) => Objec
         delete mocks.state.sessionMessages[id];
     },
 }) } }));
-vi.mock('@/sync/ops', () => ({ sessionSetAgentModes: mocks.setModes }));
+vi.mock('@/sync/ops', () => ({ sessionSetAgentModes: mocks.setModes, sessionUpdateLastMeaningfulMessageAt: vi.fn(async () => {}) }));
 vi.mock('@/sync/persistence', () => ({ loadPendingSettings: () => ({}), savePendingSettings: vi.fn() }));
 vi.mock('@/sync/revenueCat', () => ({ RevenueCat: {}, LogLevel: {}, PaywallResult: {} }));
 vi.mock('@/sync/serverConfig', () => ({ getServerUrl: () => mocks.serverUrl }));
