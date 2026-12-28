@@ -10,7 +10,7 @@ import time
 
 from artifacts import require, output, read, sha, digest, one
 import artifacts as a
-from main import PEER, git, inventory, write
+from main import PEER, artifact_matches, git, inventory, write
 import preview
 import storage as s
 
@@ -274,7 +274,7 @@ def versions(target, current, remote=None, maintenance=False, now=None):
         if target == '8989':
             generated_only(candidate)
         require(s.identity(candidate) == read(out / 'release.json')['artifactIdentity'] and
-                inventory(candidate, target == '8989') == read(out / 'manifest.json'), '原构建副本变化')
+                artifact_matches(candidate, target, out / 'manifest.json'), '原构建副本变化')
         jobs[candidate] = (proof, target == '8989', target == '8989')
     if target == 'web':
         return {p: (s.fingerprint([[proof], proof]), links, hardlinks) for p, (proof, links, hardlinks) in jobs.items()}

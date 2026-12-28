@@ -128,6 +128,14 @@ def inventory(root, dev=False):
     return sorted(files, key=lambda f: f['path'])
 
 
+def artifact_matches(root, target, manifest):
+    # Quick Web uses JS localeCompare. Only normalize order after verifying the sealed manifest bytes.
+    files = read(manifest)
+    if target == 'web':
+        files.sort(key=lambda row: row['path'])
+    return inventory(root, target == '8989') == files
+
+
 def write(path, obj):
     with path.open('x') as f:
         json.dump(obj, f, indent=2)
@@ -259,7 +267,7 @@ def verify(target, out, seal, commit, installed=None):
         retention.web_files(root, read(out / 'manifest.json'))
         a.web(root, commit, live=True)
     else:
-        require(inventory(root, target == '8989') == read(out / 'manifest.json'), 'Artifact tree changed')
+        require(artifact_matches(root, target, out / 'manifest.json'), 'Artifact tree changed')
         inspect(target, root, meta)
     print('verified', target, commit, meta['manifestSHA256'], flush=True)
     return meta

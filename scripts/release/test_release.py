@@ -36,6 +36,24 @@ class FailClosed(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Unexpected script'):
             a.entry(script.replace(b'main', b'../../old'), lambda _: b'', 'a' * 40, '/')
 
+    def test_quick_web_manifest_order(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'artifact'
+            root.mkdir()
+            for name in ('.well-known', '_expo'):
+                (root / name).write_bytes(b'original')
+            manifest = root.parent / 'manifest.json'
+            rows = main.inventory(root)[::-1]
+            main.write(manifest, rows)
+            seal = a.sha(manifest)
+            self.assertTrue(main.artifact_matches(root, 'web', manifest))
+            self.assertEqual(seal, a.sha(manifest))
+            (root / '_expo').write_bytes(b'modified')
+            self.assertFalse(main.artifact_matches(root, 'web', manifest))
+            (root / '_expo').write_bytes(b'original')
+            manifest.write_text(json.dumps(rows + rows[:1]))
+            self.assertFalse(main.artifact_matches(root, 'web', manifest))
+
     def test_handoff(self):
         with TemporaryDirectory() as tmp, patch('main.inspect'):
             root = Path(tmp)
