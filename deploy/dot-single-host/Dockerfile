@@ -1,6 +1,4 @@
 FROM node:22-bookworm-slim@sha256:83f487e0a63425e5b4d146fb5e5be574bcbe1b7b843d3ebafdd95eaf7767a7e5 AS node-runtime
-ARG HAPPY_REVISION
-LABEL org.opencontainers.image.revision="$HAPPY_REVISION"
 ENV NODE_ENV=production
 WORKDIR /app
 
@@ -16,6 +14,8 @@ RUN ln -s /app/codex/bin/codex /usr/local/bin/codex \
     && ln -s /app/packages/happy-cli/bin/happy.mjs /usr/local/bin/happy
 ENV PATH="/app/codex/codex-path:$PATH"
 USER node
+ARG HAPPY_REVISION
+LABEL org.opencontainers.image.revision="$HAPPY_REVISION"
 
 FROM node-runtime AS relay
 COPY relay/ /app/
@@ -29,6 +29,8 @@ WORKDIR /app/packages/happy-server
 USER node
 EXPOSE 3005
 CMD ["sh", "-c", "node standalone.mjs migrate && exec node standalone.mjs serve"]
+ARG HAPPY_REVISION
+LABEL org.opencontainers.image.revision="$HAPPY_REVISION"
 
 FROM nginx:alpine@sha256:df221db836e1754089190208cee7eeda94f233197056426eda74a43ab1abeac2 AS web
 ARG HAPPY_REVISION
