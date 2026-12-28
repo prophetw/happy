@@ -4,7 +4,7 @@ export const dispatchRefusals: Record<string, string> = {
     mandate_session_operation_unknown: '原会话有一条消息尚未确认送达',
     mandate_operation_unknown: '上一次创建会话的结果尚未确认',
     mandate_session_not_owned: '该会话不属于本次持续授权',
-    mandate_concurrency_limit: '当前授权的并发名额已用完',
+    mandate_concurrency_limit: '已达本次授权的并发上限，未入队',
     mandate_paused: '持续推进已暂停',
     mandate_canceled: '持续授权已撤销',
     mandate_expired: '持续授权已到期',
@@ -29,7 +29,7 @@ export function dispatchGuidance(code: string) {
         case 'mandate_session_not_owned':
             return '请核对原会话和发起任务时的持续授权，不能跨授权续办。';
         case 'mandate_concurrency_limit':
-            return '请先查看正在执行的工作，等待空出名额。不要另开会话重复交办。';
+            return '本次请求不会自动执行。请核对在途工作，等待空出名额后再交办，避免重复派发。';
         case 'mandate_paused':
             return '请先核对在途任务。如需继续，请在原对话中明确恢复。';
         case 'mandate_expired':

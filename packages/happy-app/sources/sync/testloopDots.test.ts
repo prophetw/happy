@@ -415,7 +415,7 @@ it('maps pre-dispatch denial reasons concretely without misattributing them to a
     expect(dotSupplementReceipt.parse({ requestID: 'pending-note', delivery: 'turn-only', status: 'pending' }).delivery).toBe('turn-only');
     expect(testloopWorkQueueReason('DOT_AGENT_NOT_ALLOWED')).toMatch(/执行器.*机器与派活/);
     expect(testloopWorkQueueReason('mandate_session_operation_unknown')).toMatch(/原会话.*上一次请求.*不要重复发送/);
-    expect(testloopWorkQueueReason('mandate_concurrency_limit')).toContain('等待空出名额');
+    expect(testloopWorkQueueReason('mandate_concurrency_limit')).toMatch(/并发上限，未入队.*不会自动执行.*等待空出名额/);
     expect(testloopWorkQueueReason('mandate_session_not_owned')).toContain('不能跨授权续办');
     expect(testloopWorkQueueReason('DOT_PERMISSION_NOT_ALLOWED')).toContain('权限');
     expect(testloopWorkQueueReason('OPTION_DENIED')).toContain('启动选项');
