@@ -291,6 +291,28 @@ function observeTaskFixture(sessionID = 'observed-session', admitted = false) {
     return { root, session, messages, authorizeGrant, transport, worker, task, read, restart, grant, registration };
 }
 
+it('uses a scoped single-session read for foreground and background observation without reusing authorization', async () => {
+    const f = observeTaskFixture();
+    const lookup = vi.fn(async () => f.session);
+    f.transport.sessionById = lookup;
+    const query = { method: 'sessions.status', sessionID: f.session.id };
+    expect(await f.read(query)).toMatchObject({ ok: true });
+    expect(lookup).toHaveBeenCalledWith(f.session.id, expect.any(AbortSignal));
+    lookup.mockClear();
+    await f.worker.scheduler.tick();
+    expect(lookup).toHaveBeenCalled();
+    expect(f.transport.sessions).not.toHaveBeenCalled();
+    const meta = f.session.metadata as Record<string, unknown>;
+    vi.mocked(f.transport.messages).mockClear();
+    for (const changed of [{ id: 'wrong' }, { metadata: { ...meta, machineId: 'other' } }, { metadata: { ...meta, path: '/other' } }]) {
+        lookup.mockResolvedValueOnce({ ...f.session, ...changed });
+        expect(await f.read(query)).toMatchObject({ ok: false });
+    }
+    expect(f.transport.messages).not.toHaveBeenCalled();
+    lookup.mockImplementationOnce(async () => { f.grant.state = 'revoked'; return f.session; });
+    await expect(f.read(query)).rejects.toMatchObject({ code: 'GRANT_REVOKED' });
+});
+
 it('binds only a new start after the original send, never a preceding end flushed late', async () => {
     const f = observeTaskFixture();
     f.messages.push(turn(251, 'old', 'completed'));

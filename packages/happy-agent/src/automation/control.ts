@@ -164,16 +164,20 @@ export class AutomationControl {
     }
     private async session(sessionID: string): Promise<DecryptedSession> {
         if (!this.sessionAllowed(sessionID)) throw new ControlError('FORBIDDEN');
+        const session = this.transport.sessionById
+            ? await this.transport.sessionById(sessionID) : await this.findInPages(sessionID);
+        if (!session || session.id !== sessionID) throw new ControlError('NOT_FOUND');
+        this.allowedMachine(id(obj(session.metadata).machineId));
+        if (!this.sessionAllowed(sessionID, session)) throw new ControlError('FORBIDDEN');
+        if (!launchAgents.some(agent => agent === obj(session.metadata).flavor)) throw new ControlError('UNSUPPORTED_AGENT');
+        return session;
+    }
+    private async findInPages(sessionID: string) {
         let cursor: string | undefined;
         do {
             const page = await this.transport.sessions(cursor);
             const session = page.sessions.find(s => s.id === sessionID);
-            if (session) {
-                this.allowedMachine(id(obj(session.metadata).machineId));
-                if (!this.sessionAllowed(sessionID, session)) throw new ControlError('FORBIDDEN');
-                if (!launchAgents.some(agent => agent === obj(session.metadata).flavor)) throw new ControlError('UNSUPPORTED_AGENT');
-                return session;
-            }
+            if (session) return session;
             if (page.nextCursor === cursor) throw new ControlError('INVALID_RELAY_RESPONSE');
             cursor = page.nextCursor ?? undefined;
         } while (cursor);

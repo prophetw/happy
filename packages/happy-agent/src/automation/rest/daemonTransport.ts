@@ -39,6 +39,12 @@ export function createDaemonTransport(bindings: DaemonTransportBindings): Transp
         }
         return relay;
     };
+    function decode(raw: RawSession, local: DecryptedSession, machineID: string) {
+        const metadata = decryptField(raw.metadata, local.encryption);
+        return { ...local, active: raw.active, activeAt: raw.activeAt, seq: raw.seq,
+            metadata, daemonProcessID: sessionProcessID(local.metadata, metadata, machineID),
+            agentState: decryptField(raw.agentState, local.encryption) };
+    }
     return {
         resolveDotFile: (text, binding, directory, sessionID, signal) =>
             resolveDotFile(text, binding, bindings.machine().encryption.key, async path => {
@@ -65,6 +71,22 @@ export function createDaemonTransport(bindings: DaemonTransportBindings): Transp
         taskSleepState: bindings.taskSleepState,
         resumeSession: bindings.resumeSession,
         dispatchModels: bindings.dispatchModels,
+        sessionById: async (id, signal) => {
+            if (!/^[a-zA-Z0-9_-]{1,128}$/.test(id)) throw new ControlError('INVALID_REQUEST');
+            let raw: RawSession;
+            try {
+                const { data } = await currentRelay().http.get<{ session: RawSession }>(`/v1/sessions/${id}`, { signal });
+                raw = data.session;
+            } catch (error) {
+                if (axios.isAxiosError(error) && error.response?.status === 404) return undefined;
+                throw error;
+            }
+            if (raw?.id !== id) throw new ControlError('INVALID_RELAY_RESPONSE');
+            // Resolve the local record after the network wait, just like the list path.
+            const local = bindings.sessions().find(s => s.id === id);
+            if (local?.encryption.variant !== 'dataKey') return undefined;
+            return decode(raw, local, bindings.machine().id);
+        },
         sessions: async (cursor, limit = 100, signal) => {
             if (cursor !== undefined && !/^cursor_v1_[A-Za-z0-9_-]+$/.test(cursor)) throw new ControlError('INVALID_CURSOR');
             const { data } = await currentRelay().http.get<{ sessions: RawSession[]; nextCursor: string | null }>('/v2/sessions', { params: { cursor, limit }, signal });
@@ -72,10 +94,7 @@ export function createDaemonTransport(bindings: DaemonTransportBindings): Transp
             const machineID = bindings.machine().id;
             return { nextCursor: data.nextCursor, sessions: data.sessions.flatMap(raw => {
                 const local = known.get(raw.id); if (!local || local.encryption.variant !== 'dataKey') return [];
-                const metadata = decryptField(raw.metadata, local.encryption);
-                return [{ ...local, active: raw.active, activeAt: raw.activeAt, seq: raw.seq,
-                    metadata, daemonProcessID: sessionProcessID(local.metadata, metadata, machineID),
-                    agentState: decryptField(raw.agentState, local.encryption) }];
+                return [decode(raw, local, machineID)];
             }) };
 
         },

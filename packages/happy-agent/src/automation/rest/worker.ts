@@ -274,6 +274,13 @@ export class ScopedWorker {
         }, registration.id);
     }
     private async localSession(sessionID: string, signal?: AbortSignal) {
+        if (this.transport.sessionById) {
+            signal?.throwIfAborted();
+            const session = await this.transport.sessionById(sessionID, signal);
+            if (session?.id !== sessionID || obj(session.metadata).machineId !== this.registration.machineID)
+                throw new ApiError('NOT_FOUND', 404);
+            return session;
+        }
         let cursor: string | undefined;
         do {
             signal?.throwIfAborted();
@@ -1777,6 +1784,13 @@ export class ScopedWorker {
         let checkedTarget: TransportSession | undefined;
         const wrapped: Transport = {
             machines: async () => { await check(); return (await this.transport.machines()).filter(m => m.id === live.machineID); },
+            sessionById: this.transport.sessionById && (async id => {
+                await check();
+                const session = await this.transport.sessionById!(id, signal);
+                if (session?.id !== id) return undefined;
+                const m = obj(session.metadata);
+                return m.machineId === live.machineID && permittedDirectory(m.path) ? session : undefined;
+            }),
             sessions: async (cursor, limit) => {
                 await check(); const page = await this.transport.sessions(cursor, limit, signal);
                 return { ...page, sessions: page.sessions.filter(s => { const m = s.metadata as any; return m?.machineId === live.machineID && permittedDirectory(m?.path); }) };

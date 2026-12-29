@@ -23,9 +23,35 @@ const skillResultSchema = z.object({
 }).passthrough();
 const listSkillsResultSchema = z.object({ skills: z.array(skillResultSchema) }).passthrough();
 const getSkillResultSchema = z.object({ skill: skillResultSchema }).passthrough();
-vi.mock('axios', () => ({ default: { create: http.create } }));
+vi.mock('axios', () => ({ default: { create: http.create, isAxiosError: (e: any) => e?.isAxiosError === true } }));
 beforeEach(() => { vi.resetAllMocks(); http.create.mockReturnValue(http); });
 describe('daemon, SDK and contract adapters', () => {
+    it('fetches only the requested session and verifies its current local key and Relay identity', async () => {
+        const key = new Uint8Array(32).fill(19);
+        const encode = (v: unknown) => encodeBase64(encrypt(key, 'dataKey', v));
+        const local = { id: 'known', encryption: { key, variant: 'dataKey' },
+            metadata: { machineId: 'machine', path: '/repo', startedBy: 'daemon', startedFromDaemon: true, hostPid: 22 } } as DecryptedSession;
+        const session = { id: local.id, seq: 7, active: true, metadata: encode({ machineId: 'machine', path: '/repo' }),
+            agentState: encode({ requests: { permission: true } }) };
+        const known = [local];
+        const adapter = createDaemonTransport({ serverUrl: 'https://relay.invalid', token: 'test',
+            machine: () => ({ id: 'machine' } as DecryptedMachine), sessions: () => known, control: vi.fn() });
+        const signal = new AbortController().signal;
+        http.get.mockResolvedValue({ data: { session } });
+        await expect(adapter.sessionById!('known', signal)).resolves.toMatchObject({
+            id: 'known', seq: 7, daemonProcessID: 22, agentState: { requests: { permission: true } } });
+        expect(http.get).toHaveBeenCalledWith('/v1/sessions/known', { signal });
+        http.get.mockResolvedValueOnce({ data: { session: { ...session, id: 'other' } } });
+        await expect(adapter.sessionById!('known')).rejects.toThrow('INVALID_RELAY_RESPONSE');
+        http.get.mockRejectedValueOnce({ isAxiosError: true, response: { status: 404 } });
+        await expect(adapter.sessionById!('known')).resolves.toBeUndefined();
+        http.get.mockRejectedValueOnce(new Error('relay unavailable'));
+        await expect(adapter.sessionById!('known')).rejects.toThrow('relay unavailable');
+        const pending = adapter.sessionById!('known');
+        known.pop();
+        await expect(pending).resolves.toBeUndefined();
+        expect(http.get).toHaveBeenCalledTimes(5);
+    });
     it('uses only known record keys and fresh encrypted state, rejects unknown keys and arbitrary RPC', async () => {
         const key = new Uint8Array(32).fill(19), encryption = { key, variant: 'dataKey' as const };
         const machine = { id: 'machine', encryption } as DecryptedMachine;
