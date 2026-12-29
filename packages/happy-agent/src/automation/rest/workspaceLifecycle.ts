@@ -49,18 +49,52 @@ const overlaps = (a: string, b: string) => inside(a,b) || inside(b,a);
 const fingerprint = (value: unknown) => hash(canonicalBody(value));
 function error(code: string): never { throw new ApiError(code,409); }
 
+function hasSleepingSession(happyHome: string, sessionID: string): 'sleeping' | 'none' | 'unconfirmed' {
+    const file = join(happyHome, 'sessions.json.sleep', `${hash(sessionID)}.json`);
+    if (!lstatSync(file, { throwIfNoEntry: false })) return 'none';
+    try {
+        const parsed = JSON.parse(privateRead(file, 256 * 1024).toString('utf8')) as { id?: unknown; session?: { codexSleep?: unknown } };
+        if (!parsed || typeof parsed !== 'object' || (parsed.id !== undefined && parsed.id !== sessionID)) return 'unconfirmed';
+        return parsed.session?.codexSleep ? 'sleeping' : 'none';
+    } catch {
+        return 'unconfirmed';
+    }
+}
+
+function hasProtectedIgnoredArtifact(entries: readonly string[]): boolean {
+    for (const raw of entries) {
+        const cleaned = raw.replace(/\/+$/, '');
+        if (!cleaned) continue;
+        const segments = cleaned.split('/');
+        for (const segment of segments) {
+            if (segment === '.secrets' || segment === '.e2e-artifacts' || segment === '.doc-work') return true;
+        }
+        const name = segments.at(-1) ?? '';
+        if (name === '.env' || (name.startsWith('.env.') && !['.env.example', '.env.sample', '.env.template'].includes(name))) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /** Cold, local operator probe. An unreadable process/namespace is uncertainty, not absence.
  * No argv, environment, process name or unrelated task data is returned to callers.
  */
 export async function linuxWorkspaceActivity(workspace:Workspace,tasks:Pick<QueueTask,'processID'|'sessionID'>[],queueDirectory?:string,machineID?:string,
-    scan: (cwd: string, scope: ProcessScope) => Promise<Activity> = scanWorkspaceProcesses, unbound=false):Promise<Activity> {
+    scan: (cwd: string, scope: ProcessScope) => Promise<Activity> = scanWorkspaceProcesses, unbound=false, happyHome?:string):Promise<Activity> {
     if (process.platform !== 'linux' && !isWin32HostOrTest()) return { confirmed: false, blockers: ['activity_platform_unconfirmed'], fingerprint: '' };
     try {
         const knownPids=new Set<number>(), groups=new Set<number>();
         const boot = isWin32HostOrTest() ? getWin32BootIDSync() : readFileSync('/proc/sys/kernel/random/boot_id','utf8').trim();
         if (!boot) return { confirmed: false, blockers: ['activity_visibility_unconfirmed'], fingerprint: '' };
         const sessions=new Set([...tasks.map(t=>t.sessionID),...(workspace.sessionID?[workspace.sessionID]:[])]);
+        let sleeping = false;
         for(const sessionID of sessions) {
+            if (happyHome) {
+                const sleepState = hasSleepingSession(happyHome, sessionID);
+                if (sleepState === 'unconfirmed') return { confirmed: false, blockers: ['activity_visibility_unconfirmed'], fingerprint: '' };
+                if (sleepState === 'sleeping') sleeping = true;
+            }
             const proof: LinuxProcessIdentity | null = queueDirectory&&machineID?retirementProcessProof(join(queueDirectory,'session-process-proofs'),machineID,sessionID,workspace,boot):null;
             if(!proof)return {confirmed:false,blockers:['session_mapping_unconfirmed'],fingerprint:''};
             // A ledger PID and a group number can both be reused. Workspace
@@ -79,7 +113,10 @@ export async function linuxWorkspaceActivity(workspace:Workspace,tasks:Pick<Queu
         // and use the workspace ID as an additional process argument token.
         if(!sessions.size&&unbound)sessions.add(workspace.id);
         if(!sessions.size)return {confirmed:false,blockers:['session_mapping_unconfirmed'],fingerprint:''};
-        return await scan(workspace.cwd, { pids: [...knownPids], groups: [...groups], sessions: [...sessions] });
+        const result = await scan(workspace.cwd, { pids: [...knownPids], groups: [...groups], sessions: [...sessions] });
+        if (!sleeping) return result;
+        const blockers = [...new Set([...result.blockers, 'sleeping_session'])].sort();
+        return { ...result, blockers };
     } catch { return { confirmed: false, blockers: ['activity_visibility_unconfirmed'], fingerprint: '' }; }
 }
 
@@ -117,7 +154,7 @@ type Snapshot = { workspace: Workspace; tasks: QueueTask[]; related: QueueTask[]
 const gitArchiveMaterialSchema=z.object({digest,commits:z.array(commit).max(64)}).strict();
 type GitArchiveMaterial=z.infer<typeof gitArchiveMaterialSchema>;
 type GitMaterial=GitArchiveMaterial&{bytes:Buffer};
-type GitState = { fetched?:GitMaterial; reflog?:GitMaterial; head: string; branch: string; mainCommit: string; remoteCommit?: string; dirty: boolean; ignored: boolean;
+type GitState = { fetched?:GitMaterial; reflog?:GitMaterial; head: string; branch: string; mainCommit: string; remoteCommit?: string; dirty: boolean; ignored: boolean; ignoredEntries: string[];
     registry: string; identity: string; digest: string; checkout:string };
 
 /** One owner-authoritative lifecycle record per workspace, with bounded operation receipts.
@@ -205,16 +242,33 @@ export class WorkspaceLifecycle {
     }
     private snapshot(workspaceID: string): Snapshot {
         digest.parse(workspaceID);
-        return this.queue.transaction(s => this.snapshotFor(s,workspaceID),true);
+        return this.queue.transaction((s, cold) => this.snapshotFor(s, workspaceID, false, cold), true);
     }
-    private snapshotFor(s:{workspaces:Workspace[];tasks:QueueTask[];cancellations?:{requestID:string;grantID:string;sessionID:string;sendRequestID?:string}[]},workspaceID:string, automatic = false):Snapshot {
+    private isCompletedEnclosingLegacy(
+        s: { tasks: QueueTask[] },
+        other: Workspace,
+        cold?: { tasksForSession(sessionID: string): QueueTask[] },
+    ): boolean {
+        // A completed legacy inspection of an enclosing parent directory of the queue
+        // (e.g. ~/.local/state) is not an active lease on every child worktree.
+        // Never exempt peers inside or equal to the managed queue directory.
+        if (other.execution.mode !== 'legacy' || other.root !== other.cwd || other.cwd === this.queue.directory
+            || !inside(this.queue.directory, other.cwd) || other.stage !== 'ready' || other.closeoutHeld) return false;
+        const linked = [
+            ...s.tasks.filter(t => t.workspaceID === other.id || (other.sessionID && t.sessionID === other.sessionID)),
+            ...(cold && other.sessionID ? cold.tasksForSession(other.sessionID) : []),
+        ];
+        return linked.length > 0 && linked.every(t => terminalTask(t) && Boolean(t.finishedAt) && !t.sleepLease && !holdsReviewCheckout(t));
+    }
+    private snapshotFor(s:{workspaces:Workspace[];tasks:QueueTask[];cancellations?:{requestID:string;grantID:string;sessionID:string;sendRequestID?:string}[]},workspaceID:string, automatic = false, cold?: { tasksForSession(sessionID: string): QueueTask[] }):Snapshot {
             const w = s.workspaces.find(w=>w.id===workspaceID);
             if (!w || !this.grantMatches(w) || w.projectID!==this.policy.projectID || w.root!==this.policy.root) error('WORKSPACE_SCOPE_DENIED');
             return { workspace: w!, tasks: s.tasks.filter(t=>t.workspaceID===workspaceID&&t.grantID===w.grantID),
                 related: s.tasks.filter(t=>(!terminalTask(t) || holdsReviewCheckout(t)) && (t.sessionID===w!.sessionID || t.resources.some(r=>matchesCheckout(r.key,hash(w!.cwd))
                     || r.mode==='exclusive'&&(r.key==='machine'||r.key===`repo:${hash(w!.repository)}`)))),
                 others: s.workspaces.filter(other=>other.id!==workspaceID && other.retirement?.phase!=='retired'
-                    && overlaps(other.cwd,w!.cwd) && (other.execution.candidate?.kind !== 'checkout' || automatic
+                    && overlaps(other.cwd,w!.cwd) && !this.isCompletedEnclosingLegacy(s, other, cold)
+                    && (other.execution.candidate?.kind !== 'checkout' || automatic
                         && !s.tasks.some(task => task.workspaceID===other.id && terminalTask(task)))),
                 cancellations: (s.cancellations ?? []).filter(c => c.grantID === w.grantID && c.sessionID === w.sessionID) };
     }
@@ -396,9 +450,10 @@ export class WorkspaceLifecycle {
         if((await this.git(w.cwd,['ls-files','--stage'])).split('\n').some(line=>line.startsWith('160000 ')))error('WORKSPACE_SUBMODULES_RETAINED');
         const status=await this.git(w.cwd,['status','--porcelain=v1','--untracked-files=all','--ignore-submodules=none']);
         const ignored=await this.git(w.cwd,['ls-files','--others','--ignored','--exclude-standard','--directory','--no-empty-directory']);
+        const ignoredEntries=ignored.split('\n').filter(Boolean);
         const st=lstatSync(w.cwd), identity=`${st.dev}:${st.ino}:${lstatSync(join(w.cwd,'.git')).ino}`;
         const result={head,branch,mainCommit,remoteCommit,dirty:Boolean(status),ignored:Boolean(ignored),registry:entry!,identity};
-        return {...result,fetched,reflog:retainedReflog,digest:fingerprint({...result,status,ignored}),checkout:fingerprint({head,branch,status,ignored,entry,identity})};
+        return {...result,ignoredEntries,fetched,reflog:retainedReflog,digest:fingerprint({...result,status,ignored}),checkout:fingerprint({head,branch,status,ignored,entry,identity})};
     }
     private taskDigest(s: Snapshot) {
         return fingerprint({tasks:s.tasks.map(t=>({id:t.id,state:t.state,dispatched:t.dispatched,session:t.sessionID,process:t.processID,
@@ -944,7 +999,7 @@ export class WorkspaceLifecycle {
             plan, inspectedHead, adoptionVerified, result: this.result(workspaceID, undefined, true) };
     }
     async plan(workspaceID: string, acceptedForFinalize = false, automatic?: ReclaimTarget): Promise<WorkspacePlan> {
-        const s=this.queue.transaction(state=>this.snapshotFor(state,workspaceID,!!automatic),true),w=s.workspace,r=this.read(w);
+        const s=this.queue.transaction((state,cold)=>this.snapshotFor(state,workspaceID,!!automatic,cold),true),w=s.workspace,r=this.read(w);
         const retired = w.retirement?.phase === 'retired';
         const reasons = retired ? ['already_retired'] : this.runtimeReasons(s);
         if (r.discard&&!retired) reasons.push('WORKSPACE_DISCARD_OPERATION_IN_PROGRESS');
@@ -953,7 +1008,7 @@ export class WorkspaceLifecycle {
             try {
                 state=await this.inspectGit(w,false,automatic,false,!!w.permanentReclaim);
                 if(state.dirty)reasons.push('staged_unstaged_or_untracked');
-                if(state.ignored&&!w.permanentReclaim)reasons.push('ignored_artifacts');
+                if(state.ignored&&(!w.permanentReclaim||hasProtectedIgnoredArtifact(state.ignoredEntries)))reasons.push('ignored_artifacts');
                 if(!r.disposition||r.disposition.head!==state.head)reasons.push(state.head===w.baseCommit?'no_change_needs_resolution':'result_needs_disposition');
                 else {
                     if(r.disposition.policy!==this.policyHash)reasons.push('policy_changed_reverify_disposition');
@@ -1006,8 +1061,8 @@ export class WorkspaceLifecycle {
             if (w.admission?.choice==='deliver' && this.storedDelivery(w)?.receipt.phase!=='merged') error('WORKSPACE_DELIVERY_MERGE_UNCONFIRMED');
             if(automatic && (!this.policy.remote || !w.managedBy || w.cwd!==join(this.queue.directory,'worktrees',w.id)))
                 error('WORKSPACE_APPLY_DISABLED');
-            return this.queue.transaction(state=>{
-                const current=this.snapshotFor(state,w.id,true).workspace;
+            return this.queue.transaction((state,cold)=>{
+                const current=this.snapshotFor(state,w.id,true,cold).workspace;
                 if (!current.managedBy && this.lifecycleOptions.ownerSelfServiceDiscard && this.verifiableLegacyOwnership(current)) {
                     this.ensureManagedBy(current);
                 }
@@ -1049,10 +1104,10 @@ export class WorkspaceLifecycle {
 
     async reconcileAutomaticReclaims(root:string,ownerID:string,recover=false) {
         if(this.queue.access.readOnly||!this.policy.allowApply||!this.archiveActivity) return;
-        await this.processScheduledDiscards(ownerID);
         if (recover && this.lifecycleOptions.ownerSelfServiceDiscard) {
             await this.reconcileAbsentRecords(ownerID);
         }
+        await this.processScheduledDiscards(ownerID);
         const now=this.now(), directory=this.queue.directory;
         const scoped=this.queue.transaction(s=>s.workspaces.filter(w=>w.root===this.policy.root && w.projectID===this.policy.projectID
             && this.grantMatches(w) && w.execution.mode==='worktree' && !w.execution.candidate
@@ -1093,13 +1148,13 @@ export class WorkspaceLifecycle {
                 }
             }
             await this.locked(w.id,async()=>{
-                const s0=this.queue.transaction(state=>this.snapshotFor(state,w.id,true),true);
+                const s0=this.queue.transaction((state,cold)=>this.snapshotFor(state,w.id,true,cold),true);
                 let current=s0.workspace;
                 if(current.retirement||current.closeoutHeld||readReclaimRequest(directory,w.id))return;
                 if(!current.managedBy && this.lifecycleOptions.ownerSelfServiceDiscard && this.verifiableLegacyOwnership(current)) {
                     current = this.ensureManagedBy(current);
                 }
-                const s=this.queue.transaction(state=>this.snapshotFor(state,w.id,true),true);
+                const s=this.queue.transaction((state,cold)=>this.snapshotFor(state,w.id,true,cold),true);
                 current = s.workspace;
                 rememberReclaimCreation(directory,current);
                 const record=reclaimRecord(directory,current);
@@ -1150,7 +1205,7 @@ export class WorkspaceLifecycle {
             try {
                 await this.locked(candidate.id, async () => {
                     await this.authorize();
-                    const s0 = this.queue.transaction(state => this.snapshotFor(state, candidate.id, true), true);
+                    const s0 = this.queue.transaction((state, cold) => this.snapshotFor(state, candidate.id, true, cold), true);
                     let w = s0.workspace;
                     if (w.retirement || s0.related.length || s0.others.length || s0.tasks.some(t => !terminalTask(t) || holdsReviewCheckout(t))) return;
                     if (existsSync(w.cwd) || existsSync(w.temporaryDirectory)) return;
@@ -1412,7 +1467,7 @@ export class WorkspaceLifecycle {
             };
             try {
                 await this.authorize();
-                const snapshot=()=>this.queue.transaction(state=>this.snapshotFor(state,request!.workspaceID,true),true);
+                const snapshot=()=>this.queue.transaction((state,cold)=>this.snapshotFor(state,request!.workspaceID,true,cold),true);
                 const initial=snapshot(), w=initial.workspace;
                 workspace=w;
                 if(this.read(w).discard) return;
@@ -1612,8 +1667,8 @@ export class WorkspaceLifecycle {
                             head:original.head,branch:original.branch,retainedRef:original.retainedRef};
                         this.add(current,operation);this.write(w,current);
                     } else if (operation.fingerprint!==fingerprint(original)||operation.state!=='applying') error('WORKSPACE_ARCHIVE_CHANGED');
-                    this.queue.transaction(state=>{
-                        const next=this.snapshotFor(state,w.id,true), retirement=next.workspace.retirement;
+                    this.queue.transaction((state,cold)=>{
+                        const next=this.snapshotFor(state,w.id,true,cold), retirement=next.workspace.retirement;
                         if(this.taskDigest(next)!==original.tasks||retirement&&retirement.operationID!==id) error('WORKSPACE_ARCHIVE_CHANGED');
                         if(!retirement) next.workspace.retirement={operationID:id,phase:'retiring',retainedRef:original.retainedRef,retainedCommit:original.head};
                     });
@@ -1651,7 +1706,7 @@ export class WorkspaceLifecycle {
                     commit:original.head,indexRef:original.indexRef,integrated:original.integrated});
             } catch(error) {
                 const reason=error instanceof ApiError?error.code:request.progress.permanent?'WORKSPACE_REMOVAL_UNCONFIRMED':'WORKSPACE_ARCHIVE_UNAVAILABLE';
-                publish(['queued_running_or_recovery_reference','activity_unconfirmed','live_session_or_process','open_file_reference',
+                publish(['queued_running_or_recovery_reference','activity_unconfirmed','live_session_or_process','sleeping_session','open_file_reference',
                     'process_entrypoint_reference','mount_reference','WORKSPACE_REMOTE_UNCONFIRMED','WORKSPACE_NOT_IN_MAIN','retirement_in_progress','WORKSPACE_ARCHIVE_SETTLING'].includes(reason)
                     ?'waiting':'attention',reason);
             }
@@ -1683,7 +1738,7 @@ export class WorkspaceLifecycle {
         const current=this.read(w), marker='happy-permanent-reclaim:'+operationID;
         if(current.discard) error('WORKSPACE_DISCARD_OPERATION_IN_PROGRESS');
         const taskState=this.taskDigest(initial);
-        const snapshot=()=>this.queue.transaction(s=>this.snapshotFor(s,w.id,true),true);
+        const snapshot=()=>this.queue.transaction((s,cold)=>this.snapshotFor(s,w.id,true,cold),true);
         const identity=(path:string)=>{
             const stat=lstatSync(path,{throwIfNoEntry:false});
             if(!stat) return;
@@ -1709,6 +1764,8 @@ export class WorkspaceLifecycle {
                 error('WORKSPACE_HEAD_CHANGED');
             if(!this.lifecycleOptions.ownerSelfServiceDiscard && git.branch!==w.branch) error('WORKSPACE_HEAD_CHANGED');
             if(git.dirty) error('WORKSPACE_UNSAVED_ARTIFACTS');
+            if(git.ignored && (!w.permanentReclaim || hasProtectedIgnoredArtifact(git.ignoredEntries)))
+                error('WORKSPACE_UNSAVED_ARTIFACTS');
             const gitDirectory=await this.reclaimGitDirectory(w,fd);
             const admin=identity(gitDirectory);
             if(!admin) error('WORKSPACE_REGISTRY_CHANGED');
@@ -1731,7 +1788,7 @@ export class WorkspaceLifecycle {
                 }
                 if (!allSuperseded) error('WORKSPACE_REFLOG_ONLY_RESULTS');
             }
-            return { head:git.head, branch:git.branch,
+            return { head:git.head, branch:git.branch, ignored:git.ignored,
                 git:fingerprint({identity:git.identity,history,branchLog:branchLog?.digest,fetched:git.fetched?.digest}),
                 registry:git.registry, gitDirectory, admin };
         };
@@ -1803,7 +1860,9 @@ export class WorkspaceLifecycle {
                 releaseKind = 'merged';
                 source = { repository: target.remoteURL, commit: target.proof === 'ancestor' ? observed.head : target.commit, ref: this.policy.mainRef };
             } else if (!w.execution.retireAfterIntegration && this.lifecycleOptions.ownerSelfServiceDiscard) {
-                // Clean local-branch-only commits: preserve reachable branch + safety ref, release physical checkout.
+                // Clean local-branch-only commits: never drop ignored files when removing physical checkout.
+                if (observed.ignored) error('WORKSPACE_UNSAVED_ARTIFACTS');
+                // Preserve reachable branch + safety ref, release physical checkout.
                 releaseKind = 'branch-retained';
                 preserveBranch = true;
                 source = { repository: w.root, commit: observed.head, ref: `refs/heads/${observed.branch}` };
@@ -1824,7 +1883,8 @@ export class WorkspaceLifecycle {
                 await this.ensureReclaimRef(w, `refs/happy/workspaces/${w.id}/${observed.head}`, observed.head, fd);
             }
             if(!expected) {
-                expected=purgeSchema.parse({...observed,operationID,tasks:taskState,temporary,source,
+                const { ignored: _ignored, ...purgeObserved } = observed;
+                expected=purgeSchema.parse({...purgeObserved,operationID,tasks:taskState,temporary,source,
                     ...(preserveBranch ? { preserveBranch: true } : {}), releaseKind});
                 op={id:operationID,fingerprint:fp(expected),state:'applying',revision:++current.revision,head:expected.head,branch:expected.branch,
                     ...(releaseKind === 'branch-retained' ? { retainedRef: `refs/happy/workspaces/${w.id}/${observed.head}` } : {})};
@@ -1834,8 +1894,8 @@ export class WorkspaceLifecycle {
         if(!expected || !op || op.state!=='applying') error('WORKSPACE_RECOVERY_UNCONFIRMED');
         const intent=expected;
         const retainedRef = intent.releaseKind === 'branch-retained' ? `refs/happy/workspaces/${w.id}/${intent.head}` : intent.source.ref;
-        this.queue.transaction(state=>{
-            const next=this.snapshotFor(state,w.id,true), retirement=next.workspace.retirement;
+        this.queue.transaction((state,cold)=>{
+            const next=this.snapshotFor(state,w.id,true,cold), retirement=next.workspace.retirement;
             if(this.taskDigest(next)!==intent.tasks || retirement&&retirement.operationID!==operationID)
                 error('WORKSPACE_PLAN_CHANGED');
             if(!retirement) next.workspace.retirement={operationID,phase:'retiring',retainedCommit:intent.releaseKind==='branch-retained'?intent.head:intent.source.commit,retainedRef};
@@ -1969,8 +2029,8 @@ export class WorkspaceLifecycle {
                 await this.inspectGit(w,false,undefined,true,true);
             } else if (request.action==='retry-closeout' && !w.admission) error('WORKSPACE_CREATION_EVIDENCE_REQUIRED');
             await this.authorize();
-            this.queue.transaction(state=>{
-                const current=this.snapshotFor(state,workspaceID);
+            this.queue.transaction((state,cold)=>{
+                const current=this.snapshotFor(state,workspaceID,false,cold);
                 if(this.binding(current.workspace)!==this.binding(w)||this.taskDigest(current)!==this.taskDigest(s))
                     error('WORKSPACE_TASK_DISCARD_BINDING');
                 if ((current.workspace.closeoutOperations?.length??0)>=64) error('WORKSPACE_OPERATION_LIMIT');
@@ -2258,8 +2318,8 @@ export class WorkspaceLifecycle {
         };
         try {
             await this.authorize();
-            this.queue.transaction(state=>{
-                const next=this.snapshotFor(state,w.id),retirement=next.workspace.retirement;
+            this.queue.transaction((state,cold)=>{
+                const next=this.snapshotFor(state,w.id,false,cold),retirement=next.workspace.retirement;
                 if (this.discardTaskState(next,durable.task,durable.create)!==durable.tasks||retirement&&retirement.operationID!==operationID)
                     error('WORKSPACE_PLAN_CHANGED');
                 // Keep the queue record readable by older Workers. An empty ref means no retained copy.
@@ -2454,7 +2514,7 @@ export class WorkspaceLifecycle {
                 }
                 catch (e) { reason = e instanceof ApiError ? e.code : 'WORKSPACE_INSPECTION_UNCONFIRMED'; }
                 const waiting = reason && ['WORKSPACE_REMOTE_UNCONFIRMED','WORKSPACE_NOT_IN_MAIN','queued_running_or_recovery_reference',
-                    'task_running','workspace_idle_close_pending','live_session_or_process','open_file_reference','process_entrypoint_reference','mount_reference',
+                    'task_running','workspace_idle_close_pending','live_session_or_process','sleeping_session','open_file_reference','process_entrypoint_reference','mount_reference',
                     'WORKSPACE_IN_USE','activity_unconfirmed','WORKSPACE_CONTROL_UNAVAILABLE','WORKSPACE_MANAGER_BUSY',
                     'WORKTREE_PREPARATION_UNCONFIRMED'].includes(reason);
                 const status: ReclaimStatus = reason ? {state:waiting?'waiting':'attention',reason,operationID}
@@ -2469,7 +2529,7 @@ export class WorkspaceLifecycle {
 
     private async reclaimOne(workspaceID: string, operationID: string, archiveDirectory: string): Promise<string | undefined> {
         await this.authorize();
-        const s = this.queue.transaction(state=>this.snapshotFor(state,workspaceID,true),true), w = s.workspace;
+        const s = this.queue.transaction((state,cold)=>this.snapshotFor(state,workspaceID,true,cold),true), w = s.workspace;
         if (!reclaimRecord(this.queue.directory,w)) return 'WORKSPACE_OWNER_UNCONFIRMED';
         const existing = this.result(workspaceID,operationID).operation;
         if (w.retirement?.phase === 'retired' && this.result(w.id).operation?.state === 'removed') return undefined;
@@ -2505,7 +2565,7 @@ export class WorkspaceLifecycle {
             if (blockers.length) {
                 if (blockers.length===1 && blockers[0]==='live_session_or_process') {
                     await this.authorize();
-                    if (this.queue.transaction(state => this.taskDigest(this.snapshotFor(state,w.id,true)) === this.taskDigest(s)
+                    if (this.queue.transaction((state,cold) => this.taskDigest(this.snapshotFor(state,w.id,true,cold)) === this.taskDigest(s)
                         && requestWorkspaceIdleClose(this.queue.directory,this.policy.machineID,w,task,this.now()),true))
                         return workspaceIdleEvidence(this.queue.directory,w.id,task)?'workspace_idle_close_pending':'live_session_or_process';
                 }
@@ -2531,7 +2591,7 @@ export class WorkspaceLifecycle {
         }
         const evidence = entry;
         const verifyArchive = () => {
-            const current = this.queue.transaction(state=>this.snapshotFor(state,w.id,true),true);
+            const current = this.queue.transaction((state,cold)=>this.snapshotFor(state,w.id,true,cold),true);
             if (fingerprint(savedSchema.parse(archive.get(key))) !== fingerprint(evidence)
                 || evidence.binding !== this.binding(current.workspace) || evidence.tasks !== this.taskDigest(current)
                 || evidence.policy !== this.policyHash || evidence.target.head !== task.resultCommit)
@@ -2630,7 +2690,7 @@ export class WorkspaceLifecycle {
                 error('WORKSPACE_DELIVERY_RELEASE_UNCONFIRMED');
             return this.locked(workspaceID,async fd=>{
                 await this.authorize();
-                const snapshot=this.queue.transaction(state=>this.snapshotFor(state,w.id,true),true);
+                const snapshot=this.queue.transaction((state,cold)=>this.snapshotFor(state,w.id,true,cold),true);
                 const task=snapshot.tasks.at(-1);
                 if(!task || task.sessionID!==w.sessionID || snapshot.others.length || snapshot.related.length
                     || snapshot.tasks.some(t=>t.sessionID!==w.sessionID || t.state!=='completed' || !t.dispatched || !t.resultCommit)
@@ -2763,10 +2823,10 @@ export class WorkspaceLifecycle {
             }
             if(w.retirement&&(w.retirement.operationID!==operationID||w.retirement.phase!=='retiring'))error('WORKSPACE_RECOVERY_UNCONFIRMED');
             if(!w.retirement) {
-                try {this.queue.transaction(q=>{
+                try {this.queue.transaction((q,cold)=>{
                     const current=q.workspaces.find(x=>x.id===w.id)!;
                     if(current.retirement||this.binding(current)!==plan.binding
-                        || automatic && this.taskDigest(this.snapshotFor(q,w.id,true))!==plan.tasks || q.tasks.some(t=>(!terminalTask(t) || holdsReviewCheckout(t))&&(t.workspaceID===w.id||t.sessionID===w.sessionID||t.resources.some(x=>matchesCheckout(x.key,hash(w.cwd))
+                        || automatic && this.taskDigest(this.snapshotFor(q,w.id,true,cold))!==plan.tasks || q.tasks.some(t=>(!terminalTask(t) || holdsReviewCheckout(t))&&(t.workspaceID===w.id||t.sessionID===w.sessionID||t.resources.some(x=>matchesCheckout(x.key,hash(w.cwd))
                         ||x.mode==='exclusive'&&(x.key==='machine'||x.key===`repo:${hash(w.repository)}`)))))error('WORKSPACE_IN_USE');
                     current.retirement={operationID,phase:'retiring',retainedRef:op!.retainedRef!,retainedCommit:op!.head!};
                 });} catch {return this.fail(w,r,op,'WORKSPACE_IN_USE',automatic);}

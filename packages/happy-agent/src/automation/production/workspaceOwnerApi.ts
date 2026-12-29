@@ -118,7 +118,8 @@ export function createWorkspaceOwnerApi(options: { configFile: string; jobEntry:
     let observedWake=0n;
     const background = async () => {
         // Terminal transitions and the later report digest both replace a wake record.
-        const wake=process.env.HAPPY_DERIVED_ROOTS
+        const backgroundRoots = process.env.HAPPY_BACKGROUND_ROOTS?.split(':').filter(Boolean);
+        const wake=(process.env.HAPPY_DERIVED_ROOTS || !backgroundRoots?.length)
             ? lstatSync(join(machineQueue,'workspace-closeout-wake'),{bigint:true,throwIfNoEntry:false})?.mtimeNs ?? 0n : 0n;
         const changed=wake!==observedWake;
         const at=now(), due = dueReclaimProjects(machineQueue,at);
@@ -132,10 +133,13 @@ export function createWorkspaceOwnerApi(options: { configFile: string; jobEntry:
         const allowed = new Set(await verifyControl(authorization,ownerID));
         for (const project of workspaceOwnerScope(options.configFile,ownerID).projects) {
             if (closing) break;
-            if (changed && process.env.HAPPY_DERIVED_ROOTS?.split(':').includes(project.policy.root)) due.add(project.id);
+            // Background patrol only acts on explicitly configured or registered authorized projects,
+            // never unconfigured auto-discovered repos whose mainRef/policy were heuristically inferred.
+            if (project.discovered) continue;
+            if (changed && (process.env.HAPPY_DERIVED_ROOTS?.split(':').includes(project.policy.root) || !backgroundRoots?.length)) due.add(project.id);
             const recover=(recoveryAt.get(project.id)??0)<=at;
             if (recover) recoveryAt.set(project.id,at+300_000);
-            if (process.env.HAPPY_BACKGROUND_ROOTS && !process.env.HAPPY_BACKGROUND_ROOTS.split(':').includes(project.policy.root)) continue;
+            if (backgroundRoots?.length && !backgroundRoots.includes(project.policy.root)) continue;
             if ((recover||due.has(project.id)) && allowed.has(project.id) && project.policy.allowApply) {
                 try {
                     const result=await run(ownerID,{action:'automatic-reclamation',projectID:project.id,recover},undefined,authorization);

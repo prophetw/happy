@@ -682,3 +682,160 @@ it('reschedules Owner checks on a durable task wake before the periodic sweep',a
         await app.close();
     }
 });
+
+it('syncs absence-confirmed and create-only release receipts distinctly and exempts completed enclosing legacy workspaces', async () => {
+    const f = await fixture();
+    const { workspaceReclaimReceipt } = await import('../rest/workspaceCloseout');
+    const { projectResponse } = await import('../rest/projection');
+    const { dirname } = await import('node:path');
+
+    // 1) Add a completed enclosing legacy workspace (like ~/.local/state) that encloses queue.directory.
+    const enclosingDir = dirname(f.queue.directory);
+    const legacyWsId = 'f'.repeat(64);
+    f.queue.transaction(s => {
+        s.workspaces.push({
+            id: legacyWsId, fingerprint: 'e'.repeat(64), grantID: 'other-grant', projectID: 'enclosing-proj',
+            root: enclosingDir, repository: enclosingDir, cwd: enclosingDir, temporaryDirectory: '/tmp',
+            execution: { mode: 'legacy', resources: [] }, port: 29999, stage: 'ready', sessionID: 'legacy-enclosing-sess',
+            managedBy: { machineID: f.policy.machineID, uid: process.getuid!() },
+        });
+    });
+    const legacyTask = f.queue.enqueue({
+        requestID: 'legacy-req', grantID: 'other-grant', workerID: 'fixture-worker',
+        sessionID: 'legacy-enclosing-sess', workspaceID: legacyWsId, authorization: '', text: 'inspect', resources: [],
+    });
+    f.queue.update(legacyTask.id, t => { t.state = 'completed'; t.dispatched = true; t.finishedAt = Date.now(); });
+
+    // 2) Simulate an absent checkout (dir, worktree registration, temp dir, and branch all gone).
+    const wAbs = await prepareWorkspace(f.queue, { requestID: 'create-absent-sync', grantID: f.policy.grantID, projectID: f.policy.projectID, root: f.repo, execution: { mode: 'worktree' } });
+    f.queue.transaction(s => { s.workspaces.find(x => x.id === wAbs.id)!.sessionID = 'session-absent-sync'; });
+    const absTask = f.queue.enqueue({ requestID: 'send-absent-sync', grantID: f.policy.grantID, workerID: 'fixture-worker', sessionID: 'session-absent-sync', workspaceID: wAbs.id, authorization: '', text: 'absent work', resources: workspaceResources(wAbs, 'session-absent-sync') });
+    f.queue.update(absTask.id, t => { t.state = 'completed'; t.dispatched = true; t.resultCommit = wAbs.baseCommit; t.worktreeDirty = false; t.finishedAt = Date.now(); });
+    fixtureGit(f.repo, 'worktree', 'remove', '--force', wAbs.cwd);
+    fixtureGit(f.repo, 'branch', '-D', wAbs.branch!);
+    rmSync(wAbs.temporaryDirectory, { recursive: true, force: true });
+
+    // 3) Create-only canceled worktree (no send task -> retired as no-change).
+    const wNoSend = await prepareWorkspace(f.queue, { requestID: 'create-only-sync', grantID: f.policy.grantID, projectID: f.policy.projectID, root: f.repo, execution: { mode: 'worktree' } });
+    f.queue.transaction(s => { s.workspaces.find(x => x.id === wNoSend.id)!.sessionID = 'session-only-sync'; });
+    f.queue.markWorkspaceSessionCancelled(f.policy.grantID, 'session-only-sync', 'cancel-only-sync');
+
+    await executeWorkspaceReclamation(f.configFile, 'fixture-owner', f.policy.projectID, async () => {}, async () => ({ confirmed: true, blockers: [], fingerprint: 'idle' }), true);
+
+    // Enclosing completed legacy workspace did NOT block absence-confirmed OR create-only no-change retirement!
+    const absReceipt = f.queue.receipt(absTask);
+    expect(absReceipt.execution).toMatchObject({ reclaimState: 'released', reclaimReason: 'absence_confirmed', releaseKind: 'absent' });
+    const absWire = projectResponse({ version: 1, ok: true, data: absReceipt }).data as { execution: Record<string, unknown> };
+    expect(absWire.execution).toMatchObject({ reclaimState: 'released', reclaimReason: 'absence_confirmed', releaseKind: 'absent' });
+    expect(absWire.execution.workspaceState).toBeUndefined();
+
+    // Create-only retired workspace exposes no-change release receipt via workspaceReclaimReceipt (used by worker requests.get).
+    const retiredNoSend = f.queue.transaction((s, cold) => s.workspaces.find(x => x.id === wNoSend.id) ?? cold?.workspace(wNoSend.id), true)!;
+    expect(retiredNoSend.retirement?.phase).toBe('retired');
+    const createReceipt = workspaceReclaimReceipt(f.queue.directory, retiredNoSend);
+    expect(createReceipt).toMatchObject({ reclaim: { state: 'released' }, releaseKind: 'no-change' });
+    expect(createReceipt.reclaim?.operationID).toBeTruthy();
+
+    // 4) An ACTIVE (non-terminal) enclosing legacy workspace MUST still block child worktree plans.
+    f.queue.transaction(s => {
+        const t = s.tasks.find(x => x.id === legacyTask.id)!;
+        t.state = 'running';
+        delete t.finishedAt;
+    });
+    const blockedDetail = (await f.api('/read', { action: 'detail', ...f.scope, workspaceID: f.workspaces.dirty.id })).body.data;
+    expect(blockedDetail.plan.reasons).toContain('queued_running_or_recovery_reference');
+});
+
+it('protects sleeping sessions, protected ignored artifacts, and unmerged ignored checkouts while patrolling configured repos only', async () => {
+    const f = await fixture();
+    const { linuxWorkspaceActivity } = await import('../rest/workspaceLifecycle');
+    const { SessionProcessProofs } = await import('../rest/sessionProcessProofs');
+    const { hash } = await import('../journal');
+
+    // 1) Protected ignored artifact (.secrets / .e2e-artifacts) blocks permanent reclaim even on integrated permanentReclaim worktree.
+    const wSecret = await prepareWorkspace(f.queue, { requestID: 'create-secret-ignored', grantID: f.policy.grantID, projectID: f.policy.projectID, root: f.repo, execution: { mode: 'worktree' } });
+    f.queue.transaction(s => { s.workspaces.find(x => x.id === wSecret.id)!.sessionID = 'session-secret-ignored'; });
+    writeFileSync(join(wSecret.cwd, '.gitignore'), '.secrets/\n.e2e-artifacts/\nlocal-cache/\n');
+    fixtureGit(wSecret.cwd, 'add', '.gitignore');
+    fixtureGit(wSecret.cwd, 'commit', '-qm', 'ignore rules');
+    const secretHead = fixtureGit(wSecret.cwd, 'rev-parse', 'HEAD');
+    mkdirSync(join(wSecret.cwd, '.secrets'), { recursive: true });
+    writeFileSync(join(wSecret.cwd, '.secrets', 'key.txt'), 'must-not-delete');
+    const tSecret = f.queue.enqueue({ requestID: 'send-secret-ignored', grantID: f.policy.grantID, workerID: 'fixture-worker', sessionID: 'session-secret-ignored', workspaceID: wSecret.id, authorization: '', text: 'work', resources: workspaceResources(wSecret, 'session-secret-ignored') });
+    f.queue.update(tSecret.id, t => { t.state = 'completed'; t.dispatched = true; t.resultCommit = secretHead; t.worktreeDirty = false; t.finishedAt = Date.now(); });
+
+    // 2) Unmerged branch-retained checkout with ANY ignored file (even local-cache/) must NOT be auto-removed.
+    const wUnmerged = await prepareWorkspace(f.queue, { requestID: 'create-unmerged-ignored', grantID: f.policy.grantID, projectID: f.policy.projectID, root: f.repo, execution: { mode: 'worktree' } });
+    f.queue.transaction(s => { s.workspaces.find(x => x.id === wUnmerged.id)!.sessionID = 'session-unmerged-ignored'; });
+    writeFileSync(join(wUnmerged.cwd, '.gitignore'), 'local-cache/\n');
+    fixtureGit(wUnmerged.cwd, 'add', '.gitignore');
+    fixtureGit(wUnmerged.cwd, 'commit', '-qm', 'unmerged commit');
+    const unmergedHead = fixtureGit(wUnmerged.cwd, 'rev-parse', 'HEAD');
+    mkdirSync(join(wUnmerged.cwd, 'local-cache'), { recursive: true });
+    writeFileSync(join(wUnmerged.cwd, 'local-cache', 'artifact.dat'), 'keep');
+    const tUnmerged = f.queue.enqueue({ requestID: 'send-unmerged-ignored', grantID: f.policy.grantID, workerID: 'fixture-worker', sessionID: 'session-unmerged-ignored', workspaceID: wUnmerged.id, authorization: '', text: 'work', resources: workspaceResources(wUnmerged, 'session-unmerged-ignored') });
+    f.queue.update(tUnmerged.id, t => { t.state = 'completed'; t.dispatched = true; t.resultCommit = unmergedHead; t.worktreeDirty = false; t.finishedAt = Date.now(); });
+
+    await executeWorkspaceReclamation(f.configFile, 'fixture-owner', f.policy.projectID, async () => {}, async () => ({ confirmed: true, blockers: [], fingerprint: 'idle' }), true);
+    expect(existsSync(join(wSecret.cwd, '.secrets', 'key.txt'))).toBe(true);
+    expect(existsSync(join(wUnmerged.cwd, 'local-cache', 'artifact.dat'))).toBe(true);
+    expect(readReclaimRequest(f.queue.directory, wSecret.id)?.progress).toMatchObject({ state: 'attention', reason: 'WORKSPACE_UNSAVED_ARTIFACTS' });
+    expect(readReclaimRequest(f.queue.directory, wUnmerged.id)?.progress).toMatchObject({ state: 'attention', reason: 'WORKSPACE_UNSAVED_ARTIFACTS' });
+
+    // 3) Active sleeping session in sessions.json.sleep reports sleeping_session blocker in linuxWorkspaceActivity.
+    const happyHome = join(f.root, 'happy-home');
+    mkdirSync(join(happyHome, 'sessions.json.sleep'), { recursive: true, mode: 0o700 });
+    writeFileSync(join(happyHome, 'sessions.json.sleep', `${hash('session-secret-ignored')}.json`), JSON.stringify({
+        version: 1, id: 'session-secret-ignored', session: { codexSleep: { phase: 'ready', trigger: 'idle' } },
+    }), { mode: 0o600 });
+    const proofs = new SessionProcessProofs(join(f.queue.directory, 'session-process-proofs'), f.policy.machineID, {
+        inspect: () => ({ pid: process.pid, uid: process.getuid!(), bootID: '00000000-0000-4000-8000-000000000001', startTicks: '1', cwd: wSecret.cwd, cgroup: '0::/', processGroup: process.pid }),
+    });
+    expect(proofs.recordRunning({ id: 'session-secret-ignored', metadata: { machineId: f.policy.machineID, hostPid: process.pid, path: wSecret.cwd } }, 'running')).toBe(true);
+    const sleepActivity = await linuxWorkspaceActivity(wSecret, [tSecret], f.queue.directory, f.policy.machineID, async () => ({ confirmed: true, blockers: [], fingerprint: 'idle' }), false, happyHome);
+    expect(sleepActivity.confirmed).toBe(true);
+    expect(sleepActivity.blockers).toContain('sleeping_session');
+
+    // 4) Background patrol with cleared HAPPY_BACKGROUND_ROOTS patrols all configured repos, skipping auto-discovered ones.
+    const repo2 = join(f.root, 'repo-second'), repo3 = join(f.root, 'repo-discovered');
+    for (const r of [repo2, repo3]) {
+        mkdirSync(r);
+        fixtureGit(r, 'init', '-qb', 'main');
+        fixtureGit(r, 'config', 'user.name', 'Fixture');
+        fixtureGit(r, 'config', 'user.email', 'fixture@invalid');
+        writeFileSync(join(r, 'a.txt'), 'ok\n');
+        fixtureGit(r, 'add', 'a.txt');
+        fixtureGit(r, 'commit', '-qm', 'init');
+    }
+    const p2Id = directoryProjectID(repo2), p3Id = directoryProjectID(repo3);
+    const p2Policy = join(f.root, 'policy2.json');
+    writeFileSync(p2Policy, JSON.stringify({ ...f.policy, id: 'policy-2', projectID: p2Id, root: repo2 }), { mode: 0o600 });
+    const workerCfg = JSON.parse(readFileSync(f.workerFile, 'utf8'));
+    workerCfg.registration.directorySelection = { roots: [f.root] };
+    writeFileSync(f.workerFile, JSON.stringify(workerCfg), { mode: 0o600 });
+    const ownerCfg = JSON.parse(readFileSync(f.configFile, 'utf8'));
+    ownerCfg.projects.push({ id: p2Id, name: 'Second Repo', policyFile: p2Policy });
+    writeFileSync(f.configFile, JSON.stringify(ownerCfg), { mode: 0o600 });
+    await prepareWorkspace(f.queue, { requestID: 'create-disc-3', grantID: f.policy.grantID, projectID: p3Id, root: repo3, execution: { mode: 'worktree' } });
+
+    const patrolled: string[] = [];
+    vi.stubEnv('HAPPY_BACKGROUND_ROOTS', '');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const app = createWorkspaceOwnerApi({
+        configFile: f.configFile, jobEntry: 'fixture-not-spawned',
+        reclaimCredential: () => f.headers.authorization, verifyOwner: async () => 'fixture-owner',
+        verifyControl: async () => [f.scope.projectID, p2Id, p3Id],
+        run: async (_owner, request) => { patrolled.push((request as { projectID: string }).projectID); return { ok: true, data: {} }; },
+    });
+    try {
+        await app.ready();
+        await vi.advanceTimersByTimeAsync(10000);
+        expect(patrolled).toContain(f.scope.projectID);
+        expect(patrolled).toContain(p2Id);
+        expect(patrolled).not.toContain(p3Id);
+    } finally {
+        vi.useRealTimers();
+        vi.unstubAllEnvs();
+        await app.close();
+    }
+});

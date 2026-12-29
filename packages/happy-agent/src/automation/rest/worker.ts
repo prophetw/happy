@@ -1,6 +1,6 @@
 import { agyDispatchVariant, workspaceCreationScopeSchema, failureForCode, type DotDispatchModelsPolicy, type ExecutorFailure, type ExecutorFailureKind, type WorkspaceAdmission, type WorkspaceCreationScope } from '@slopus/happy-wire';
 import { classifyExecutorServiceError, findToolStartTurnsBefore, hasPendingManualWakeInput, isVerificationRequiredText, obj, readManualCompletedTurn, readManualContinuationAfter, readTurnResult } from '../sessionRead';
-import { workspaceBinding, workspaceCloseoutEvidence } from './workspaceCloseout';
+import { workspaceBinding, workspaceCloseoutEvidence, workspaceReclaimReceipt } from './workspaceCloseout';
 import { join } from 'node:path';
 import type { WorkspaceReclaimScope } from '@slopus/happy-wire';
 import { userInfo } from 'node:os';
@@ -2326,8 +2326,19 @@ export class ScopedWorker {
                 try { reclaimPolicy = await this.lookupReclaimPolicy?.(scope) ?? 'unknown'; }
                 catch { reclaimPolicy = 'unknown'; }
             }
+            let reclaim;
+            let releaseKind: 'merged'|'branch-retained'|'no-change'|'discarded'|'absent'|undefined;
+            let retainedBranch: string | undefined;
+            try { ({ reclaim, releaseKind, retainedBranch } = workspaceReclaimReceipt(this.queue.directory, workspace)); }
+            catch { /* Reclamation audit errors must not hide the original creation receipt. */ }
             return { ...(result as any), data: { ...(result as any).data, execution: { ...workspaceCloseoutEvidence(this.queue.directory,workspace), mode: workspace.execution.mode, source: workspace.execution.source, directory: workspace.cwd, branch: workspace.branch, baseCommit: workspace.baseCommit, projectID: workspace.projectID, port: workspace.port, reclaimPolicy,
-                workspaceState:restrictedExecution(workspace.execution.mode)?undefined:workspace.retirement?.phase??'active',retainedRef:workspace.retirement?.retainedRef,retainedCommit:workspace.retirement?.retainedCommit,
+                reclaimState: reclaim?.state, reclaimReason: reclaim?.reason, reclaimOperationID: reclaim?.operationID,
+                ...(releaseKind ? { releaseKind } : {}), ...(retainedBranch ? { retainedBranch } : {}),
+                workspaceState:restrictedExecution(workspace.execution.mode)?undefined
+                    : workspace.retirement?.phase === 'retired' && reclaim && reclaim.state !== 'released'
+                    ? 'retiring' : workspace.retirement?.phase??'active',
+                retainedRef:workspace.retirement?.retainedRef || undefined,
+                retainedCommit:workspace.retirement?.retainedRef ? workspace.retirement.retainedCommit : undefined,
                 checkoutDigest: workspace.execution.candidate?.kind === 'checkout' ? workspace.execution.candidate.digest : undefined,
                 candidateCommit: workspace.execution.candidate && workspace.execution.candidate.kind !== 'checkout' ? workspace.execution.candidate.commit : undefined,
                 candidateTree: workspace.candidateTree, testCleanup: workspace.testCleanup } } };

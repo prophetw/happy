@@ -45,12 +45,13 @@ export function openWorkspaceLifecycle(workerConfig: string, policyFile: string,
     const queue = new TaskQueue(directory, { projectConcurrency: registration.projectConcurrency,
         machineConcurrency: registration.machineConcurrency ?? registration.maxConcurrency ?? null, projectOverrides },
         { machineID: policy.machineID, readOnly: options.readOnly ?? true });
+    const happyHome = config.happyHomeDirectory ?? (options.homeDirectory ? join(options.homeDirectory, '.happy') : process.env.HAPPY_HOME_DIR ?? join(userInfo().homedir, '.happy'));
     const probe = options.processProbeSocket ? workspaceProcessProbe(options.processProbeSocket, directory) : undefined;
     const activity: ActivityProbe | undefined = options.activity
-        ?? (probe ? (workspace, tasks) => linuxWorkspaceActivity(workspace, tasks, directory, policy.machineID, probe) : undefined);
+        ?? ((workspace, tasks) => linuxWorkspaceActivity(workspace, tasks, directory, policy.machineID, probe, false, happyHome));
     const archiveProbe=options.processProbeSocket ? workspaceProcessProbe(options.processProbeSocket,directory,true) : undefined;
     const archiveActivity:ActivityProbe|undefined=options.activity
-        ?? (archiveProbe ? (workspace,tasks,archive,unbound)=>linuxWorkspaceActivity(workspace,tasks,directory,policy.machineID,(cwd,scope)=>archiveProbe(cwd,scope,archive),unbound) : undefined);
+        ?? (archiveProbe ? (workspace,tasks,archive,unbound)=>linuxWorkspaceActivity(workspace,tasks,directory,policy.machineID,(cwd,scope)=>archiveProbe(cwd,scope,archive),unbound,happyHome) : undefined);
     return { lifecycle: new WorkspaceLifecycle(queue, policy, activity, Date.now, workspaceGit, options.authorize,
         options.authorizationCurrent, archiveActivity, failedWorkspaceCreate(config.happyHomeDirectory,registration.machineID), enrolled, options.verifyAdmission,{
             directory:options.localMainCheckout,currentDirectory:options.currentLocalCheckout,

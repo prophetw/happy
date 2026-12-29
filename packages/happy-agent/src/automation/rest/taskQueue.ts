@@ -1,4 +1,4 @@
-import { taskDiscardReceipt, workspaceCloseoutEvidence } from './workspaceCloseout';
+import { workspaceCloseoutEvidence, workspaceReclaimReceipt } from './workspaceCloseout';
 import { workspaceAdmissionSchema, type WorkspaceAdmission } from '@slopus/happy-wire';
 import { constants, closeSync, fstatSync, lstatSync, openSync, readdirSync, statSync, writeFileSync, fsyncSync } from 'node:fs';
 import { randomBytes, createCipheriv, createDecipheriv } from 'node:crypto';
@@ -1467,22 +1467,7 @@ export class TaskQueue {
         let retainedBranch: string | undefined;
         try {
             if (workspace) {
-                const req = readReclaimRequest(this.directory, workspace.id);
-                if (workspace.retirement?.retainedRef === '') {
-                    reclaim = taskDiscardReceipt(this.directory, workspace, t);
-                    if (reclaim?.state === 'released') releaseKind = reclaim.removal === 'absence-confirmed' ? 'absent' : 'discarded';
-                } else {
-                    reclaim = reclaimRecord(this.directory, workspace)?.status;
-                    if (req?.progress.state === 'released') {
-                        releaseKind = req.progress.releaseKind ?? (req.progress.branchRetained ? 'branch-retained' : undefined);
-                        retainedBranch = req.progress.retainedBranch;
-                        if (!reclaim || reclaim.state !== 'released') reclaim = { state: 'released', operationID: req.progress.operationID, reason: req.progress.reason };
-                    }
-                    if (!releaseKind && reclaim?.state === 'released') {
-                        releaseKind = reclaim.reason === 'branch_retained' ? 'branch-retained' : 'merged';
-                    }
-                    if (releaseKind === 'branch-retained' && !retainedBranch && workspace.branch) retainedBranch = workspace.branch;
-                }
+                ({ reclaim, releaseKind, retainedBranch } = workspaceReclaimReceipt(this.directory, workspace, t));
             }
         }
         catch { /* Reclamation audit errors must not hide the original execution receipt. */ }
