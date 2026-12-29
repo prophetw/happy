@@ -170,7 +170,7 @@ export async function executeWorkspaceOwnerJob(file: string, ownerID: string, ra
     });
     if (card.success) {
         if (adoption) {
-            const workspace=lifecycle.queue.workspaces(adoption.grantID).find(w=>w.id===adoption.workspaceID);
+            const workspace=lifecycle.queue.workspaceForGrant(adoption.grantID, adoption.workspaceID);
             if (!workspace) throw new ApiError('WORKSPACE_CREATION_EVIDENCE_REQUIRED',409);
             await verify({...workspace,admission:adoption});
         }

@@ -235,6 +235,10 @@ it('bounds hot queue across 80 sessions/workspaces, preserves sleep/wake and reh
     expect(restarted.workspaceBySession('sess-growth-0')?.id).toBe(createdWorkspaces[0]);
     expect(restarted.workspaceById(createdWorkspaces[0]!)?.sessionID).toBe('sess-growth-0');
 
+    expect(restarted.workspaceForGrant('grant-1', createdWorkspaces[0])?.sessionID).toBe('sess-growth-0');
+    expect(restarted.workspaceForGrant('other', createdWorkspaces[0])).toBeUndefined();
+    expect(restarted.workspaceForGrant('grant-1', undefined)).toBeUndefined();
+
     // Follow-up enqueue on a cold workspace rehydrates it into hot workspaces and preserves receipt metadata.
     const followUp = restarted.enqueue({
         requestID: 'req-growth-followup-0',

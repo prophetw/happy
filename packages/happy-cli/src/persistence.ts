@@ -8,7 +8,7 @@ import { withDaemonOwnershipGuard } from './daemon/daemonOwnershipGuard';
 import { FileHandle } from 'node:fs/promises'
 import { readFile, writeFile, mkdir, open, unlink, rename, stat } from 'node:fs/promises'
 import { existsSync, mkdirSync, readdirSync, lstatSync, writeFileSync, readFileSync, unlinkSync, renameSync, linkSync, statSync, openSync, fstatSync, closeSync, fsyncSync, type BigIntStats } from 'node:fs'
-import { constants } from 'node:fs'
+import { accessSync, constants } from 'node:fs'
 import { createHash, randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import os from 'node:os'
@@ -727,7 +727,12 @@ function readSessionIndex(): SessionsFile {
   let fd: number | undefined;
   try {
     const file = configuration.sessionsFile;
-    // Recheck read permission even on a cache hit and pin the generation being read.
+    // Revalidate access and the complete identity on each hit. Only a changed
+    // generation needs a new file descriptor and the before/after read checks.
+    if (process.platform === 'linux' && sessionIndex?.file === file) {
+      accessSync(file, constants.R_OK);
+      if (sessionIndex.stamp === sessionsFileStamp()) return sessionIndex.data;
+    }
     fd = openSync(file, 'r');
     const before = sessionsFileStamp(fd);
     if (!sessionIndex || sessionIndex.file !== file || sessionIndex.stamp !== before) {

@@ -105,3 +105,21 @@ it('reports the queue verification stage and clears it after a successful tick',
         { state: 'connected', at: 3000 },
     ]);
 });
+
+it('wakes the same scheduler for a durable queued send without waiting another second', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'happy-wake-'));
+    directories.push(dir);
+    const controller = new AbortController();
+    let ticks = 0, polls = 0;
+    const client = { request: async () => ({ ok: true }) } as never;
+    const registration = { id: 'worker', machineID: 'machine', projects: [] } as unknown as WorkerRegistration;
+    const runner = new HTTPWorkerRunner(client, registration, {} as never, dir, () => 1, undefined, join(dir, 'queue'));
+    runner.worker.tick = async () => { ticks++; };
+    runner.worker.execute = async () => ({ version: 1, ok: true, data: { executionState: 'queued' } });
+    Object.assign(runner, { poll: async () => {
+        if (polls++) { controller.abort(); return null; }
+        return { id: 'job', command: { method: 'sessions.send' } };
+    } });
+    await runner.run(controller.signal, 1, () => {});
+    expect(ticks).toBe(2);
+});

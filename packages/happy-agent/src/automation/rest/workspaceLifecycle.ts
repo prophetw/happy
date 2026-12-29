@@ -1270,7 +1270,6 @@ export class WorkspaceLifecycle {
 
     async reapDerived(root:string, ownerID:string, grants:ReadonlySet<string>,
         review?:{batch:string;operations:{[op:string]:{id:string;policy:string;work:string}}}) {
-        let history:QueueTask[]|undefined;
         type Grant={policy:string;prepared:string;days:number;batch?:string;previousPolicy?:string;authorizedAt?:number;owner?:string};
         const audit={scheduled:[] as {op:string;due:number}[],checked:0, removed:0, releasedBytes:0, receipts:[] as {id:string;op?:string;bytes:number}[], retained:{} as {[reason:string]:number}};
         if(this.queue.access.readOnly || !this.policy.allowApply || !this.policy.allowDiscard || !this.archiveActivity) return audit;
@@ -1285,40 +1284,35 @@ export class WorkspaceLifecycle {
             await this.locked(id,async fd=>{
                 const initial=this.snapshot(id), w=initial.workspace;
                 this.ownership(w,false,false);
-                // Retired workspaces can have all their tasks in the encrypted cold shards.
-                const archived=retired ? (history??=this.queue.tasks()).filter(t=>t.workspaceID===id) : [];
-                if(initial.others.length) history??=this.queue.tasks();
+                // Recheck cold leases under the same lock as their hot counterparts.
                 const check=()=>{
-                    const s=this.queue.transaction(state=>{
-                        const view=this.snapshotFor(state,id);
-                        // A completed legacy inspection of the enclosing state directory is not a
-                        // lease on every child. Never exempt peers inside the managed queue.
-                        for(const other of view.others) {
-                            if(!history||other.execution.mode!=='legacy'||other.root!==other.cwd||other.cwd===this.queue.directory
-                                ||!inside(this.queue.directory,other.cwd)||other.stage!=='ready'||other.closeoutHeld)
-                                error('WORKSPACE_PEER_REFERENCE');
-                            const prior=history.filter(t=>t.workspaceID===other.id);
-                            if(!prior.length||[...prior,...state.tasks.filter(t=>t.workspaceID===other.id||t.sessionID===other.sessionID)]
-                                .some(t=>!terminalTask(t)||!t.finishedAt||t.sleepLease||holdsReviewCheckout(t)))
-                                error('WORKSPACE_PEER_REFERENCE');
+                    const {view:s,history}=this.queue.transaction((state,cold)=>{
+                        const view=this.snapshotFor(state,id,false,cold);
+                        if(view.others.length) error('WORKSPACE_PEER_REFERENCE');
+                        let history=view.tasks;
+                        if (retired) {
+                            if (!w.sessionID) error('WORKSPACE_RETAINED');
+                            const prior=cold!.tasksForSession(w.sessionID).filter(t=>t.workspaceID===id);
+                            history=[...prior,...state.tasks.filter(t=>t.workspaceID===id)];
+                            if(!history.length || history.some(t=>t.grantID!==w.grantID || t.sessionID!==w.sessionID
+                                || !terminalTask(t) || !t.finishedAt || t.sleepLease ||
+                                (t.state!=='completed' && this.now()<t.finishedAt+86400000))) error('WORKSPACE_RETAINED');
                         }
                         // A persisted cancellation receipt remains in the ledger after its tasks settle.
                         for(const cancel of state.cancellations.filter(c=>c.grantID===w.grantID&&c.sessionID===w.sessionID)) {
                             if(!cancel.taskIDs.length||cancel.taskIDs.some(key=>!view.tasks.some(t=>t.id===key&&t.state==='cancelled'
                                 &&t.finishedAt&&!t.sleepLease))) error('WORKSPACE_PENDING_CANCELLATION');
                         }
-                        return view;
+                        return {view,history};
                     },true);
                     if(!grants.has(s.workspace.grantID)||this.binding(s.workspace)!==this.binding(w)
                         ||fingerprint(s.workspace.retirement??null)!==fingerprint(w.retirement??null)
                         ||s.workspace.closeoutHeld||s.related.length
                         ||s.tasks.some(t=>t.sessionID!==w.sessionID)||this.taskDigest(initial)!==this.taskDigest(s)
                         ||(!retired && this.now()<disposableAt(s.tasks))) error('WORKSPACE_RETAINED');
-                    if(retired && (!archived.length || [...archived,...s.tasks].some(t=>t.grantID!==w.grantID ||
-                        t.sessionID!==w.sessionID || !terminalTask(t) || !t.finishedAt || t.sleepLease ||
-                        (t.state!=='completed' && this.now()<t.finishedAt+86400000)))) error('WORKSPACE_RETAINED');
+                    return history;
                 };
-                check();
+                const history=check();
                 const jobs:(()=>number)[]=[];
                 let op:string|undefined, store:MetadataStore|undefined, approval:Grant|undefined, markExpired=false;
                 if(retired) {
@@ -1406,7 +1400,7 @@ export class WorkspaceLifecycle {
                 }
                 if(!approval && !jobs.length) return;
                 await this.authorizeCloseout(w);
-                const active=await this.archiveActivity!(w,retired?archived:initial.tasks,op);
+                const active=await this.archiveActivity!(w,history,op);
                 if(!active.confirmed||active.blockers.length) error('WORKSPACE_RETAINED');
                 check();
                 this.authorizationCurrent();

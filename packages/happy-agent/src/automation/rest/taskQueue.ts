@@ -981,6 +981,10 @@ export class TaskQueue {
     taskById(id: string) { return this.transaction((s, cold) => s.tasks.find(t => t.id === id) ?? cold!.task(id), true); }
     taskByRequest(grantID: string, requestID: string) { return this.taskById(hash(`${grantID}\n${requestID}`)); }
     workspaceById(id: string) { return this.transaction((s, cold) => s.workspaces.find(w => w.id === id) ?? cold!.workspace(id) ?? undefined, true); }
+    workspaceForGrant(grantID: string, id: string | undefined) {
+        const workspace = id ? this.workspaceById(id) : undefined;
+        return workspace?.grantID === grantID ? workspace : undefined;
+    }
     workspaceBySession(sessionID: string) {
         return this.transaction((s, cold) => s.workspaces.find(w => w.sessionID === sessionID) ?? cold!.workspaceBySession(sessionID) ?? undefined, true);
     }

@@ -338,3 +338,21 @@ it('preserves queued tasks in waiting-resource without auto-resuming a manually 
         recovery: '原会话已手动休眠，排队请求已保留，等待手动唤醒后继续执行。',
     });
 });
+
+it('avoids a write transaction for streaming progress but persists the terminal boundary immediately', async () => {
+    const f = fixture();
+    await f.scheduler.tick();
+    const observe = async (cursor: number, outcome: 'running' | 'completed' = 'running') => {
+        f.observe({ process: 'running', outcome, seq: 1, messageID: 'message', turnID: 'turn', cursor });
+        await Promise.all(f.scheduler.reconcile(f.queue.hotTasks(), { worker: { lastSeen: Date.now() } }, true));
+    };
+    await observe(2);
+    const updates = vi.spyOn(f.queue, 'update');
+    await observe(3);
+    expect(updates).not.toHaveBeenCalled();
+    await observe(102);
+    expect(f.queue.hotTasks()[0].cursor).toBe(102);
+    await observe(103, 'completed');
+    expect(f.queue.hotTasks()[0]).toMatchObject({ state: 'completed', cursor: 103, turnID: 'turn' });
+    expect(f.counts().sends).toBe(1);
+});

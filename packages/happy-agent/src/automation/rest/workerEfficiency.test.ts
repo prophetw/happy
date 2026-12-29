@@ -545,3 +545,14 @@ it('defers Windows discovery probes for idle sessions but verifies a new active 
         expect(f.transport.send).not.toHaveBeenCalled();
     } finally { setWin32ProcessProviderForTests(null); }
 });
+
+it('limits receipt-only lookups to the requested session and denies an unrelated turn', async () => {
+    const f = observeTaskFixture();
+    f.grant.dotReceiptOnly = true;
+    const lookup = vi.spyOn(f.worker.queue as any, 'readColdTasksForSession');
+    const all = vi.spyOn(f.worker.queue as any, 'listColdTasks');
+    await expect(f.read({ method: 'sessions.result', sessionID: 'report', turnID: 'other' }))
+        .rejects.toMatchObject({ code: 'SCOPE_DENIED' });
+    expect(lookup).toHaveBeenCalledWith('report', expect.any(Buffer));
+    expect(all).not.toHaveBeenCalled();
+});

@@ -957,7 +957,11 @@ export class ApiMachineClient {
         const coldPending = [...this.dispatchProbes.entries()]
             .filter(([agent, probe]) => available[agent] && probe.binary === binaries[agent] && probe.pending && !probe.catalog)
             .map(([, probe]) => probe.pending!);
-        const waitMs = coldPending.length ? 8_000 : 2_000;
+        // Options, create and the daemon's final authorization can hit the
+        // same probe. Share its warm-up budget instead of paying it at each hop.
+        const pending = [...this.dispatchProbes.values()].filter(probe => probe.pending);
+        const waitMs = coldPending.length ? 8_000 : Math.max(0, ...pending.map(probe =>
+            2_000 - Math.max(0, Date.now() - probe.startedAt)));
         const waitTarget = coldPending.length ? Promise.all(coldPending) : refresh;
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {

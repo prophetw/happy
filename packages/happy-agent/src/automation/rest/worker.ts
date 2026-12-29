@@ -225,7 +225,7 @@ export class ScopedWorker {
             authorize: async t => {
                 const result = await run(t, { version: 1, method: 'sessions.status', sessionID: t.sessionID, cursor: 0, limit: 1 }, 'check');
                 if (!result.ok) throw new ApiError(result.error?.code ?? 'EXECUTION_UNAVAILABLE', 503);
-                const workspace = this.queue.workspaces(t.grantID).find(w => w.id === t.workspaceID);
+                const workspace = this.queue.workspaceForGrant(t.grantID, t.workspaceID);
                 if (workspace?.execution.mode === 'inspect') {
                     await withWorkspaceAccess(this.queue, workspace.id, async () => {
                         if (!await verifyTaskInspection(this.queue, workspace))
@@ -916,7 +916,7 @@ export class ScopedWorker {
         const root=await check();
         const fd=await workspaceLock(this.queue.directory,id);
         try {
-            const w=this.queue.workspaces(scope.grantID).find(w=>w.id===id);
+            const w=this.queue.workspaceForGrant(scope.grantID, id);
             if (!w || !root || w.root!==root || w.createRequestID!==scope.createRequestID || w.managedBy?.machineID!==scope.machineID
                 || w.projectID!==scope.projectID || w.execution.mode!=='worktree' || !w.execution.closeout || w.execution.candidate)
                 throw new ApiError('WORKSPACE_CREATION_EVIDENCE_REQUIRED',409);
@@ -1333,7 +1333,7 @@ export class ScopedWorker {
         if (!t.dispatched && !manualReview(t) && t.processID !== processID) this.queue.update(t.id, current => {
             if (!current.dispatched && current.state !== 'canceling') current.processID = processID;
         });
-        const workspace = this.queue.workspaces(t.grantID).find(w => w.id === t.workspaceID);
+        const workspace = this.queue.workspaceForGrant(t.grantID, t.workspaceID);
         const state = t.dispatched ? { process } : this.dispatchSessionState(local, process);
         const queuedInput = lastInput > Math.max(lastStart, after);
         const awaitingInput = queuedInput || data.waitingForPermission || data.pendingInputs?.some((input: { blocking: boolean }) => input.blocking);
@@ -1675,9 +1675,12 @@ export class ScopedWorker {
                         if (!hasCompetingTask) {
                             const session = await this.localSession(task.sessionID, evidenceSignal);
                             const path = obj(session.metadata).path;
-                            const authorizedSession = projects.some(p => p.directory === path)
-                                || this.queue.workspaces(live.id).some(w => w.sessionID === task.sessionID && w.cwd === path
-                                    && projects.some(p => p.id === w.projectID && p.directory === w.root));
+                            const inProject = projects.some(p => p.directory === path);
+                            const owned = inProject ? undefined : this.queue.workspaceForGrant(live.id, task.workspaceID);
+                            const authorizedSession = inProject || (owned ? owned.sessionID === task.sessionID && owned.cwd === path
+                                && projects.some(p => p.id === owned.projectID && p.directory === owned.root)
+                                : !task.workspaceID && this.queue.workspaces(live.id).some(w => w.sessionID === task.sessionID
+                                    && w.cwd === path && projects.some(p => p.id === w.projectID && p.directory === w.root)));
                             if (authorizedSession) {
                                 manualContinuation = await readManualContinuationAfter(
                                     task.cursor, task.turnID, oldEndStateForTask(task), task.requestID,
@@ -1718,12 +1721,14 @@ export class ScopedWorker {
             }
         }
         const command = { ...job.command };
+        const createTiming = command.method === 'tasks.create'
+            ? { start: performance.now(), daemonMs: 0, ownerMs: 0 } : undefined;
         const readingTurn = command.method === 'sessions.result';
         const snapshot = method === 'options.list' ? { workspaces: [], boundTurn: false, task: undefined } : this.queue.transaction((s, cold) => {
             const matches = (t: QueueTask) => t.grantID === live.id && t.workerID === live.workerID
                 && t.sessionID === command.sessionID && t.turnID === command.turnID && t.dispatched;
             const bound = readingTurn ? target ?? s.tasks.find(matches)
-                ?? (live.dotReceiptOnly ? cold!.listTasks().find(matches) : undefined) : undefined;
+                ?? (live.dotReceiptOnly ? cold!.tasksForSession(String(command.sessionID)).find(matches) : undefined) : undefined;
             return { workspaces: s.workspaces.filter(w => w.grantID === live.id),
                 boundTurn: !!bound, task: bound && (target || terminalTask(bound)) ? bound : undefined };
         }, true);
@@ -1827,6 +1832,7 @@ export class ScopedWorker {
                     || job.createAttempt && !isDeepStrictEqual(job.createAttempt, input.createAttempt))) throw new ApiError('SCOPE_DENIED', 403);
                 const call = async () => {
                     if (workspace && input.operation === 'create') pinTaskSleepDirectory(this.queue, workspace);
+                    const start = createTiming && input.operation === 'create' ? performance.now() : undefined;
                     const response = await this.transport.rpc(m, { ...input, ...(lookup && {workspaceID: lookup.id}),
                         ...(target && (input.operation === 'cancel' || input.operation === 'status' && target.state === 'canceling')
                             ? stopTarget(target) : {}),
@@ -1835,6 +1841,7 @@ export class ScopedWorker {
                     ...(isSleepWorkspace(workspace) ? { HAPPY_CODEX_TASK_SLEEP: '1' } : {}),
                     ...(taskTitle ? { HAPPY_TASK_TITLE: taskTitle, HAPPY_TASK_ROOT: workspace.root } : {}) } } : {}), ...(typeof input.requestID === 'string' ? { requestID: remoteID(input.requestID) } : {}) },
                     live.options || live.codebuddyLaunch ? { codebuddyLaunch: live.codebuddyLaunch, options: live.options } : undefined);
+                    if (createTiming && start !== undefined) createTiming.daemonMs += performance.now() - start;
                     if ((lookup || workspace) && (response.requestID !== undefined && response.requestID !== remoteID(String(input.requestID))
                         || response.sessionID !== undefined && (lookup ?? workspace)?.sessionID && response.sessionID !== (lookup ?? workspace)?.sessionID))
                         throw new ApiError('REQUEST_ID_CONFLICT', 409);
@@ -1939,14 +1946,17 @@ export class ScopedWorker {
             workspace = await prepareWorkspace(this.queue, { requestID: String(command.requestID), grantID: live.id, projectID: project.id,
                 root: project.directory, ...(taskTitle ? { title: taskTitle } : {}), execution: disposition, options: command.options }, async()=>{await check(true);}, this.admitWorkspace ? async choice => {
                     await check(true);
+                    const start = performance.now();
                     const receipt = await this.admitWorkspace!({machineID:live.machineID,projectID:project.id,grantID:live.id,
                         createRequestID:String(command.requestID),choice});
+                    if (createTiming) createTiming.ownerMs += performance.now() - start;
                     if (receipt.ownerID !== live.userID) throw new ApiError('WORKSPACE_SCOPE_DENIED',403);
                     return receipt;
                 } : undefined);
             await check(); verifyWorkspace(workspace);
             command.directory = workspace.cwd; delete command.execution; delete command.title;
-            workspaces = this.queue.workspaces(live.id);
+            // Only this create can have changed its binding since the snapshot.
+            workspaces = [workspace];
             if (!policy.machines[0].directories.includes(workspace.cwd)) policy.machines[0].directories.push(workspace.cwd);
         }
         const verifyAgyLaunch = async (w: Workspace) => {
@@ -2323,14 +2333,24 @@ export class ScopedWorker {
                 && (workspace.permanentReclaim || workspace.execution.closeout === 'keep') && !workspace.retirement) {
                 const scope = { machineID: this.registration.machineID, projectID: workspace.projectID, grantID: live.id };
                 // An unavailable Owner cannot invalidate a confirmed create or authorize a cleanup.
+                const start = performance.now();
                 try { reclaimPolicy = await this.lookupReclaimPolicy?.(scope) ?? 'unknown'; }
                 catch { reclaimPolicy = 'unknown'; }
+                if (createTiming) createTiming.ownerMs += performance.now() - start;
             }
             let reclaim;
             let releaseKind: 'merged'|'branch-retained'|'no-change'|'discarded'|'absent'|undefined;
             let retainedBranch: string | undefined;
             try { ({ reclaim, releaseKind, retainedBranch } = workspaceReclaimReceipt(this.queue.directory, workspace)); }
             catch { /* Reclamation audit errors must not hide the original creation receipt. */ }
+            if (createTiming) {
+                // Match the Control audit digest without logging the task or raw identifier.
+                try {
+                    console.info(JSON.stringify({ event: 'automation-create-timing', digest: hash(String(command.requestID)).slice(0, 12),
+                        createMs: Math.round(performance.now() - createTiming.start),
+                        daemonMs: Math.round(createTiming.daemonMs), ownerMs: Math.round(createTiming.ownerMs) }));
+                } catch { /* Diagnostics must not change a confirmed receipt. */ }
+            }
             return { ...(result as any), data: { ...(result as any).data, execution: { ...workspaceCloseoutEvidence(this.queue.directory,workspace), mode: workspace.execution.mode, source: workspace.execution.source, directory: workspace.cwd, branch: workspace.branch, baseCommit: workspace.baseCommit, projectID: workspace.projectID, port: workspace.port, reclaimPolicy,
                 reclaimState: reclaim?.state, reclaimReason: reclaim?.reason, reclaimOperationID: reclaim?.operationID,
                 ...(releaseKind ? { releaseKind } : {}), ...(retainedBranch ? { retainedBranch } : {}),
@@ -2431,7 +2451,7 @@ export class HTTPWorkerRunner {
         if (!response.ok) throw new ApiError(response.error?.code ?? 'WORKER_CHANNEL_UNAVAILABLE', 503);
         return response.data as Job | null;
     }
-    private async handleJob(job: Job, reportQueueError?: (error: QueueLedgerError) => void) {
+    private async handleJob(job: Job, reportQueueError?: (error: QueueLedgerError) => void, wake?: () => void) {
         if (job.command.method === 'owner.resolve-directories') {
             const checked = await this.client.request('POST', '/worker/directory-check', { jobID: job.id });
             if (!checked.ok || canonicalBody(checked.data) !== canonicalBody(job)) throw new ApiError('JOB_UNAVAILABLE', 403);
@@ -2482,6 +2502,8 @@ export class HTTPWorkerRunner {
             };
         }
         const projected = projectJobResponse(result, job);
+        if (job.command.method === 'sessions.send' && !job.command.sendRequestID
+            && (result as { data?: { executionState?: string } }).data?.executionState === 'queued') wake?.();
         if (job.createAttempt && canonicalBody((result as {closedCreate?: unknown}).closedCreate) === canonicalBody(job.createAttempt))
             projected.closedCreate = job.createAttempt;
         if (job.sendAttempt && canonicalBody((result as {closedSend?: unknown}).closedSend) === canonicalBody(job.sendAttempt))
@@ -2514,6 +2536,20 @@ export class HTTPWorkerRunner {
         };
         const unavailable = (error: unknown) => { channelObserved = true; channelFailure = workerFailure(error); notify(); };
         const schedulerUnavailable = (error: unknown) => { schedulerFailure = workerFailure(error); notify(); };
+        // An enqueue can land just after this poll's tick. Reuse the same
+        // scheduler (including legacy inventory and checkout fences) immediately.
+        let pendingWake = false;
+        const schedule = (wake = false) => {
+            if (signal.aborted) return;
+            if (schedulerWork) { pendingWake ||= wake; return; }
+            lastScheduled = this.now();
+            schedulerWork = this.worker.tick({ signal, onError: schedulerUnavailable })
+                .then(() => { schedulerFailure = undefined; notify(); }, schedulerUnavailable)
+                .finally(() => {
+                    schedulerWork = undefined;
+                    if (pendingWake) { pendingWake = false; schedule(); }
+                });
+        };
         try {
             while (!signal.aborted) {
                 try {
@@ -2521,14 +2557,9 @@ export class HTTPWorkerRunner {
                     const job = await this.poll(active.size);
                     channelObserved = true; channelFailure = undefined;
                     // Observation/preparation must not starve gateway presence or receipt RPCs.
-                    if (!signal.aborted && !schedulerWork && this.now() - lastScheduled >= 1000) {
-                        lastScheduled = this.now();
-                        schedulerWork = this.worker.tick({ signal, onError: schedulerUnavailable })
-                            .then(() => { schedulerFailure = undefined; notify(); }, schedulerUnavailable)
-                            .finally(() => { schedulerWork = undefined; });
-                    }
+                    if (this.now() - lastScheduled >= 1000) schedule();
                     if (job && !active.has(job.id)) {
-                        const work = this.handleJob(job, schedulerUnavailable).catch(unavailable).finally(() => active.delete(job.id));
+                        const work = this.handleJob(job, schedulerUnavailable, () => schedule(true)).catch(unavailable).finally(() => active.delete(job.id));
                         active.set(job.id, work);
                     }
                     notify();

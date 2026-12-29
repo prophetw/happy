@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { chmodSync, existsSync, fstatSync, fsyncSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { openSync, chmodSync, existsSync, fstatSync, fsyncSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { archivePersistedSessionProcesses, markSessionStopped, persistCodexSleepSession, persistSession, readPersistedSession, readPersistedSessionProcess, readPersistedSessions, type PersistedSession } from './persistence';
@@ -10,7 +10,7 @@ const clock = vi.hoisted(() => ({ uptime: vi.fn(() => 365 * 24 * 60 * 60) }));
 vi.mock('@/configuration', () => ({ configuration: config }));
 vi.mock('node:fs', async original => {
     const actual = await original<typeof import('node:fs')>();
-    return { ...actual, fsyncSync: vi.fn(actual.fsyncSync), readFileSync: vi.fn(actual.readFileSync), statSync: vi.fn(actual.statSync) };
+    return { ...actual, openSync: vi.fn(actual.openSync), fsyncSync: vi.fn(actual.fsyncSync), readFileSync: vi.fn(actual.readFileSync), statSync: vi.fn(actual.statSync) };
 });
 vi.mock('node:os', async original => {
     const actual = await original<typeof import('node:os')>();
@@ -37,6 +37,14 @@ it('parses one file generation once and probes only the requested session', () =
     expect(reads()).toBe(1);
     expect(process.kill).toHaveBeenCalledTimes(20);
     expect(clock.uptime).toHaveBeenCalledTimes(20);
+});
+
+it.runIf(process.platform === 'linux')('shares unchanged index checks across process and key lookup', () => {
+    write({ s1: record() });
+    readPersistedSession('s1');
+    readPersistedSessionProcess('s1');
+    expect(readPersistedSession('s1')?.encryptionKey).toBe('fixture-key');
+    expect(vi.mocked(openSync).mock.calls.filter(([path]) => path === config.sessionsFile)).toHaveLength(1);
 });
 
 it('computes boot time once for a full registry read', () => {

@@ -379,6 +379,10 @@ describe('ApiMachineClient keepalive availability republish', () => {
         const refreshing = client.getAutomationMetadata();
         await vi.advanceTimersByTimeAsync(2000);
         expect((await refreshing)?.cliAvailability?.codex).toBe(true);
+        // A create immediately following options must not start another 2s wait.
+        const create = client.getAutomationMetadata();
+        await vi.advanceTimersByTimeAsync(0);
+        expect((await create)?.cliAvailability?.codex).toBe(true);
         await vi.advanceTimersByTimeAsync(40_000);
         const expired = client.getAutomationMetadata();
         await vi.advanceTimersByTimeAsync(2000);

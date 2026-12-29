@@ -181,6 +181,22 @@ export class TaskScheduler {
         try {
             const observation = await this.executor.observe(task);
             if (linkKey) this.noteFailedContinuationBackoff(linkKey, task, Boolean(observation.turnContinued));
+            // The continuous observer already keeps the live cursor in memory.
+            // A dispatched turn replays from its durable send seq after restart.
+            // Checkpoint a long stream once per page, never defer a transition,
+            // a result boundary, a lease, or a foreground refresh.
+            if (background && task.state === 'running' && task.dispatched && !task.legacy && !task.sleepLease
+                && task.seq && task.messageID && task.turnID && !task.reason && !task.failureKind
+                && task.retryable === undefined && !task.retryAt && !task.failureActions
+                && observation.process === 'running' && observation.outcome === 'running'
+                && !observation.externalRunning && !observation.turnContinued && !observation.candidateError
+                && !observation.sleeping && !observation.idleCheckpoint && !observation.failureKind
+                && !observation.pendingInput && !observation.failureCode && !observation.failureActions
+                && observation.retryable === undefined && !observation.retryAt
+                && observation.turnID === task.turnID && observation.seq === task.seq && observation.messageID === task.messageID
+                && observation.resultCommit === task.resultCommit && observation.worktreeDirty === task.worktreeDirty
+                && observation.startedAt === task.startedAt && observation.endedAt === task.endedAt
+                && observation.cursor >= task.cursor && observation.cursor - task.cursor < 100) return;
             writing = true;
             const current = this.queue.update(task.id, (current, tasks) => {
                 if (!sameLease(task, current)) return;
