@@ -6,9 +6,25 @@ import { HostedTaskEvent, type HostedDotConfig, type HostedState } from './hoste
 import { hostedHistoryEvent, HOSTED_INPUT_MAX_ROWS } from './hostedDotStorage';
 
 const eventName = /^task-[a-f0-9]{64}\.json$/;
+const settledInputStatuses = new Set(['accepted', 'completed', 'failed', 'interrupted', 'rejected']);
 const sameFile = (before: Stats, after: Stats) => before.dev === after.dev && before.ino === after.ino
     && before.size === after.size && before.mtimeMs === after.mtimeMs && before.ctimeMs === after.ctimeMs;
 type Event = ReturnType<typeof HostedTaskEvent.parse>;
+
+function matchesProcessedFormDuplicate(
+    old: { epoch: number; status: string; eventMeta?: HostedState['inputs'][number]['eventMeta'] },
+    event: Event,
+): boolean {
+    return old.epoch === event.epoch
+        && settledInputStatuses.has(old.status)
+        && event.eventKind === 'form'
+        && old.eventMeta?.eventKind === 'form'
+        && typeof event.taskId === 'string' && event.taskId.length > 0
+        && old.eventMeta.taskId === event.taskId
+        && old.eventMeta.mandateId === event.mandateId
+        && old.eventMeta.taskStatus === event.taskStatus
+        && old.eventMeta.reason === event.reason;
+}
 
 function readEvent(file: string) {
     const fd = openSync(file, hostedOpenReadFlags());
@@ -65,6 +81,7 @@ export class HostedTaskInbox {
             const old = byId.get(event.id);
             if (old) {
                 if (old.epoch === event.epoch && old.text === event.text) ready.push(item);
+                else if (matchesProcessedFormDuplicate(old, event)) { ready.push(item); result.suppressed++; }
                 else result.unreadable++;
                 continue;
             }
@@ -72,7 +89,9 @@ export class HostedTaskInbox {
                 const receipt = hostedHistoryEvent(this.config.directory, event.epoch, event.id);
                 if (receipt) {
                     const textDigest = 'sha256:' + createHash('sha256').update(JSON.stringify(event.text)).digest('hex');
-                    if (textDigest === receipt.textDigest) ready.push(item); else result.unreadable++;
+                    if (textDigest === receipt.textDigest) ready.push(item);
+                    else if (matchesProcessedFormDuplicate(receipt, event)) { ready.push(item); result.suppressed++; }
+                    else result.unreadable++;
                     continue;
                 }
             }

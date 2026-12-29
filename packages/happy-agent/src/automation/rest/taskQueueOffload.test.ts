@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
 import { hash } from '../journal';
 import { TaskQueue } from './taskQueue';
+import { TaskScheduler } from './taskScheduler';
 import { prepareWorkspace } from './taskWorkspaces';
 
 const roots: string[] = [];
@@ -168,4 +169,159 @@ it('keeps review-held and active-workspace tasks hot and rejects conflicting wor
         root: repo,
         execution: { mode: 'legacy', resources: [] },
     })).rejects.toMatchObject({ code: 'REQUEST_ID_CONFLICT', status: 409 });
+});
+
+it('bounds hot queue across 120 sessions/workspaces, preserves sleep/wake and rehydrates cold workspaces across restart', async () => {
+    const f = createQueue({ hotTerminalLimit: 16, hotCancellationLimit: 8, hotPayloadTargetBytes: 128 * 1024 });
+    const repo = mkdtempSync(join(tmpdir(), 'happy-offload-long-growth-'));
+    roots.push(repo);
+    const bigText = 'growth-secret-' + 'p'.repeat(12 * 1024);
+    const createdWorkspaces: string[] = [];
+
+    for (let i = 0; i < 120; i++) {
+        const sessionID = `sess-growth-${i}`;
+        const ws = await prepareWorkspace(f.queue, {
+            requestID: `ws-growth-${i}`,
+            grantID: 'grant-1',
+            projectID: `proj-${i % 8}`,
+            root: repo,
+            execution: { mode: 'legacy', resources: [] },
+        });
+        createdWorkspaces.push(ws.id);
+        f.queue.transaction(s => {
+            const target = s.workspaces.find(item => item.id === ws.id)!;
+            target.sessionID = sessionID;
+        });
+        const task = f.queue.enqueue({
+            requestID: `req-growth-${i}`,
+            grantID: 'grant-1',
+            workerID: 'worker-1',
+            sessionID,
+            workspaceID: ws.id,
+            authorization: 'auth-1',
+            text: `${bigText}-${i}`,
+            resources: [{ key: 'machine', mode: 'shared' }],
+        });
+        f.queue.update(task.id, current => {
+            current.dispatched = true;
+            current.state = 'cancelled';
+            current.reason = 'execution_stopped';
+            current.finishedAt = 10_000 + i;
+            current.seq = 1;
+            current.turnID = `turn-growth-${i}`;
+            current.messageID = `msg-growth-${i}`;
+        });
+    }
+
+    // 120 x 12 KiB (~1.5 MiB raw) must stay well below target in hot queue and bounded in workspaces.
+    expect(statSync(f.queueFile).size).toBeLessThan(384 * 1024);
+    expect(f.queue.hotTasks().length).toBeLessThanOrEqual(20);
+    expect(f.queue.transaction(s => s.workspaces.length, true)).toBeLessThanOrEqual(64);
+    expect(f.queue.tasks().length).toBe(120);
+    expect(f.queue.workspaces('grant-1').length).toBe(120);
+
+    // Cold archive must never expose plaintext prompts.
+    const archiveDir = join(f.directory, 'queue-archive');
+    for (const file of readdirSync(archiveDir).filter(name => name.endsWith('.json'))) {
+        expect(readFileSync(join(archiveDir, file), 'utf8')).not.toContain('growth-secret-');
+    }
+
+    // Simulate process restart with a brand-new TaskQueue instance (cold in-memory cache).
+    const restarted = new TaskQueue(f.directory, {}, { hotTerminalLimit: 16, hotCancellationLimit: 8, hotPayloadTargetBytes: 128 * 1024 });
+    const coldTask0 = restarted.taskByRequest('grant-1', 'req-growth-0');
+    expect(coldTask0).toMatchObject({ requestID: 'req-growth-0', state: 'cancelled', sessionID: 'sess-growth-0' });
+    expect(restarted.receipt(coldTask0!)).toMatchObject({ requestID: 'req-growth-0', executionState: 'cancelled' });
+    expect(restarted.stoppedTurnsForSession('sess-growth-0').has('turn-growth-0')).toBe(true);
+    expect(restarted.workspaceBySession('sess-growth-0')?.id).toBe(createdWorkspaces[0]);
+    expect(restarted.workspaceById(createdWorkspaces[0]!)?.sessionID).toBe('sess-growth-0');
+
+    // Follow-up enqueue on a cold workspace rehydrates it into hot workspaces and preserves receipt metadata.
+    const followUp = restarted.enqueue({
+        requestID: 'req-growth-followup-0',
+        grantID: 'grant-1',
+        workerID: 'worker-1',
+        sessionID: 'sess-growth-0',
+        workspaceID: createdWorkspaces[0],
+        authorization: 'auth-1',
+        text: 'resume after restart',
+        resources: [{ key: 'machine', mode: 'shared' }],
+    });
+    expect(restarted.transaction(s => s.workspaces.some(w => w.id === createdWorkspaces[0]), true)).toBe(true);
+    expect(restarted.receipt(followUp)).toMatchObject({
+        requestID: 'req-growth-followup-0',
+        execution: expect.objectContaining({ mode: 'legacy', projectID: 'proj-0' }),
+    });
+
+    // Idempotency and 409 conflict against cold requests survive restart.
+    expect(restarted.enqueue({
+        requestID: 'req-growth-0',
+        grantID: 'grant-1',
+        workerID: 'worker-1',
+        sessionID: 'sess-growth-0',
+        workspaceID: createdWorkspaces[0],
+        authorization: 'auth-1',
+        text: `${bigText}-0`,
+        resources: [{ key: 'machine', mode: 'shared' }],
+    }).id).toBe(coldTask0!.id);
+    expect(() => restarted.enqueue({
+        requestID: 'req-growth-0',
+        grantID: 'grant-1',
+        workerID: 'worker-1',
+        sessionID: 'sess-growth-0',
+        workspaceID: createdWorkspaces[0],
+        authorization: 'auth-1',
+        text: 'conflicting-after-restart',
+        resources: [{ key: 'machine', mode: 'shared' }],
+    })).toThrow(expect.objectContaining({ code: 'REQUEST_ID_CONFLICT', status: 409 }));
+}, 30_000);
+
+it('skips idle background scheduler rewrites and stays consistent across multi-instance concurrent updates', async () => {
+    const f = createQueue({ hotTerminalLimit: 4, hotCancellationLimit: 4, hotPayloadTargetBytes: 64 * 1024 });
+    const scheduler = new TaskScheduler(f.queue, {
+        authorize: async () => {},
+        observe: async () => ({ process: 'running', cursor: 0 }),
+        stop: async () => {},
+        send: async () => ({ seq: 1, id: 'msg-1' }),
+    }, 'worker-idle');
+
+    // First background reconcile registers the scheduler once.
+    const initialSnap = f.queue.transaction(s => ({ tasks: s.tasks, schedulers: s.schedulers }), true);
+    await Promise.all(scheduler.reconcile(initialSnap.tasks, initialSnap.schedulers, true));
+    const afterReg = statSync(f.queueFile, { bigint: true });
+
+    // Subsequent idle background reconciles (even with an aged scheduler timestamp) must not rewrite the queue file.
+    const agedSchedulers = { 'worker-idle': { lastSeen: Date.now() - 60_000 } };
+    for (let i = 0; i < 5; i++) {
+        await Promise.all(scheduler.reconcile([], agedSchedulers, true));
+    }
+    const afterIdle = statSync(f.queueFile, { bigint: true });
+    expect(afterIdle.ino).toBe(afterReg.ino);
+    expect(afterIdle.mtimeNs).toBe(afterReg.mtimeNs);
+
+    // Multi-instance concurrent rounds verify flock + fileStamp cache invalidation + offload integrity.
+    const peer = new TaskQueue(f.directory, {}, { hotTerminalLimit: 4, hotCancellationLimit: 4, hotPayloadTargetBytes: 64 * 1024 });
+    for (let round = 0; round < 10; round++) {
+        const writer = round % 2 === 0 ? f.queue : peer;
+        const reader = round % 2 === 0 ? peer : f.queue;
+        const t = writer.enqueue({
+            requestID: `conc-${round}`,
+            grantID: 'grant-c',
+            workerID: 'worker-idle',
+            sessionID: `sess-c-${round}`,
+            authorization: 'auth-c',
+            text: `round-${round}-` + 'z'.repeat(8 * 1024),
+            resources: [{ key: 'machine', mode: 'shared' }],
+        });
+        writer.update(t.id, current => {
+            current.dispatched = true;
+            current.state = 'completed';
+            current.finishedAt = 20_000 + round;
+            current.seq = 1;
+            current.messageID = `m-${round}`;
+        });
+        expect(reader.taskByRequest('grant-c', `conc-${round}`)?.state).toBe('completed');
+    }
+    expect(f.queue.tasks().length).toBe(10);
+    expect(peer.tasks().length).toBe(10);
+    expect(f.queue.hotTasks().length).toBeLessThanOrEqual(5);
 });

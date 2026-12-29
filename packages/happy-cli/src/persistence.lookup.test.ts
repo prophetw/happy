@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { chmodSync, fstatSync, fsyncSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, fstatSync, fsyncSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { archivePersistedSessionProcesses, markSessionStopped, persistCodexSleepSession, persistSession, readPersistedSession, readPersistedSessionProcess, readPersistedSessions, type PersistedSession } from './persistence';
@@ -211,8 +211,72 @@ it.skipIf(process.platform === 'win32')('distinguishes a pre-rename failure from
     }
     vi.mocked(fsyncSync).mockClear();
     persistSession('unrelated', record());
-    expect(fsyncSync).toHaveBeenCalledTimes(2);
+    // Isolated sleep files avoid rewriting or fsyncing sleep checkpoints on unrelated session writes.
+    expect(fsyncSync).not.toHaveBeenCalled();
     expect(readPersistedSession('sleep', { strict: true })).toEqual(sleeping);
+});
+
+it('migrates legacy inline codexSleep records into isolated files and keeps aged sleep sessions without rewriting sessions.json', () => {
+    const oldTs = Date.now() - 35 * DAY;
+    const inlineSessions: Record<string, PersistedSession> = {
+        'ordinary-expired': record({ savedAt: oldTs }),
+        'ordinary-active': record({ encryptionKey: 'live-key' }),
+    };
+    for (let i = 0; i < 20; i++) {
+        inlineSessions[`sleep-${i}`] = record({
+            savedAt: oldTs,
+            encryptionKey: `sleep-key-${i}`,
+            codexSleep: {
+                phase: 'ready', threadId: `thread-${i}`, afterSeq: 10 + i, relayUrl: 'http://relay.test',
+                ownerPid: 12345, ownerSavedAt: oldTs, archiveVersion: 0,
+            },
+        });
+    }
+    write(inlineSessions);
+
+    persistSession('new-ordinary', record({ encryptionKey: 'new-key' }));
+    const rawMain = JSON.parse(readFileSync(config.sessionsFile, 'utf8')).sessions as Record<string, PersistedSession>;
+    expect(Object.keys(rawMain).sort()).toEqual(['new-ordinary', 'ordinary-active']);
+
+    const sleepDir = `${config.sessionsFile}.sleep`;
+    expect(readdirSync(sleepDir)).toHaveLength(20);
+    for (let i = 0; i < 20; i++) {
+        expect(readPersistedSession(`sleep-${i}`, { strict: true })?.encryptionKey).toBe(`sleep-key-${i}`);
+    }
+    expect(Object.keys(readPersistedSessions({ strict: true }))).toHaveLength(22);
+
+    const beforeStat = statSync(config.sessionsFile, { bigint: true });
+    const beforeBytes = readFileSync(config.sessionsFile, 'utf8');
+    const updatedSleep: PersistedSession = {
+        ...inlineSessions['sleep-0']!,
+        codexSleep: { ...inlineSessions['sleep-0']!.codexSleep!, afterSeq: 99 },
+    };
+    persistCodexSleepSession('sleep-0', updatedSleep);
+    markSessionStopped('sleep-0');
+    const afterStat = statSync(config.sessionsFile, { bigint: true });
+    expect(afterStat.ino).toBe(beforeStat.ino);
+    expect(readFileSync(config.sessionsFile, 'utf8')).toBe(beforeBytes);
+    expect(readPersistedSession('sleep-0', { strict: true })?.codexSleep?.afterSeq).toBe(99);
+    expect(readPersistedSession('sleep-0', { strict: true })?.lastAliveAt).toBeGreaterThan(Date.now() - 5000);
+
+    // Clearing codexSleep removes the isolated sleep file without resurrecting aged sessions.
+    persistCodexSleepSession('sleep-1', { ...inlineSessions['sleep-1']!, codexSleep: undefined });
+    expect(readdirSync(sleepDir)).toHaveLength(19);
+    expect(readPersistedSession('sleep-1')).toBeUndefined();
+});
+
+it('fails closed on a corrupt isolated sleep file under strict reads', () => {
+    const sleeping = readySleepRecord();
+    persistCodexSleepSession('sleep-corrupt', sleeping);
+    const sleepDir = `${config.sessionsFile}.sleep`;
+    const files = readdirSync(sleepDir);
+    expect(files).toHaveLength(1);
+    const target = join(sleepDir, files[0]!);
+    expect(existsSync(target)).toBe(true);
+    writeFileSync(target, '{broken');
+    expect(() => readPersistedSession('sleep-corrupt', { strict: true })).toThrow();
+    expect(() => readPersistedSessions({ strict: true })).toThrow();
+    expect(readPersistedSession('sleep-corrupt')).toBeUndefined();
 });
 
 it.each(['{broken', JSON.stringify({ sessions: { sleep: { ...readySleepRecord(), codexSleep: { phase: 'ready' } } } })])(

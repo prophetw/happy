@@ -74,7 +74,8 @@ export function checkpointHostedTaskInputs(state: HostedState, previousJournalBy
     state.inputs = state.inputs.filter(row => !removed.has(row));
     return old.map(row => ({ id: row.id, epoch: row.epoch, status: row.status as HostedArchivedEvent['status'],
         textDigest: 'sha256:' + createHash('sha256').update(JSON.stringify(row.text)).digest('hex'),
-        ...(row.acceptedAt ? { acceptedAt: row.acceptedAt } : {}) }));
+        ...(row.acceptedAt ? { acceptedAt: row.acceptedAt } : {}),
+        ...(row.eventMeta ? { eventMeta: row.eventMeta } : {}) }));
 }
 
 /** Never match by text against turns retired from the active input journal. */

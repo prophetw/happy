@@ -118,7 +118,12 @@ export class TaskScheduler {
         if (this.workerID) {
             const now = Date.now();
             const previous = schedulers?.[this.workerID]?.lastSeen;
-            if (!schedulers || previous === undefined || now < previous || now - previous >= 5_000) {
+            const hasWaiting = tasks.some(t => t.workerID === this.workerID && ['queued', 'waiting-resource'].includes(t.state));
+            // Only rewrite the ledger for scheduler presence on initial registration or while
+            // this worker owns waiting tasks whose reservation other workers must respect.
+            const needsRefresh = previous === undefined
+                || ((hasWaiting || !background) && (now < previous || now - previous >= 5_000));
+            if (needsRefresh) {
                 this.queue.noteScheduler(this.workerID);
             }
         }

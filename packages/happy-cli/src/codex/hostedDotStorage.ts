@@ -169,7 +169,16 @@ function writeInputArchive(db: Database, retired: readonly HostedArchivedInput[]
         stmt.run(row.epoch, row.seq, row.id, value, digest(value));
     }
 }
-export type HostedArchivedEvent = { id: string; epoch: number; status: HostedArchivedInput['status']; textDigest: string; acceptedAt?: number };
+export type HostedArchivedEventMeta = {
+    eventKind?: 'result' | 'blockage' | 'queue-wait' | 'permission' | 'form';
+    mandateId?: string;
+    taskId?: string;
+    taskIds?: string[];
+    taskStatus?: string;
+    reason?: string;
+    suppressionKey?: string;
+};
+export type HostedArchivedEvent = { id: string; epoch: number; status: HostedArchivedInput['status']; textDigest: string; acceptedAt?: number; eventMeta?: HostedArchivedEventMeta };
 type Retirement = { users: readonly HostedArchivedInput[]; events: readonly HostedArchivedEvent[] };
 function prepareHistory(directory: string, required: boolean) {
     const p = paths(directory), history = join(directory, coldName);

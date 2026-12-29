@@ -7,9 +7,10 @@
 import { withDaemonOwnershipGuard } from './daemon/daemonOwnershipGuard';
 import { FileHandle } from 'node:fs/promises'
 import { readFile, writeFile, mkdir, open, unlink, rename, stat } from 'node:fs/promises'
-import { existsSync, writeFileSync, readFileSync, unlinkSync, renameSync, linkSync, statSync, openSync, fstatSync, closeSync, fsyncSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, lstatSync, writeFileSync, readFileSync, unlinkSync, renameSync, linkSync, statSync, openSync, fstatSync, closeSync, fsyncSync, type BigIntStats } from 'node:fs'
 import { constants } from 'node:fs'
-import { dirname } from 'node:path'
+import { createHash, randomUUID } from 'node:crypto'
+import { dirname, join } from 'node:path'
 import os from 'node:os'
 import { configuration } from '@/configuration'
 import * as z from 'zod';
@@ -554,24 +555,171 @@ function retainedSessions(data: SessionsFile): Record<string, PersistedSession> 
   return sessions;
 }
 
-export function readPersistedSessions({ strict = false }: { strict?: boolean } = {}): Record<string, PersistedSession> {
-  try {
-    // Never expose objects belonging to the pinned index to callers.
-    return structuredClone(retainedSessions(readSessionIndexIfPresent()));
-  } catch (error) {
-    if (strict) throw error;
-    return {};
-  }
-}
-
 // One parsed file generation, not a cache of process liveness or retention decisions.
 let sessionIndex: { file: string; stamp: string; data: SessionsFile } | undefined;
+
+type SleepSessionEnvelope = {
+  version: 1;
+  id: string;
+  session: PersistedSession;
+};
+
+const sleepFilePattern = /^[a-f0-9]{64}\.json$/;
+const sleepRecordCache = new Map<string, { stamp: string; id: string; session: PersistedSession }>();
+let sleepDirCache: { dir: string; stamp: string; files: string[] } | undefined;
+const archivedProcessStamps = new Map<string, string>();
+
+function sleepSessionDir(): string {
+  return configuration.sessionsFile + '.sleep';
+}
+
+function sleepSessionHash(sessionId: string): string {
+  return createHash('sha256').update(sessionId).digest('hex');
+}
+
+function sleepSessionFile(sessionId: string): string {
+  return join(sleepSessionDir(), `${sleepSessionHash(sessionId)}.json`);
+}
+
+function statStamp(info: BigIntStats): string {
+  return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}:${info.mode}:${info.uid}:${info.gid}:${info.nlink}`;
+}
 
 function sessionsFileStamp(fd?: number): string {
   const info = fd === undefined ? statSync(configuration.sessionsFile, { bigint: true }) : fstatSync(fd, { bigint: true });
   if (!info.isFile()) throw new Error('SESSIONS_FILE_UNAVAILABLE');
   // Atomic renames change inode; ctime detects same-size rewrites with restored mtime.
-  return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}:${info.mode}:${info.uid}:${info.gid}:${info.nlink}`;
+  return statStamp(info);
+}
+
+function syncDirectoryBestEffort(directory: string): void {
+  if (process.platform === 'win32') return;
+  const dirFd = openSync(directory, 'r');
+  try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
+}
+
+function validatePersistedSessionValue(value: unknown, requireCodexSleep = false): value is PersistedSession {
+  if (value == null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  if (requireCodexSleep && !Object.hasOwn(record, 'codexSleep')) return false;
+  if (Object.hasOwn(record, 'codexSleep') && !persistedCodexSleepSchema.safeParse(record.codexSleep).success) return false;
+  return true;
+}
+
+function readSleepFileByPath(file: string, expectedSessionId?: string): { id: string; session: PersistedSession } | undefined {
+  let fd: number | undefined;
+  try {
+    fd = openSync(file, 'r');
+    const info = fstatSync(fd, { bigint: true });
+    if (!info.isFile()) throw new Error('SESSIONS_FILE_UNAVAILABLE');
+    const before = statStamp(info);
+    const cached = sleepRecordCache.get(file);
+    if (cached && cached.stamp === before) {
+      if (expectedSessionId !== undefined && cached.id !== expectedSessionId) {
+        throw new Error('SESSIONS_FILE_UNAVAILABLE');
+      }
+      return { id: cached.id, session: cached.session };
+    }
+    sleepRecordCache.delete(file);
+    const parsed = JSON.parse(readFileSync(fd, 'utf-8')) as Partial<SleepSessionEnvelope>;
+    const afterInfo = fstatSync(fd, { bigint: true });
+    const after = statStamp(afterInfo);
+    const pathInfo = statSync(file, { bigint: true });
+    if (before !== after || after !== statStamp(pathInfo)
+      || parsed?.version !== 1 || typeof parsed.id !== 'string' || !parsed.id
+      || (expectedSessionId !== undefined && parsed.id !== expectedSessionId)
+      || file !== join(sleepSessionDir(), `${sleepSessionHash(parsed.id)}.json`)
+      || !validatePersistedSessionValue(parsed.session, true)) {
+      throw new Error('SESSIONS_FILE_UNAVAILABLE');
+    }
+    sleepRecordCache.set(file, { stamp: after, id: parsed.id, session: parsed.session });
+    return { id: parsed.id, session: parsed.session };
+  } catch (error) {
+    sleepRecordCache.delete(file);
+    const code = (error as NodeJS.ErrnoException).code;
+    if (fd === undefined && code === 'ENOENT') return undefined;
+    if (fd !== undefined && code === 'ENOENT') {
+      throw new Error('SESSIONS_FILE_UNAVAILABLE', { cause: error });
+    }
+    throw error;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+function readSleepSession(sessionId: string): PersistedSession | undefined {
+  return readSleepFileByPath(sleepSessionFile(sessionId), sessionId)?.session;
+}
+
+function readAllSleepSessions(): Record<string, PersistedSession> {
+  const dir = sleepSessionDir();
+  let dirInfo: BigIntStats;
+  try {
+    dirInfo = statSync(dir, { bigint: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      sleepDirCache = undefined;
+      return {};
+    }
+    throw error;
+  }
+  if (!dirInfo.isDirectory()) throw new Error('SESSIONS_FILE_UNAVAILABLE');
+  const dirStamp = statStamp(dirInfo);
+  let files: string[];
+  if (sleepDirCache && sleepDirCache.dir === dir && sleepDirCache.stamp === dirStamp) {
+    files = sleepDirCache.files;
+  } else {
+    files = readdirSync(dir).filter(name => sleepFilePattern.test(name)).sort();
+    sleepDirCache = { dir, stamp: dirStamp, files };
+  }
+  const activePaths = new Set<string>();
+  const out: Record<string, PersistedSession> = {};
+  for (const name of files) {
+    const file = join(dir, name);
+    activePaths.add(file);
+    const entry = readSleepFileByPath(file);
+    if (entry) out[entry.id] = entry.session;
+  }
+  const dirPrefix = dir + '/';
+  for (const key of sleepRecordCache.keys()) {
+    if (key.startsWith(dirPrefix) && !activePaths.has(key)) sleepRecordCache.delete(key);
+  }
+  return out;
+}
+
+function writeSleepSessionFile(sessionId: string, session: PersistedSession, onPublished: () => void = () => {}): void {
+  if (!validatePersistedSessionValue(session, true)) throw new Error('SESSIONS_FILE_UNAVAILABLE');
+  const dir = sleepSessionDir();
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const target = sleepSessionFile(sessionId);
+  const tmpFile = `${target}.${process.pid}.${randomUUID()}.tmp`;
+  const envelope: SleepSessionEnvelope = { version: 1, id: sessionId, session };
+  const fd = openSync(tmpFile, 'w', 0o600);
+  try {
+    writeFileSync(fd, JSON.stringify(envelope), 'utf-8');
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  renameSync(tmpFile, target);
+  onPublished();
+  sleepRecordCache.delete(target);
+  sleepDirCache = undefined;
+  syncDirectoryBestEffort(dir);
+}
+
+function removeSleepSessionFile(sessionId: string): boolean {
+  const target = sleepSessionFile(sessionId);
+  try {
+    unlinkSync(target);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+  sleepRecordCache.delete(target);
+  sleepDirCache = undefined;
+  syncDirectoryBestEffort(sleepSessionDir());
+  return true;
 }
 
 /** One pinned generation shared by key lookup and process reconciliation. */
@@ -587,8 +735,7 @@ function readSessionIndex(): SessionsFile {
       const data = JSON.parse(readFileSync(fd, 'utf-8')) as SessionsFile;
       const after = sessionsFileStamp(fd);
       if (before !== after || after !== sessionsFileStamp() || !data?.sessions || typeof data.sessions !== 'object' || Array.isArray(data.sessions)
-          || Object.values(data.sessions).some(value => value == null || typeof value !== 'object'
-            || (Object.hasOwn(value, 'codexSleep') && !persistedCodexSleepSchema.safeParse(value.codexSleep).success))) {
+          || Object.values(data.sessions).some(value => !validatePersistedSessionValue(value))) {
         throw new Error('SESSIONS_FILE_UNAVAILABLE');
       }
       sessionIndex = { file, stamp: after, data };
@@ -614,6 +761,28 @@ function readSessionIndexIfPresent(): SessionsFile {
   }
 }
 
+function preferSleepRecord(sleeping: PersistedSession, ordinary: PersistedSession | undefined): boolean {
+  if (!ordinary || ordinary.codexSleep !== undefined) return true;
+  // If an ordinary (non-sleep) record has a strictly newer savedAt or lastAliveAt
+  // (e.g. crash between updating sessions.json and removing the stale sleep file),
+  // prefer the newer ordinary record.
+  return Math.max(sleeping.savedAt, sleeping.lastAliveAt ?? 0) >= Math.max(ordinary.savedAt, ordinary.lastAliveAt ?? 0);
+}
+
+export function readPersistedSessions({ strict = false }: { strict?: boolean } = {}): Record<string, PersistedSession> {
+  try {
+    const merged: Record<string, PersistedSession> = { ...retainedSessions(readSessionIndexIfPresent()) };
+    for (const [id, sleeping] of Object.entries(readAllSleepSessions())) {
+      if (preferSleepRecord(sleeping, merged[id])) merged[id] = sleeping;
+    }
+    // Never expose objects belonging to the pinned index to callers.
+    return structuredClone(merged);
+  } catch (error) {
+    if (strict) throw error;
+    return {};
+  }
+}
+
 // Inspect the pinned generation in place, returning only the matching receipt.
 export function readCreateRegistration(workerID: string, machineID: string, requestID: string, previous: Receipt | null, workspaceID?: string) {
   const receipt = registeredCreate(readSessionIndexIfPresent().sessions, workerID, machineID, requestID, previous, workspaceID);
@@ -623,13 +792,16 @@ export function readCreateRegistration(workerID: string, machineID: string, requ
 /** Targeted key lookup. The UI/reconnect retention policy is unchanged. */
 export function readPersistedSession(sessionId: string, { strict = false }: { strict?: boolean } = {}): PersistedSession | undefined {
   try {
+    // Always verify main sessions.json integrity first so damaged registries fail closed.
     const { sessions } = readSessionIndexIfPresent();
-    if (!Object.hasOwn(sessions, sessionId)) return undefined;
-    const session = sessions[sessionId];
+    const ordinary = Object.hasOwn(sessions, sessionId) ? sessions[sessionId] : undefined;
+    const sleeping = readSleepSession(sessionId);
+    if (sleeping && preferSleepRecord(sleeping, ordinary)) return structuredClone(sleeping);
+    if (!ordinary) return undefined;
     const now = Date.now(), bootTimeMs = now - os.uptime() * 1000;
-    if (!session.codexSleep && !isSessionProcessRunning(session, bootTimeMs) && !(now - lastAliveAt(session) < SESSION_MAX_AGE_MS)) return undefined;
+    if (!ordinary.codexSleep && !isSessionProcessRunning(ordinary, bootTimeMs) && !(now - lastAliveAt(ordinary) < SESSION_MAX_AGE_MS)) return undefined;
     // Do not let callers mutate the next reader's cached key or identity metadata.
-    return structuredClone(session);
+    return structuredClone(ordinary);
   } catch (error) {
     if (strict) throw error;
     return undefined;
@@ -641,8 +813,9 @@ export function readPersistedSessionProcess(sessionId: string): PersistedSession
   try {
     const { sessions } = readSessionIndex();
     const archived = new SessionProcessArchive(configuration.sessionsFile + '.processes').read(sessionId);
-    if (!Object.hasOwn(sessions, sessionId)) return archived;
-    const current = processRecord(sessions[sessionId]);
+    const liveEntry = readSleepSession(sessionId) ?? (Object.hasOwn(sessions, sessionId) ? sessions[sessionId] : undefined);
+    if (!liveEntry) return archived;
+    const current = processRecord(liveEntry);
     if (!current) return undefined;
     // A delayed old-version registry write cannot replace a newer launch binding.
     if (archived && archived.savedAt > current.savedAt) return archived;
@@ -651,16 +824,29 @@ export function readPersistedSessionProcess(sessionId: string): PersistedSession
   } catch { return undefined; }
 }
 
+function archiveOneSessionProcess(archive: SessionProcessArchive, id: string, session: PersistedSession): void {
+  const record = processRecord(session);
+  if (!record) return;
+  const cacheKey = `${configuration.sessionsFile}\0${id}`;
+  const stamp = `${record.savedAt}:${record.metadata.hostPid ?? ''}:${record.metadata.machineId ?? ''}:${record.metadata.startedBy ?? ''}:${record.metadata.startedFromDaemon ?? ''}`;
+  if (archivedProcessStamps.get(cacheKey) === stamp) return;
+  archive.record(id, record);
+  archivedProcessStamps.set(cacheKey, stamp);
+}
+
 /** Called before daemon startup filtering and before writes can prune old keys. */
 export function archivePersistedSessionProcesses(): void {
   archiveSessionProcesses(readSessionIndexIfPresent());
+  const archive = new SessionProcessArchive(configuration.sessionsFile + '.processes');
+  for (const [id, session] of Object.entries(readAllSleepSessions())) {
+    archiveOneSessionProcess(archive, id, session);
+  }
 }
 
 function archiveSessionProcesses(snapshot: SessionsFile): void {
   const archive = new SessionProcessArchive(configuration.sessionsFile + '.processes');
   for (const [id, session] of Object.entries(snapshot.sessions)) {
-    const record = processRecord(session);
-    if (record) archive.record(id, record);
+    archiveOneSessionProcess(archive, id, session);
   }
 }
 
@@ -670,16 +856,25 @@ function archiveSessionProcesses(snapshot: SessionsFile): void {
  */
 export function markSessionStopped(sessionId: string): void {
   try {
+    const sleeping = readSleepSession(sessionId);
+    if (sleeping) {
+      persistCodexSleepSession(sessionId, { ...sleeping, lastAliveAt: Date.now() });
+      return;
+    }
     // The process has already exited, so expiry filtering could hide the very
     // record whose retention window needs to start now.
     if (!existsSync(configuration.sessionsFile)) return;
-    const data: SessionsFile = JSON.parse(readFileSync(configuration.sessionsFile, 'utf-8'));
-    const session = data.sessions?.[sessionId];
+    const data = readSessionIndexIfPresent();
+    const session = Object.hasOwn(data.sessions, sessionId) ? data.sessions[sessionId] : undefined;
     if (!session) return;
     const now = Date.now();
     const metadata = !session.codexSleep && session.metadata?.lifecycleState === 'running'
       ? { ...session.metadata, lifecycleState: 'archived' as const, lifecycleStateSince: now }
       : session.metadata;
+    if (session.codexSleep) {
+      persistCodexSleepSession(sessionId, { ...session, metadata, lastAliveAt: now });
+      return;
+    }
     persistSession(sessionId, { ...session, metadata, lastAliveAt: now });
   } catch (error) {
     logger.debug(`[PERSISTENCE] Failed to mark session ${sessionId} stopped:`, error);
@@ -687,31 +882,98 @@ export function markSessionStopped(sessionId: string): void {
 }
 
 function writeSessionsFile(sessions: Record<string, PersistedSession>, durable: boolean, onPublished: () => void): void {
-  const tmpFile = configuration.sessionsFile + '.tmp';
+  const tmpFile = `${configuration.sessionsFile}.${process.pid}.${randomUUID()}.tmp`;
   const fd = openSync(tmpFile, 'w', 0o600);
   try {
-    writeFileSync(fd, JSON.stringify({ sessions }, null, 2), 'utf-8');
+    writeFileSync(fd, JSON.stringify({ sessions }), 'utf-8');
     if (durable) fsyncSync(fd);
   } finally { closeSync(fd); }
   renameSync(tmpFile, configuration.sessionsFile);
   onPublished();
   sessionIndex = undefined;
-  if (durable && process.platform !== 'win32') {
-    const directory = openSync(dirname(configuration.sessionsFile), 'r');
-    try { fsyncSync(directory); } finally { closeSync(directory); }
+  if (durable) syncDirectoryBestEffort(dirname(configuration.sessionsFile));
+}
+
+function migrateInlineSleepSessions(snapshot: SessionsFile, archive: SessionProcessArchive): boolean {
+  let migrated = false;
+  for (const [id, entry] of Object.entries(snapshot.sessions)) {
+    if (entry.codexSleep === undefined) continue;
+    archiveOneSessionProcess(archive, id, entry);
+    // Only write if not already present or if inline record is newer/different.
+    const existingSleep = readSleepSession(id);
+    if (!existingSleep || existingSleep.savedAt < entry.savedAt
+      || (existingSleep.lastAliveAt ?? existingSleep.savedAt) < (entry.lastAliveAt ?? entry.savedAt)) {
+      writeSleepSessionFile(id, entry);
+    }
+    migrated = true;
   }
+  return migrated;
 }
 
 function writeSession(sessionId: string, session: PersistedSession, durable = false, onPublished = () => {}): void {
   const snapshot = readSessionIndexIfPresent();
-  archiveSessionProcesses(snapshot);
-  const existing = durable ? { ...snapshot.sessions } : retainedSessions(snapshot);
-  const record = processRecord(session);
-  if (record) new SessionProcessArchive(configuration.sessionsFile + '.processes').record(sessionId, record);
-  existing[sessionId] = session;
-  // Replacing the registry also replaces every checkpoint in it. A write for
-  // another session must give existing handoffs the same durability.
-  writeSessionsFile(existing, durable || Object.values(existing).some(entry => entry.codexSleep !== undefined || entry.automationRegistration !== undefined), onPublished);
+  const archive = new SessionProcessArchive(configuration.sessionsFile + '.processes');
+  archiveOneSessionProcess(archive, sessionId, session);
+
+  if (session.codexSleep !== undefined) {
+    // Store sleep handoffs in dedicated per-session durable files so neither
+    // sleep updates nor ordinary session updates rewrite the entire registry.
+    writeSleepSessionFile(sessionId, session, onPublished);
+    if (Object.hasOwn(snapshot.sessions, sessionId)) {
+      const remaining = { ...snapshot.sessions };
+      delete remaining[sessionId];
+      writeSessionsFile(remaining, true, () => {});
+    }
+    return;
+  }
+
+  // Migrate any legacy inline codexSleep records out of sessions.json durably
+  // before rewriting sessions.json with only ordinary retained sessions.
+  const hadInlineSleep = migrateInlineSleepSessions(snapshot, archive);
+  const retained = retainedSessions(snapshot);
+  const existing: Record<string, PersistedSession> = {};
+  for (const [id, entry] of Object.entries(snapshot.sessions)) {
+    if (entry.codexSleep !== undefined) continue;
+    if (Object.hasOwn(retained, id)) {
+      existing[id] = entry;
+    } else {
+      // Archive process metadata before pruning an expired entry.
+      archiveOneSessionProcess(archive, id, entry);
+    }
+  }
+  const hadSleepFile = Boolean(lstatSync(sleepSessionFile(sessionId), { throwIfNoEntry: false }));
+  if (durable) {
+    // Explicit sleep-clear keeps the cleared session only if it is still retained
+    // by ordinary rules (live PID or within 14 days), avoiding resurrection of aged records.
+    const now = Date.now(), bootTimeMs = now - os.uptime() * 1000;
+    if (isSessionProcessRunning(session, bootTimeMs) || now - lastAliveAt(session) < SESSION_MAX_AGE_MS) {
+      existing[sessionId] = session;
+    } else {
+      delete existing[sessionId];
+    }
+  } else {
+    existing[sessionId] = session;
+  }
+  // Keep durable fsync when preserving automationRegistration, migrating legacy
+  // inline sleep records, or clearing an explicit sleep handoff.
+  const needsDurable = durable || hadInlineSleep || hadSleepFile
+    || Object.values(existing).some(entry => entry.automationRegistration !== undefined);
+  if (hadSleepFile) {
+    writeSessionsFile(existing, needsDurable, () => {});
+    const target = sleepSessionFile(sessionId);
+    try {
+      unlinkSync(target);
+      onPublished();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') onPublished();
+      else throw error;
+    }
+    sleepRecordCache.delete(target);
+    sleepDirCache = undefined;
+    syncDirectoryBestEffort(sleepSessionDir());
+  } else {
+    writeSessionsFile(existing, needsDurable, onPublished);
+  }
 }
 
 /** Handoff and dispatch require a committed record before the owner can advance. */

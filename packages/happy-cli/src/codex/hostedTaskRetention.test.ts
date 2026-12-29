@@ -24,9 +24,9 @@ function fixture() {
         authority: {version:1,producer:{pid:1,start:'1',boot:randomUUID()},revision:1} };
     saveHostedStorage(file, state);
     const folder = join(directory, 'events'); mkdirSync(folder);
-    const publish = (n: number, epoch = 2, text = eventText) => {
+    const publish = (n: number, epoch = 2, text = eventText, extra: Record<string, unknown> = {}) => {
         const path = join(folder,id(n)+'.json');
-        writeFileSync(path, JSON.stringify({version:1,id:id(n),dotId:config.dotId,sessionId:config.sessionId,epoch,createdAt:new Date().toISOString(),text}));
+        writeFileSync(path, JSON.stringify({version:1,id:id(n),dotId:config.dotId,sessionId:config.sessionId,epoch,createdAt:new Date().toISOString(),text,...extra}));
         return path;
     };
     return { directory, config, file, state, publish, folder };
@@ -83,4 +83,78 @@ it('runs two real 8k checkpoint-and-spill cycles with exact indexed cold proofs 
         expect(archived?.archivedInputs).toHaveLength(1);
         expect(readFileSync(f.file,'utf8')).toContain('hosted_sqlite_history_reader_required');
     }
+});
+
+it('suppresses already-processed form duplicates whose text grew without replaying, while flagging real mismatches', () => {
+    const f = fixture(), inbox = new HostedTaskInbox(f.config);
+    const meta = { eventKind: 'form', taskId: randomUUID(), mandateId: randomUUID(), taskStatus: 'running', reason: '无' };
+    f.publish(101, 2, 'form event v1', meta);
+    const reopened = loadHostedState(f.file, f.config), write = createHostedStorageWriter(f.file, reopened);
+    expect(inbox.sweep(reopened, 128, 10000, () => write(), () => false)).toMatchObject({ removed: 1, taken: 1, unreadable: 0 });
+    reopened.inputs[0]!.status = 'completed';
+    reopened.inputs[0]!.acceptedAt = 456;
+    reopened.inputs[0]!.turnId = 'turn-1';
+    write();
+
+    // Same settled form event with grown text should be suppressed and removed, not replayed or marked unreadable.
+    const dupPath = f.publish(101, 2, 'form event v1\nextra question context added later', meta);
+    expect(inbox.sweep(reopened, 128, 10000, () => write(), () => false)).toMatchObject({
+        removed: 1, taken: 0, suppressed: 1, unreadable: 0, deferred: 0,
+    });
+    expect(existsSync(dupPath)).toBe(false);
+    expect(reopened.inputs).toHaveLength(1);
+    expect(reopened.inputs[0]!.text).toBe('form event v1');
+
+    // Mismatched taskId or non-form text mismatch must remain unreadable and stay on disk.
+    const badMetaPath = f.publish(101, 2, 'form event v1\nchanged', { ...meta, taskId: randomUUID() });
+    expect(inbox.sweep(reopened, 128, 10000, () => write(), () => false)).toMatchObject({
+        removed: 0, taken: 0, suppressed: 0, unreadable: 1,
+    });
+    expect(existsSync(badMetaPath)).toBe(true);
+    rmSync(badMetaPath);
+
+    // Non-form event with changed text must remain unreadable.
+    f.publish(102, 2, 'result v1', { eventKind: 'result', taskId: randomUUID(), taskStatus: 'completed' });
+    expect(inbox.sweep(reopened, 128, 10000, () => write(), () => false)).toMatchObject({ removed: 1, taken: 1, unreadable: 0 });
+    reopened.inputs[1]!.status = 'completed';
+    reopened.inputs[1]!.acceptedAt = 789;
+    write();
+    const badResultPath = f.publish(102, 2, 'result v2 tampered', { eventKind: 'result', taskId: reopened.inputs[1]!.eventMeta!.taskId, taskStatus: 'completed' });
+    expect(inbox.sweep(reopened, 128, 10000, () => write(), () => false)).toMatchObject({
+        removed: 0, taken: 0, suppressed: 0, unreadable: 1,
+    });
+    expect(existsSync(badResultPath)).toBe(true);
+    inbox.close();
+});
+
+it('deduplicates processed form duplicates against archived history receipts with preserved eventMeta', () => {
+    const f = fixture(), inbox = new HostedTaskInbox(f.config);
+    const meta = { eventKind: 'form' as const, taskId: randomUUID(), mandateId: randomUUID(), taskStatus: 'running', reason: '无' };
+    const state = loadHostedState(f.file, f.config), write = createHostedStorageWriter(f.file, state);
+    state.inputs.push({
+        epoch: 2, id: id(201), origin: 'task-result', text: 'archived form v1', status: 'completed',
+        delivery: 'queue', acceptedAt: 123, turnId: 'turn-arch', beforeTurns: [], eventMeta: meta,
+    }, {
+        epoch: 2, seq: 1, id: 'u-anchor', text: 'anchor user input', status: 'completed',
+        delivery: 'queue', turnId: 'turn-anchor', beforeTurns: [],
+    });
+    const archivedEvents = checkpointHostedTaskInputs(state, 24 * 1024 * 1024);
+    expect(archivedEvents).toHaveLength(1);
+    expect(archivedEvents[0]!.eventMeta).toEqual(meta);
+    write([], archivedEvents);
+
+    const reloaded = loadHostedState(f.file, f.config), writeReloaded = createHostedStorageWriter(f.file, reloaded);
+    expect(reloaded.inputs.some(row => row.id === id(201))).toBe(false);
+    const dupPath = f.publish(201, 2, 'archived form v1 + appended question text', meta);
+    expect(inbox.sweep(reloaded, 128, 10000, () => writeReloaded(), () => false)).toMatchObject({
+        removed: 1, taken: 0, suppressed: 1, unreadable: 0,
+    });
+    expect(existsSync(dupPath)).toBe(false);
+
+    const badPath = f.publish(201, 2, 'archived form v1 + tampered', { ...meta, mandateId: randomUUID() });
+    expect(inbox.sweep(reloaded, 128, 10000, () => writeReloaded(), () => false)).toMatchObject({
+        removed: 0, taken: 0, suppressed: 0, unreadable: 1,
+    });
+    expect(existsSync(badPath)).toBe(true);
+    inbox.close();
 });

@@ -115,7 +115,7 @@ export async function withWorkspaceAccess<T>(queue: TaskQueue, id: string, actio
     const fd = await workspaceLock(queue.directory,id);
     const lease = { directory: resolve(queue.directory), id, fd, users: 0 };
     return useLaunchLease(lease, async () => {
-        const w = queue.transaction(s => s.workspaces.find(w => w.id === id),true);
+        const w = queue.transaction((s, cold) => s.workspaces.find(w => w.id === id) ?? cold!.workspace(id), true);
         if (!w) throw new ApiError('WORKTREE_NOT_MANAGED');
         if(w.retirement)throw new ApiError(w.retirement.phase==='retired'?'WORKSPACE_RETIRED':'WORKSPACE_RETIRING',409);
         // The caller verified the checkout before entering the transport. The lease
@@ -223,7 +223,7 @@ export async function withManagedWorkspaceLaunch<T>(directory: string, launch: (
         ? held : { directory: queueDirectory, id, fd: await workspaceLock(queueDirectory, id), users: 0 };
     return useLaunchLease(lease, async () => {
         const queue=new TaskQueue(queueDirectory,{}, {readOnly:true});
-        const workspace=queue.transaction(state=>state.workspaces.find(w=>w.id===id),true);
+        const workspace=queue.transaction((state, cold)=>state.workspaces.find(w=>w.id===id) ?? cold!.workspace(id),true);
         if (!workspace || (!reclaimRecord(queueDirectory,workspace) && !readReclaimRequest(queueDirectory,id))) return await launch();
         if (workspace.retirement) throw new ApiError(workspace.retirement.phase==='retired'?'WORKSPACE_RETIRED':'WORKSPACE_RETIRING',409);
         if (reclaimRequestFenced(queueDirectory,id)) throw new ApiError('WORKSPACE_RECLAIM_REQUESTED',409);
@@ -264,7 +264,8 @@ export function candidateInstruction(w: Workspace) {
 export async function prepareWorkspace(queue: TaskQueue, input: { requestID: string; grantID: string; projectID: string; root: string; title?: string; execution?: unknown; options?: unknown }, authorize: () => Promise<void> = async()=>{},
     admit?: (choice: WorkspaceAdmission['choice']) => Promise<WorkspaceAdmission>): Promise<Workspace> {
     const id = hash(`${input.grantID}\n${input.requestID}`);
-    let workspace = queue.workspaces(input.grantID).find(w=>w.id===id);
+    let workspace = queue.workspaceById(id);
+    if (workspace && workspace.grantID !== input.grantID) workspace = undefined;
     const retiredCode = retiredExecutionError(input.execution);
     if (!workspace && retiredCode) throw new ApiError(retiredCode, 409);
     const execution: Execution = (workspace ? storedExecutionSchema : executionSchema).parse(input.execution ?? {});
@@ -288,9 +289,15 @@ export async function prepareWorkspace(queue: TaskQueue, input: { requestID: str
         workspace = queue.transaction((s, cold)=>{
             if (s.tasks.some(t=>t.id===id)||cold?.task(id)||s.cancellations.some(c=>c.grantID===input.grantID&&c.requestID===input.requestID)
                 ||cold?.cancellation(input.grantID,input.requestID)) throw new ApiError('REQUEST_ID_CONFLICT',409);
-            const prior=s.workspaces.find(w=>w.id===id);
+            const prior=s.workspaces.find(w=>w.id===id) ?? cold?.workspace(id);
             if(prior){if(prior.fingerprint!==fingerprint)throw new ApiError('REQUEST_ID_CONFLICT',409);return prior;}
-            const port=20000+s.workspaces.length;if(port>60000)throw new ApiError('TASK_PORT_RANGE_EXHAUSTED');
+            const usedPorts = new Set(s.workspaces.map(w => w.port));
+            let port = 20000 + (s.nextOrder % 40001);
+            if (usedPorts.has(port)) {
+                port = 20000;
+                while (port <= 60000 && usedPorts.has(port)) port++;
+            }
+            if(port>60000)throw new ApiError('TASK_PORT_RANGE_EXHAUSTED');
             // Ordinary checkout sessions use the Linux system temp directory. Preserve the
             // recorded path for retries and for older Worker/daemon readers.
             const systemTmp = process.platform === 'win32' ? realpathSync(tmpdir()) : '/tmp';
@@ -306,7 +313,7 @@ export async function prepareWorkspace(queue: TaskQueue, input: { requestID: str
     }
     const fd=await workspaceLock(queue.directory,id);
     try {
-        workspace=queue.workspaces(input.grantID).find(w=>w.id===id)!;
+        workspace=queue.workspaceById(id)!;
         // Persist the Owner's work before Git creates a directory. The retry
         // can find the same intent even if the process dies after worktree add.
         if (needsAdmission && !workspace.closeoutHeld && workspace.stage === 'preparing') {
@@ -362,7 +369,7 @@ export async function prepareWorkspace(queue: TaskQueue, input: { requestID: str
             if(isolated && git(workspace.cwd,['status','--porcelain=v1','--untracked-files=all'])) throw new ApiError('WORKTREE_RECOVERY_REQUIRED',409);
             queue.transaction(s=>{const w=s.workspaces.find(w=>w.id===id)!;w.stage='ready';delete w.preparationError;});
         } else if (workspace.testCleanup !== 'removed') verifyWorkspace(workspace);
-        const result=queue.workspaces(input.grantID).find(w=>w.id===id)!;
+        const result=queue.workspaceById(id)!;
         rememberWorkspaceIdentity(queue,result);
         return result;
     } catch(e) {

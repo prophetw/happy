@@ -1,7 +1,44 @@
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+function parseConstant(source, name) {
+    const matches = [...source.matchAll(new RegExp(`^(?:export )?const ${name} = ([^;,\\r\\n]+)[;,]`, 'gm'))];
+    assert.equal(matches.length, 1, `Expected exactly one constant definition for ${name}`);
+    const expression = matches[0][1].trim();
+    assert.match(expression, /^\d+(?:e\d+)?(?:\s*\*\s*\d+(?:e\d+)?)*$/, `Unsupported expression for ${name}: ${expression}`);
+    const value = expression.split('*').reduce((product, factor) => product * Number(factor), 1);
+    assert.ok(value > 0 && Number.isSafeInteger(value), `Invalid constant value for ${name}: ${value}`);
+    return value;
+}
+
+export function writeHostedDotQuotaMetadata(packageDirectory) {
+    const mainBundle = join(packageDirectory, 'dist', 'codex', 'hostedDotMain.mjs');
+    const mainStat = statSync(mainBundle);
+    assert.ok(mainStat.isFile(), `Missing hostedDotMain bundle: ${mainBundle}`);
+    const storageSrc = readFileSync(join(packageDirectory, 'src', 'codex', 'hostedDotStorage.ts'), 'utf8');
+    const mainSrc = readFileSync(join(packageDirectory, 'src', 'codex', 'hostedDotMain.ts'), 'utf8');
+    const input = parseConstant(storageSrc, 'HOSTED_INPUT_MAX_ROWS');
+    const output = parseConstant(storageSrc, 'HOSTED_OUTPUT_MAX_ROWS');
+    const bytes = parseConstant(storageSrc, 'HOSTED_STORAGE_LIMIT');
+    const outputWarning = parseConstant(mainSrc, 'OUTPUT_QUEUE_HIGH_ROWS');
+    const bytesWarning = parseConstant(mainSrc, 'OUTPUT_QUEUE_HIGH_BYTES');
+    assert.ok(outputWarning <= output && bytesWarning <= bytes, 'Warning thresholds must not exceed hard limits');
+    const metadata = {
+        version: 1,
+        mainSha256: createHash('sha256').update(readFileSync(mainBundle)).digest('hex'),
+        input,
+        output,
+        bytes,
+        jsonLimit: bytes,
+        outputWarning,
+        bytesWarning,
+    };
+    writeFileSync(join(packageDirectory, 'dist', 'codex', 'hostedDotQuota.json'), JSON.stringify(metadata, null, 2) + '\n', { mode: 0o600 });
+    return metadata;
+}
 
 // pkgroll bundles devDependencies. The fork's workspace-only automation API
 // must not resolve to the unrelated registry happy-agent package after packing.
@@ -40,6 +77,7 @@ export function verifyAgentBundle(packageDirectory) {
         }
     }
     checkEntrypoints(manifest.exports);
+    writeHostedDotQuotaMetadata(packageDirectory);
     return { checkedFiles };
 }
 

@@ -392,7 +392,9 @@ export class ScopedWorker {
         try {
             const directory = (session.metadata as any)?.path;
             if (typeof directory !== 'string' || !statSync(directory).isDirectory()) throw new Error();
-            const workspace = registered === undefined ? this.queue.transaction(s => s.workspaces.find(w => w.sessionID === session.id), true) : registered;
+            const workspace = registered === undefined
+                ? this.queue.transaction((s, cold) => s.workspaces.find(w => w.sessionID === session.id) ?? cold!.workspaceBySession(session.id) ?? undefined, true)
+                : registered;
             if (workspace) {
                 if (!sameHostPath(workspace.cwd, directory)) throw new Error();
                 verifyWorkspace(workspace);
@@ -548,11 +550,24 @@ export class ScopedWorker {
             ...this.reportReads.values(), this.scheduler.drain()]);
     }
     private canReclaimCandidate(task: QueueTask, workspace: Workspace) {
-        return this.queue.transaction(s => {
-            const current = s.workspaces.find(w => w.id === workspace.id && w.sessionID === workspace.sessionID);
+        return this.queue.transaction((s, cold) => {
+            const current = s.workspaces.find(w => w.id === workspace.id && w.sessionID === workspace.sessionID)
+                ?? (() => {
+                    const archived = cold!.workspace(workspace.id);
+                    return archived && archived.sessionID === workspace.sessionID ? archived : undefined;
+                })();
             if (!current || current.retirement || current.execution.mode !== 'read-only' || !current.execution.candidate) return false;
             if (current.execution.candidate.kind === 'test' && current.testCleanup) return false;
-            const related = s.tasks.filter(t => t.workspaceID === workspace.id || t.sessionID === workspace.sessionID);
+            const byId = new Map<string, QueueTask>();
+            if (workspace.sessionID) {
+                for (const t of cold!.tasksForSession(workspace.sessionID)) {
+                    if (t.workspaceID === workspace.id || t.sessionID === workspace.sessionID) byId.set(t.id, t);
+                }
+            }
+            for (const t of s.tasks) {
+                if (t.workspaceID === workspace.id || t.sessionID === workspace.sessionID) byId.set(t.id, t);
+            }
+            const related = [...byId.values()];
             if (related.some(t => !terminalTask(t))) return false;
             const latest = related.reduce<QueueTask | undefined>((best, t) => (!best || t.order > best.order ? t : best), undefined);
             return latest?.id === task.id && latest.workerID === this.registration.id && latest.workspaceID === workspace.id;
@@ -632,8 +647,8 @@ export class ScopedWorker {
     }
     /** UI resumes do not carry the dispatch workspace, and untitled tasks lack display metadata. */
     manualSleepWorkspaceID(sessionID: string, cwd: string, agent: string, taskID?: string) {
-        return this.queue.transaction(s => {
-            const w = s.workspaces.find(item => item.sessionID === sessionID);
+        return this.queue.transaction((s, cold) => {
+            const w = s.workspaces.find(item => item.sessionID === sessionID) ?? cold!.workspaceBySession(sessionID) ?? undefined;
             if (!w || (taskID && w.id !== taskID) || !sameHostPath(w.cwd, cwd)
                 || w.stage !== 'ready' || obj(w.resolvedOptions).agent !== agent
                 || restrictedExecution(w.execution.mode) || !isSleepWorkspace(w)) return;
@@ -646,10 +661,15 @@ export class ScopedWorker {
         const sleepAgents = new Set(['codex', 'claude', 'agy', 'codebuddy']);
         const reclaimFenced = () => workspaceIdleCloseFenced(this.queue.directory, workspaceID)
             || reclaimRequestFenced(this.queue.directory, workspaceID);
-        const evidence = () => this.queue.transaction(s => {
-            const workspace = s.workspaces.find(w => w.id === workspaceID && w.sessionID === sessionID);
+        const evidence = () => this.queue.transaction((s, cold) => {
+            const hotWs = s.workspaces.find(w => w.id === workspaceID && w.sessionID === sessionID);
+            const coldWs = !hotWs ? cold!.workspace(workspaceID) : null;
+            const workspace = hotWs ?? (coldWs && coldWs.sessionID === sessionID ? coldWs : undefined);
             if (!workspace || !isSleepWorkspace(workspace) || workspace.stage !== 'ready') return;
-            const tasks = s.tasks.filter(t => t.sessionID === sessionID);
+            const byId = new Map<string, QueueTask>();
+            for (const t of cold!.tasksForSession(sessionID)) byId.set(t.id, t);
+            for (const t of s.tasks) if (t.sessionID === sessionID) byId.set(t.id, t);
+            const tasks = [...byId.values()].sort((a, b) => a.order - b.order);
             const dormantInterrupted = tasks.filter(t => this.dormantInterruptedTask(t, workspace));
             if (tasks.some(t => !terminalTask(t) && !this.dormantInterruptedTask(t, workspace))) return;
             const dormantSelf = dormantInterrupted.find(t => t.seq === afterSeq && t.processID === pid);
@@ -752,10 +772,15 @@ export class ScopedWorker {
         if (parked.userID !== this.registration.userID) return null;
         const reclaimFenced = () => workspaceIdleCloseFenced(this.queue.directory, parked.workspaceID)
             || reclaimRequestFenced(this.queue.directory, parked.workspaceID);
-        const readBoundWorkspace = () => this.queue.transaction(s => {
-            const workspace = s.workspaces.find(w => w.id === parked.workspaceID && w.sessionID === sessionID && w.grantID === parked.grantID);
+        const readBoundWorkspace = () => this.queue.transaction((s, cold) => {
+            const hotWs = s.workspaces.find(w => w.id === parked.workspaceID && w.sessionID === sessionID && w.grantID === parked.grantID);
+            const coldWs = !hotWs ? cold!.workspace(parked.workspaceID) : null;
+            const workspace = hotWs ?? (coldWs && coldWs.sessionID === sessionID && coldWs.grantID === parked.grantID ? coldWs : undefined);
             if (!workspace || !isSleepWorkspace(workspace) || workspace.stage !== 'ready' || workspace.retirement) return;
-            const tasks = s.tasks.filter(t => t.sessionID === sessionID);
+            const byId = new Map<string, QueueTask>();
+            for (const t of cold!.tasksForSession(sessionID)) byId.set(t.id, t);
+            for (const t of s.tasks) if (t.sessionID === sessionID) byId.set(t.id, t);
+            const tasks = [...byId.values()].sort((a, b) => a.order - b.order);
             if (tasks.some(t => !t.legacy && t.dispatched && (!t.seq || !t.messageID))) return;
             // Cancelling a parked send fences its pending wake even after the
             // cancellation reaches terminal state and its lease is gone.
@@ -2254,7 +2279,11 @@ export class ScopedWorker {
                 const matched = entry ? canonicalizeCatalogModel(entry, workspace.options.model) : undefined;
                 if (matched?.status === 'matched') canonicalAgyRequestedModel = matched.model;
             }
-            workspace=this.queue.transaction(s => { const w = s.workspaces.find(w => w.id === workspace!.id)!;
+            workspace=this.queue.transaction((s, cold) => {
+                const hot = s.workspaces.find(w => w.id === workspace!.id);
+                const w = hot ?? cold!.workspace(workspace!.id)!;
+                const isCold = !hot;
+                const beforeW = isCold ? JSON.stringify(w) : '';
                 if (!w.retirement) {
                     const data = createData;
                     if (data.state !== 'confirmed' || data.requestID !== command.requestID || data.taskID !== command.requestID
@@ -2282,6 +2311,7 @@ export class ScopedWorker {
                     w.sessionID = data.sessionID;
                     if (data.options) w.resolvedOptions = data.options;
                 }
+                if (isCold && JSON.stringify(w) !== beforeW) cold!.saveWorkspace(w);
                 return w;
             });
             if (!workspace.retirement && (result as any).data.process === 'running') {
