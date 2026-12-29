@@ -625,7 +625,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
     }, [dotRecordScope, own, retired, session.id]);
     const notePanel = own && !retired && isAuthenticated && credentials?.token && dotRecordScope
         ? <DotPlanPanel key={JSON.stringify([server, dotRecordScope.encryption.anonID, metadata.workspaceSessionId, metadata.dotId, session.id])}
-            scope={dotRecordScope} visible={active && (!wide || expanded) && !toolOpen} refreshKey={noteRefreshKey}
+            scope={dotRecordScope} dotName={ownedDot!.name} visible={active && (!wide || expanded) && !toolOpen} refreshKey={noteRefreshKey}
             onQuoteToChat={text => { toConversation(text); if (wide) setExpanded(false); }} />
         : <Text style={muted}>{data.ready ? '当前会话无法查看此 Dot 的随记。' : '正在读取随记…'}</Text>;
     const filesPanel = own && !retired && isAuthenticated && credentials?.token && dotRecordScope

@@ -7,7 +7,9 @@ import type { DotTodoScope } from './dotTodos';
 const id = z.string().uuid();
 const revision = z.number().int().positive();
 const identity = z.object({ workspaceId: id, dotId: id, requestId: id });
-const row = z.object({ id, title: z.string(), preview: z.string().optional(), updatedAt: z.string() });
+const noteScope = z.enum(['dot', 'global']);
+export type NoteScope = z.infer<typeof noteScope>;
+const row = z.object({ id, scope: noteScope.optional(), title: z.string(), preview: z.string().optional(), updatedAt: z.string() });
 const list = identity.extend({ items: z.array(row), nextOffset: z.number().int().positive().nullable() });
 const plan = row.extend({ body: z.string(), revision });
 const detail = identity.extend({ item: plan });
@@ -16,8 +18,8 @@ export type DotPlanRow = z.infer<typeof row>;
 export type DotPlan = z.infer<typeof plan>;
 export type PlanList = z.infer<typeof list>;
 type Content = Pick<DotPlan, 'title' | 'body'>;
-export type PlanCommand = ({ operation: 'create' } & Content)
-    | { operation: 'update'; id: string; revision: number; changes: Partial<Content> }
+export type PlanCommand = ({ operation: 'create'; scope?: NoteScope } & Content)
+    | { operation: 'update'; scope?: NoteScope; id: string; revision: number; changes: Partial<Content> }
     | { operation: 'delete'; id: string; revision: number };
 
 export function noteDisplayTitle(title: string, previewOrBody?: string): string {
@@ -43,9 +45,17 @@ async function request<T extends z.infer<typeof identity>>(scope: DotTodoScope, 
         throw new Error('dot_plan_invalid_response');
     return result.data;
 }
-export function listDotPlans(scope: DotTodoScope, offset = 0, query = '') {
+export function listDotPlans(scope: DotTodoScope, offset = 0, query = '', filter: NoteScope | 'all' = 'all') {
     const trimmed = query.trim();
-    return request(scope, randomUUID(), { operation: 'list', offset, ...(trimmed ? { query: trimmed } : {}) }, list);
+    const payload = { operation: 'list', offset, ...(trimmed ? { query: trimmed } : {}) };
+    if (filter === 'dot') return request(scope, randomUUID(), payload, list);
+    return request(scope, randomUUID(), { ...payload, scope: filter }, list).catch(error => {
+        // Older local hosts support only the private list.
+        if (filter === 'all' && error instanceof Error && error.message === 'dot_plan_invalid_request') {
+            return request(scope, randomUUID(), payload, list);
+        }
+        throw error;
+    });
 }
 export async function readDotPlan(scope: DotTodoScope, id: string) {
     const { item } = await request(scope, randomUUID(), { operation: 'read', id }, detail);

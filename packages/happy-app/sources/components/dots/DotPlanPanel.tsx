@@ -5,7 +5,8 @@ import { randomUUID } from 'expo-crypto';
 import { useUnistyles } from 'react-native-unistyles';
 import { Modal as GlobalModal } from '@/modal';
 import { MarkdownView } from '@/components/markdown/MarkdownView';
-import { listDotPlans, noteDisplayTitle, readDotPlan, writeDotPlan, type DotPlan, type DotPlanRow, type PlanList } from '@/sync/dotPlans';
+import { listDotPlans, noteDisplayTitle, readDotPlan, writeDotPlan, type DotPlan, type DotPlanRow, type PlanList, type NoteScope } from '@/sync/dotPlans';
+import { pendingNoteSave, sendNoteSave, type NoteSave } from '@/sync/dotPlanSave';
 import type { DotTodoScope } from '@/sync/dotTodos';
 import { dotPanelColors } from './dotPanelColors';
 
@@ -35,8 +36,9 @@ function formatQuoteForChat(title: string, body: string, id?: string): string {
         : `【引用随记】${label}\n\n`;
 }
 
-export function DotPlanPanel({ scope, visible, refreshKey = 0, onQuoteToChat }: {
+export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onQuoteToChat }: {
     scope: DotTodoScope;
+    dotName: string;
     visible: boolean;
     refreshKey?: number;
     onQuoteToChat?: (text: string) => void;
@@ -44,6 +46,9 @@ export function DotPlanPanel({ scope, visible, refreshKey = 0, onQuoteToChat }: 
     const { theme } = useUnistyles();
     const { colors } = theme, ink = dotPanelColors(theme);
     const [list, setList] = React.useState<PlanList>();
+    const [filter, setFilter] = React.useState<NoteScope | 'all'>('all');
+    const [createScope, setCreateScope] = React.useState<NoteScope>('dot');
+    const [confirmMove, setConfirmMove] = React.useState(false);
     const [query, setQuery] = React.useState('');
     const [activeQuery, setActiveQuery] = React.useState('');
     const [item, setItem] = React.useState<DotPlan>();
@@ -53,9 +58,12 @@ export function DotPlanPanel({ scope, visible, refreshKey = 0, onQuoteToChat }: 
     const [error, setError] = React.useState('');
     const [busy, setBusy] = React.useState(false);
 
+    const paged = React.useRef(false);
+    paged.current = (list?.items.length ?? 0) > 30;
     const generation = React.useRef(0);
     const itemRef = React.useRef<DotPlan | undefined>(item);
     const draftRef = React.useRef<Draft | undefined>(draft);
+    const pending = React.useRef<NoteSave | null>(null);
     const savingRef = React.useRef(false);
     const conflictRef = React.useRef(false);
     const mountedRef = React.useRef(true);
@@ -64,16 +72,28 @@ export function DotPlanPanel({ scope, visible, refreshKey = 0, onQuoteToChat }: 
 
     React.useEffect(() => {
         mountedRef.current = true;
-        return () => { mountedRef.current = false; };
-    }, []);
+        let cancelled = false;
+        void pendingNoteSave(scope).then(write => {
+            if (cancelled || !write || draftRef.current || itemRef.current) return;
+            pending.current = write;
+            setCreateScope(write.target);
+            if (write.source) setItem({ ...write.source, title: write.title, body: write.body, updatedAt: '' });
+            setDraft({ title: write.title, body: write.body, savedTitle: '', savedBody: '', requestId: write.requestId });
+            setSaveState('error');
+            setError('上次保存结果未确认，请重试原操作。');
+        }).catch(() => { if (!cancelled) setError('暂时无法恢复上次未确认的保存。'); });
+        return () => { cancelled = true; mountedRef.current = false; };
+    }, [scope]);
 
-    const paged = (list?.items.length ?? 0) > 30;
+    const noteScope = item ? item.scope ?? 'dot' : createScope;
+    const global = noteScope === 'global';
+    const destination = global ? 'dot' : 'global';
     const showing = !!(item || draft);
 
     const refresh = React.useCallback(async (offset = 0, search = activeQuery) => {
         const current = ++generation.current;
         try {
-            const page = await listDotPlans(scope, offset, search);
+            const page = await listDotPlans(scope, offset, search, filter);
             if (current !== generation.current) return;
             setList(old => offset && old ? {
                 ...page,
@@ -83,7 +103,7 @@ export function DotPlanPanel({ scope, visible, refreshKey = 0, onQuoteToChat }: 
         } catch {
             if (current === generation.current) setError('暂时无法读取随记，请刷新重试。');
         }
-    }, [scope, activeQuery]);
+    }, [scope, activeQuery, filter]);
 
     React.useEffect(() => {
         const timer = setTimeout(() => {
@@ -93,81 +113,101 @@ export function DotPlanPanel({ scope, visible, refreshKey = 0, onQuoteToChat }: 
     }, [query]);
 
     React.useEffect(() => {
-        if (!visible || showing || paged) return;
+        if (!visible || showing) return;
         void refresh(0, activeQuery);
         const timer = setInterval(() => {
-            if (AppState.currentState === 'active') void refresh(0, activeQuery);
+            if (AppState.currentState === 'active' && !paged.current) void refresh(0, activeQuery);
         }, 30000);
         return () => { clearInterval(timer); generation.current++; };
-    }, [visible, showing, refresh, paged, activeQuery, refreshKey]);
+    }, [visible, showing, refresh, activeQuery, refreshKey]);
 
-    const persistDraft = React.useCallback(async (options?: { requireContent?: boolean }): Promise<boolean> => {
+    // A shared note can be moved away while its read-only detail is open.
+    React.useEffect(() => {
+        if (!visible || !item || draft || confirmMove || pending.current) return;
+        let cancelled = false;
+        const timer = setInterval(async () => {
+            if (AppState.currentState !== 'active' || savingRef.current) return;
+            try {
+                const latest = await readDotPlan(scope, item.id);
+                if (!cancelled && latest.revision > item.revision) setItem(latest);
+            } catch (error) {
+                if (!cancelled && error instanceof Error && error.message === 'dot_plan_not_found') {
+                    setItem(undefined);
+                    setList(undefined);
+                }
+            }
+        }, 30000);
+        return () => { cancelled = true; clearInterval(timer); };
+    }, [scope, visible, item, draft, confirmMove]);
+
+    const persistDraft = React.useCallback(async (options?: { requireContent?: boolean; moveTo?: NoteScope }): Promise<boolean> => {
+        if (savingRef.current) return false;
         const currentDraft = draftRef.current;
-        if (!currentDraft || savingRef.current) return false;
-        const nextTitle = currentDraft.title.trim();
-        const nextBody = currentDraft.body;
-        const hasContent = nextTitle.length > 0 || nextBody.trim().length > 0;
-        if (!hasContent) {
+        const currentItem = itemRef.current;
+        const content = currentDraft ?? currentItem;
+        if (!content) return false;
+        const title = content.title.trim(), body = content.body;
+        if (!title && !body.trim() && !pending.current) {
             if (options?.requireContent) setError('请先写点内容或标题。');
             return false;
         }
-        const currentItem = itemRef.current;
-        const unchanged = currentItem
-            && nextTitle === currentDraft.savedTitle
-            && nextBody === currentDraft.savedBody;
-        if (unchanged) {
+        const target = options?.moveTo ?? (currentItem ? currentItem.scope ?? 'dot' : createScope);
+        if (!pending.current && currentItem && !options?.moveTo && title === currentItem.title && body === currentItem.body) {
             setSaveState('saved');
             return true;
         }
+        // A timeout can follow a committed write. Resolve that exact request before saving later edits.
+        const write = pending.current ?? {
+            requestId: currentDraft?.requestId ?? randomUUID(), title, body, target,
+            source: currentItem && { id: currentItem.id, revision: currentItem.revision, scope: currentItem.scope ?? 'dot' },
+        };
         savingRef.current = true;
         setSaveState('saving');
         setError('');
         try {
-            const saved = await writeDotPlan(scope, currentDraft.requestId, currentItem
-                ? { operation: 'update', id: currentItem.id, revision: currentItem.revision, changes: { title: nextTitle, body: nextBody } }
-                : { operation: 'create', title: nextTitle, body: nextBody });
+            const saved = await sendNoteSave(scope, write);
+            pending.current = null;
             if (!mountedRef.current) return true;
-            const nowIso = new Date().toISOString();
             const updatedItem: DotPlan = {
-                id: saved.id,
-                revision: saved.revision,
-                title: nextTitle,
-                body: nextBody,
-                updatedAt: nowIso,
+                id: saved.id, revision: saved.revision, scope: write.target,
+                title: write.title, body: write.body, updatedAt: new Date().toISOString(),
             };
             itemRef.current = updatedItem;
             setItem(updatedItem);
+            setConfirmMove(false);
+            if (write.target !== (currentItem?.scope ?? 'dot')) {
+                setFilter(old => old === 'all' ? old : write.target);
+                setList(undefined);
+            }
             conflictRef.current = false;
-            setSavedAt(stamp(nowIso));
-            // Only mark clean if user didn't keep typing while save was in flight.
-            setDraft(latest => {
-                if (!latest) return latest;
-                const stillSame = latest.title.trim() === nextTitle && latest.body === nextBody;
-                if (stillSame) {
-                    setSaveState('saved');
-                    return { ...latest, savedTitle: nextTitle, savedBody: nextBody, requestId: randomUUID() };
-                }
-                setSaveState('dirty');
-                return { ...latest, savedTitle: nextTitle, savedBody: nextBody, requestId: randomUUID() };
+            setSavedAt(stamp(updatedItem.updatedAt));
+            const latest = draftRef.current;
+            const clean = !latest || (latest.title.trim() === write.title && latest.body === write.body);
+            setSaveState(clean ? 'saved' : 'dirty');
+            if (latest) setDraft(prev => prev && {
+                ...prev, savedTitle: write.title, savedBody: write.body, requestId: randomUUID(),
             });
-            return true;
+            return clean;
         } catch (e) {
             if (!mountedRef.current) return false;
-            const isConflict = e instanceof Error && e.message === 'dot_plan_revision_conflict';
-            if (isConflict) conflictRef.current = true;
+            const message = e instanceof Error ? e.message : '';
+            const conflict = ['dot_plan_revision_conflict', 'dot_plan_not_found', 'assistant_dot_binding_changed',
+                'assistant_dots_workspace_not_authorized', 'dot_plan_other_save_pending'].includes(message);
+            conflictRef.current = conflict;
+            pending.current = conflict || message === 'dot_plan_invalid_request' ? null : write;
             setSaveState('error');
-            setError(isConflict
-                ? '另一端已修改，草稿仍在。请复制内容，关闭后重新打开最新记录。'
-                : '自动保存未确认，草稿仍在，可点保存重试。');
+            setError(conflict
+                ? '另一端已修改或移走这条随记。请先复制未保存的内容，再关闭并刷新。'
+                : pending.current ? '保存结果未确认，请重试原操作。' : '保存失败，请检查内容后重试。');
             return false;
         } finally {
             savingRef.current = false;
         }
-    }, [scope]);
+    }, [scope, createScope]);
 
     // Debounced auto-save whenever the draft changes and isn't in conflict.
     React.useEffect(() => {
-        if (!draft || conflictRef.current) return;
+        if (!draft || conflictRef.current || pending.current || confirmMove) return;
         const dirty = draft.title.trim() !== draft.savedTitle || draft.body !== draft.savedBody;
         const hasContent = draft.title.trim().length > 0 || draft.body.trim().length > 0;
         if (!dirty || !hasContent) return;
@@ -176,13 +216,14 @@ export function DotPlanPanel({ scope, visible, refreshKey = 0, onQuoteToChat }: 
             void persistDraft();
         }, AUTO_SAVE_MS);
         return () => clearTimeout(timer);
-    }, [draft, persistDraft]);
+    }, [draft, persistDraft, confirmMove]);
 
     const open = async (id: string) => {
         setBusy(true);
         setError('');
         try {
             const loaded = await readDotPlan(scope, id);
+            setConfirmMove(false);
             setItem(loaded);
             setDraft(undefined);
             setSaveState('idle');
@@ -195,6 +236,8 @@ export function DotPlanPanel({ scope, visible, refreshKey = 0, onQuoteToChat }: 
     };
 
     const startCreate = () => {
+        setCreateScope(filter === 'global' ? 'global' : 'dot');
+        setConfirmMove(false);
         setError('');
         setItem(undefined);
         conflictRef.current = false;
@@ -220,28 +263,29 @@ export function DotPlanPanel({ scope, visible, refreshKey = 0, onQuoteToChat }: 
 
     const close = async () => {
         if (busy || savingRef.current) return;
+        if (pending.current) return;
+        setConfirmMove(false);
         if (draft) {
             const dirty = draft.title.trim() !== draft.savedTitle || draft.body !== draft.savedBody;
             const hasContent = draft.title.trim().length > 0 || draft.body.trim().length > 0;
+            if (dirty && conflictRef.current && !await GlobalModal.confirm(
+                '放弃未保存的修改？', '请先复制要保留的内容。', { confirmText: '放弃修改', destructive: true },
+            )) return;
             if (dirty && hasContent && !conflictRef.current) {
                 const ok = await persistDraft();
                 if (!ok) return;
             }
             setDraft(undefined);
-            if (!itemRef.current) {
-                void refresh(0, activeQuery);
-            }
             return;
         }
         setItem(undefined);
         setError('');
-        void refresh(0, activeQuery);
     };
 
     const removeNote = async (target: DotPlan) => {
         if (busy || savingRef.current) return;
         const confirmed = await GlobalModal.confirm(
-            '删除这条随记？',
+            target.scope === 'global' ? '从所有 Dot 删除这条随记？' : '删除这条随记？',
             noteDisplayTitle(target.title, target.body),
             { confirmText: '删除', destructive: true },
         );
@@ -263,35 +307,43 @@ export function DotPlanPanel({ scope, visible, refreshKey = 0, onQuoteToChat }: 
 
     const quoteNote = async (source: DotPlanRow | DotPlan) => {
         if (!onQuoteToChat) return;
-        if ('body' in source) {
-            onQuoteToChat(formatQuoteForChat(source.title, source.body, source.id));
-            setDraft(undefined);
-            setItem(undefined);
-            return;
-        }
         setBusy(true);
         try {
             const full = await readDotPlan(scope, source.id);
             onQuoteToChat(formatQuoteForChat(full.title, full.body, full.id));
+            setItem(undefined);
         } catch {
-            onQuoteToChat(formatQuoteForChat(source.title, source.preview ?? '', source.id));
+            setError('这条随记暂时无法引用，请刷新重试。');
         } finally {
             setBusy(false);
         }
     };
 
+    const selectFilter = (next: typeof filter) => {
+        if (next === filter) return;
+        generation.current++;
+        setList(undefined);
+        setFilter(next);
+    };
+
+    const scopeLabel = pending.current
+        ? '待确认 · ' + (pending.current.target === 'global' ? '全局' : dotName)
+        : confirmMove
+            ? global ? '全局 → 仅「' + dotName + '」可见，其他 Dot 将无法查看。'
+                : '「' + dotName + '」→ 全局，同账号所有 Dot 可查看和编辑。'
+            : global ? '全局 · 同账号所有 Dot 共享' : '本 Dot · ' + dotName;
     const row = { flexDirection: 'row' as const, alignItems: 'center' as const, gap: 8 };
     const muted = { color: ink.secondary, fontSize: 13, lineHeight: 20 };
     const title = { color: colors.text, fontSize: 20, lineHeight: 28, fontWeight: '600' as const };
     const button = (label: string, onPress: () => void, name = label, primary = false, compact = false) =>
-        <Pressable accessibilityRole="button" accessibilityLabel={name} disabled={busy} onPress={onPress}
+        <Pressable accessibilityRole="button" accessibilityLabel={name} disabled={busy || savingRef.current} onPress={onPress}
             style={{
                 minHeight: compact ? 32 : 40,
                 justifyContent: 'center',
                 paddingHorizontal: compact ? 10 : 14,
                 borderRadius: 10,
                 backgroundColor: primary ? colors.surfaceSelected : colors.surfaceHigh,
-                opacity: busy ? 0.5 : 1,
+                opacity: busy || savingRef.current ? 0.5 : 1,
             }}>
             <Text style={{ color: primary ? colors.textLink : colors.text, fontWeight: '600', fontSize: compact ? 12 : 14 }}>{label}</Text>
         </Pressable>;
@@ -310,9 +362,13 @@ export function DotPlanPanel({ scope, visible, refreshKey = 0, onQuoteToChat }: 
         <View style={row}>
             <Text style={[title, { flex: 1, fontSize: 18 }]}>随记</Text>
             {button('刷新', () => void refresh(0, activeQuery), '刷新随记', false, true)}
-            {button('＋ 记一条', startCreate, '新建随记', true, true)}
+            {button(filter === 'global' ? '＋ 记全局' : '＋ 记一条', startCreate, filter === 'global' ? '新建全局随记' : '新建随记', true, true)}
         </View>
-        <Text style={muted}>自由记想法、草稿和链接，不自动派活；长期规则和偏好请放「记忆」。</Text>
+        <View style={row}>
+            {button('全部', () => selectFilter('all'), '全部随记', filter === 'all', true)}
+            {button('本 Dot', () => selectFilter('dot'), '本 Dot 随记', filter === 'dot', true)}
+            {button('全局', () => selectFilter('global'), '全局随记', filter === 'global', true)}
+        </View>
         <View style={[row, { gap: 6 }]}>
             <TextInput
                 testID="dot-note-search"
@@ -358,7 +414,11 @@ export function DotPlanPanel({ scope, visible, refreshKey = 0, onQuoteToChat }: 
                     {!!snippet && <Text numberOfLines={2} style={muted}>{snippet}</Text>}
                 </Pressable>
                 <View style={[row, { justifyContent: 'space-between', marginTop: 2 }]}>
-                    <Text style={[muted, { fontSize: 12 }]}>{stamp(note.updatedAt)} 更新</Text>
+                    <Text style={[muted, { fontSize: 12 }]}>
+                        <Text style={{ color: note.scope === 'global' ? colors.textLink : colors.text, fontWeight: '600' }}>
+                            {note.scope === 'global' ? '全局' : '本 Dot'}
+                        </Text> · {stamp(note.updatedAt)}
+                    </Text>
                     {onQuoteToChat && button('引用到对话', () => void quoteNote(note), '引用随记到对话：' + headline, false, true)}
                 </View>
             </View>;
@@ -378,7 +438,7 @@ export function DotPlanPanel({ scope, visible, refreshKey = 0, onQuoteToChat }: 
                                 <Text style={[muted, { flex: 1 }]} accessibilityLiveRegion="polite">
                                     {draft ? `${item ? '编辑随记' : '新建随记'} · ${statusText}` : '随记'}
                                 </Text>
-                                {draft ? (
+                                {pending.current ? button('重试', () => void persistDraft(), '重试原操作', true, true) : draft ? (
                                     <>
                                         {onQuoteToChat && (draft.title.trim() || draft.body.trim()) && button('引用到对话', async () => {
                                             const ok = await persistDraft();
@@ -395,10 +455,23 @@ export function DotPlanPanel({ scope, visible, refreshKey = 0, onQuoteToChat }: 
                                     <>
                                         {onQuoteToChat && button('引用到对话', () => void quoteNote(item), '引用随记到对话', false, true)}
                                         {button('编辑', startEdit, '编辑随记', true, true)}
-                                        {button('删除', () => void removeNote(item), '删除随记', false, true)}
+                                        {button(global ? '全局删除' : '删除', () => void removeNote(item), '删除随记', false, true)}
                                         {button('关闭', () => void close(), '关闭随记', false, true)}
                                     </>
                                 )}
+                            </View>
+                            <View style={[row, { flexWrap: 'wrap' }]}>
+                                <Text style={[muted, { flex: 1 }]}>
+                                    {scopeLabel}
+                                </Text>
+                                {!pending.current && (confirmMove ? <>
+                                    {button('取消', () => setConfirmMove(false), '取消移动', false, true)}
+                                    {button('确认移动', () => void persistDraft({ moveTo: destination, requireContent: true }), '确认移动', true, true)}
+                                </> : button(global ? '转为本 Dot' : '转为全局', () => {
+                                    if (savingRef.current) return;
+                                    if (item) setConfirmMove(true);
+                                    else setCreateScope(destination);
+                                }, undefined, false, true))}
                             </View>
                             {feedback}
                             {draft ? <>
