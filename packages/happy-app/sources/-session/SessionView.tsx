@@ -28,6 +28,7 @@ import { useComposerModes } from '@/hooks/useComposerModes';
 import { useDraft } from '@/hooks/useDraft';
 import { useSessionVisibility } from '@/hooks/useSessionVisibility';
 import { useDotFilePicker } from '@/hooks/useDotFilePicker';
+import { dotDrafts, draftPreview, type DotDraft } from '@/sync/dotDrafts';
 import { credentialIntent } from '@/sync/dotCredentials';
 import { dotFilesMessage } from '@/utils/dotFile';
 import { useImagePicker } from '@/hooks/useImagePicker';
@@ -798,6 +799,7 @@ type ChatComposerProps = Omit<
     /** Only for a composer the user asked for, which is why it opens focused. */
     focusOnMount: boolean;
     composerHandleRef: React.RefObject<ChatComposerHandle | null>;
+    dotDraft?: DotDraft;
 };
 
 // Owns the chat-message draft autosave. The textarea itself is uncontrolled:
@@ -814,7 +816,7 @@ type ChatComposerProps = Omit<
 // store when `sessionId` stops being null. The field already holds what was
 // typed, and it is the truth.
 const ChatComposer = React.memo(function ChatComposer(props: ChatComposerProps) {
-    const { sessionId, pendingChatId, focusOnMount, composerHandleRef, ...rest } = props;
+    const { sessionId, pendingChatId, focusOnMount, composerHandleRef, dotDraft, ...rest } = props;
     // Read once, on mount, so the user sees their work in progress without a
     // round-trip — from the chat if there is one, and otherwise from the record
     // standing in for it, which is where a tab left mid-sentence kept it.
@@ -822,7 +824,7 @@ const ChatComposer = React.memo(function ChatComposer(props: ChatComposerProps) 
     // since, which is exactly what the chat's arrival must not do.
     const [initialDraft] = React.useState(() => (
         sessionId
-            ? storage.getState().sessions[sessionId]?.draft ?? ''
+            ? dotDraft?.text ?? storage.getState().sessions[sessionId]?.draft ?? ''
             : pendingChatId ? getPendingChat(pendingChatId)?.draft ?? '' : ''
     ));
     const inputHandleRef = React.useRef<MultiTextInputHandle>(null);
@@ -833,9 +835,10 @@ const ChatComposer = React.memo(function ChatComposer(props: ChatComposerProps) 
         setMessage(text);
     }, []);
 
-    const { clearDraft } = useDraft(sessionId, message, applyDraft);
+    const { clearDraft, editDot } = useDraft(sessionId, message, applyDraft, { dot: dotDraft });
 
     const handleChangeText = React.useCallback((text: string) => {
+        if (dotDraft) editDot(text);
         // Transition keeps the textarea responsive even when the draft
         // autosave / re-render takes longer than a frame.
         React.startTransition(() => {
@@ -845,7 +848,7 @@ const ChatComposer = React.memo(function ChatComposer(props: ChatComposerProps) 
             // user has left for a sibling tab in the meantime.
             if (!sessionId && pendingChatId) setPendingChatDraft(pendingChatId, text);
         });
-    }, [pendingChatId, sessionId]);
+    }, [pendingChatId, sessionId, dotDraft, editDot]);
 
     React.useImperativeHandle(composerHandleRef, () => ({
         getMessage: () => inputHandleRef.current?.getText() ?? '',
@@ -871,15 +874,40 @@ const ChatComposer = React.memo(function ChatComposer(props: ChatComposerProps) 
     }, [opensFocused]);
 
     return (
-        <AgentInput
-            {...rest}
-            ref={inputHandleRef}
-            sessionId={sessionId ?? undefined}
-            initialValue={initialDraft}
-            onChangeText={handleChangeText}
-        />
+        <>
+            {dotDraft && <DotDraftNotice draft={dotDraft} />}
+            <AgentInput
+                {...rest}
+                ref={inputHandleRef}
+                sessionId={sessionId ?? undefined}
+                initialValue={initialDraft}
+                onChangeText={handleChangeText}
+            />
+        </>
     );
 });
+
+function DotDraftNotice({ draft }: { draft: DotDraft }) {
+    const { theme } = useUnistyles();
+    const remote = React.useSyncExternalStore(draft.subscribe, () => draft.conflict);
+    const failed = React.useSyncExternalStore(draft.subscribe, () => draft.localSaveFailed);
+    if (!remote) return failed
+        ? <Text style={{ color: theme.colors.textSecondary, paddingHorizontal: 16 }}>本机草稿保存失败，请先复制文字再离开</Text>
+        : null;
+    return <View style={{ paddingHorizontal: 16, paddingVertical: 6 }}>
+        <Text numberOfLines={2} style={{ color: theme.colors.textSecondary }}>
+            {remote.text ? '另一端也编辑了草稿 · ' + draftPreview(remote.text) : '另一端已清空草稿，本机修改已保留'}
+        </Text>
+        <View style={{ flexDirection: 'row', gap: 20 }}>
+            <Pressable accessibilityRole="button" onPress={() => draft.choose(remote, 'local')}>
+                <Text style={{ color: theme.colors.text, paddingVertical: 8 }}>保留本机</Text>
+            </Pressable>
+            <Pressable accessibilityRole="button" onPress={() => draft.choose(remote, 'remote')}>
+                <Text style={{ color: theme.colors.text, paddingVertical: 8 }}>采用另一端</Text>
+            </Pressable>
+        </View>
+    </View>;
+}
 
 /**
  * The chat itself: the messages, and the one composer under them.
@@ -1068,7 +1096,9 @@ export function SessionViewLoaded({
     const canUseAttachments = !!session && (isRigMetadataV1(session.metadata)
         ? rigCanUseAttachments(session.metadata)
         : supportsImageAttachmentsForFlavor(session.metadata?.flavor));
-    const isDotSession = readTestloopDotsMetadata(session?.metadata)?.kind === 'dot';
+    const dot = readTestloopDotsMetadata(session?.metadata);
+    const isDotSession = dot?.kind === 'dot';
+    const dotDraft = isDotSession && sessionId ? dotDrafts.get(dot.dotId, sessionId) : undefined;
     const [speedPick, setSpeedPick] = React.useState<{ id: string; speed: CodexSpeed }>();
     const speed = speedPick && speedPick.id === sessionId ? speedPick.speed : undefined;
     const speedModel = modelMode?.key === 'default' ? session?.metadata?.currentModelCode : modelMode?.key ?? session?.metadata?.currentModelCode;
@@ -1249,6 +1279,7 @@ export function SessionViewLoaded({
         }
         if (sendingSessionsRef.current.has(sessionId)) return;
         const liveMessage = composer?.getMessage() ?? '';
+        const delivered = dotDraft?.receipt(liveMessage);
         const hasFiles = selectedFiles.length > 0;
         // Only this explicit composer gesture can dispatch a credential task.
         // Never forward it to an agent, even when the secure transport is offline.
@@ -1260,7 +1291,8 @@ export function SessionViewLoaded({
             }
             sendingSessionsRef.current.add(sessionId);
             void dotFiles.sendCredential(liveMessage).then(done => {
-                if (done && currentSessionIdRef.current === sessionId && composer?.getMessage() === liveMessage) composer.clearMessage();
+                if (done && delivered) delivered();
+                else if (done && currentSessionIdRef.current === sessionId && composer?.getMessage() === liveMessage) composer.clearMessage();
             }).finally(() => sendingSessionsRef.current.delete(sessionId));
             return;
         }
@@ -1319,11 +1351,12 @@ export function SessionViewLoaded({
                         ...(!isDotSession && uploadedFiles.length > 0 ? { uploadedAttachments: uploadedFiles } : {}),
                         awaitDelivery: communicationsToDismiss.length > 0,
                         onAccepted: () => {
+                            delivered?.();
                             if (currentSessionIdRef.current === sessionId) {
                                 const latest = storage.getState().sessions[sessionId];
                                 const unchanged = !isRigMetadataV1(latest?.metadata)
                                     || latest?.draft == null || latest.draftUpdatedAt === draftUpdatedAt;
-                                if (unchanged && composerHandleRef.current === composer && composer?.getMessage() === liveMessage) {
+                                if (!delivered && unchanged && composerHandleRef.current === composer && composer?.getMessage() === liveMessage) {
                                     composer.clearMessage();
                                 }
                                 if (speedPick) setSpeedPick(current => current === speedPick ? undefined : current);
@@ -1353,7 +1386,7 @@ export function SessionViewLoaded({
                 }
             })();
         }
-    }, [sessionId, pendingChatId, selectedImages, removeImage, selectedFiles, clearFiles, uploadSingleFile, isDotSession, dotFiles, pendingCommunications, flavor, dotExecution, dotDispatchOverride, oncePermission, onClearDotDispatchOverride, speed, speedPick, supportsFast]);
+    }, [sessionId, dotDraft, pendingChatId, selectedImages, removeImage, selectedFiles, clearFiles, uploadSingleFile, isDotSession, dotFiles, pendingCommunications, flavor, dotExecution, dotDispatchOverride, oncePermission, onClearDotDispatchOverride, speed, speedPick, supportsFast]);
 
     const [stopEpoch, refreshAfterStop] = React.useReducer(n => n + 1, 0);
     const handleAbort = React.useCallback(() => {
@@ -1559,6 +1592,8 @@ export function SessionViewLoaded({
                 </CenteredInputWidth>
             )}
             <ChatComposer
+                key={dotDraft?.key}
+                dotDraft={dotDraft}
                 composerHandleRef={composerHandleRef}
                 placeholder={supplement ? mode === 'checking' ? '正在核对原任务' : mode === 'continue' ? '输入续办说明' : '补充到原任务' : t('session.inputPlaceholder')}
                 sessionId={sessionId}

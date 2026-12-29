@@ -1,4 +1,5 @@
-import { useEffect, useRef, useCallback } from 'react';
+import type { DotDraft } from '@/sync/dotDrafts';
+import { useLayoutEffect, useEffect, useRef, useCallback } from 'react';
 import { AppState, AppStateStatus } from 'react-native';
 import { storage } from '@/sync/storage';
 import { isRigMetadataV1 } from '@/sync/rig';
@@ -6,16 +7,19 @@ import { rigComposerClear, rigComposerSetText } from '@/sync/rigComposer';
 import { useIsFocused } from '@react-navigation/native';
 
 interface UseDraftOptions {
+    dot?: DotDraft;
     autoSaveInterval?: number; // in milliseconds, default 2000
 }
 
 export function useDraft(
-    sessionId: string | null | undefined,
+    ownerId: string | null | undefined,
     value: string,
     onChange: (value: string) => void,
     options: UseDraftOptions = {}
 ) {
-    const { autoSaveInterval = 2000 } = options;
+    const { autoSaveInterval = 2000, dot } = options;
+    // Dot text lives outside Session and must never enter ordinary autosave.
+    const sessionId = dot ? null : ownerId;
     const saveTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const pendingDraft = useRef<string | null>(null);
     // Seed with the initial value so a pre-hydrated draft (e.g. ChatComposer
@@ -23,6 +27,30 @@ export function useDraft(
     // re-writing what we just loaded.
     const lastSavedValue = useRef<string>(value);
     const isFocused = useIsFocused();
+    // Record edits synchronously before the low-priority React mirror. A
+    // remote update through setTextAndSelection can also fire onChangeText.
+    const visible = useRef(value);
+    const editDot = useCallback((text: string) => {
+        visible.current = text;
+        dot?.edit(text);
+    }, [dot]);
+    useLayoutEffect(() => {
+        if (!dot) return;
+        const apply = () => {
+            if (visible.current === dot.text) return;
+            visible.current = dot.text;
+            onChange(dot.text);
+        };
+        const unsubscribe = dot.subscribe(apply);
+        apply();
+        return unsubscribe;
+    }, [dot, onChange]);
+    useEffect(() => {
+        if (!dot || !isFocused) return;
+        dot.flush();
+        return () => { if (dot.dirty) dot.flush(); };
+    }, [dot, isFocused]);
+
     // Happy Agent sessions sync the draft through metadata: every edit goes to
     // the mirror at once (the writer debounces the network), and remote edits
     // come back through the store.
@@ -155,6 +183,7 @@ export function useDraft(
     }, [sessionId]);
 
     return {
+        editDot,
         clearDraft
     };
 }

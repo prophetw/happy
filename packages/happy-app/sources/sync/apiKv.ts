@@ -137,7 +137,8 @@ export async function kvList(
  */
 export async function kvBulkGet(
     credentials: AuthCredentials,
-    keys: string[]
+    keys: string[],
+    retry = backoff,
 ): Promise<KvBulkGetResponse> {
     if (keys.length === 0) {
         return { values: [] };
@@ -149,7 +150,7 @@ export async function kvBulkGet(
 
     const API_ENDPOINT = getServerUrl();
 
-    return await backoff(async () => {
+    return await retry(async () => {
         const response = await fetch(`${API_ENDPOINT}/v1/kv/bulk`, {
             method: 'POST',
             headers: {
@@ -176,7 +177,8 @@ export async function kvBulkGet(
  */
 export async function kvMutate(
     credentials: AuthCredentials,
-    mutations: KvMutation[]
+    mutations: KvMutation[],
+    retry = backoff,
 ): Promise<KvMutateResponse> {
     if (mutations.length === 0) {
         return { success: true, results: [] };
@@ -188,7 +190,7 @@ export async function kvMutate(
 
     const API_ENDPOINT = getServerUrl();
 
-    return await backoff(async () => {
+    return await retry(async () => {
         const response = await fetch(`${API_ENDPOINT}/v1/kv`, {
             method: 'POST',
             headers: {

@@ -12,7 +12,7 @@ vi.mock('react-native-mmkv', () => ({
     },
 }));
 
-const { loadPendingSettings, savePendingSettings } = await import('./persistence');
+const { loadPendingSettings, savePendingSettings, loadSessionDrafts, saveSessionDrafts, loadDotDraft, saveDotDraft } = await import('./persistence');
 
 describe('loadPendingSettings', () => {
     beforeEach(() => store.clear());
@@ -48,4 +48,16 @@ describe('loadPendingSettings', () => {
         store.set('pending-settings', '{not json');
         expect(loadPendingSettings()).toEqual({});
     });
+});
+
+it('migrates a legacy Dot once, keeps ordinary drafts and scopes persisted versions to Relay and account', () => {
+    store.clear();
+    saveSessionDrafts({ ordinary: 'unsent', one: 'legacy' });
+    const key = 'dot-draft-v1:dot:one';
+    expect(loadDotDraft('relay|a', key, 'one')).toEqual({ text: 'legacy', version: -1, pending: 'edit' });
+    expect(loadSessionDrafts()).toEqual({ ordinary: 'unsent' });
+    expect(loadDotDraft('relay|b', key, 'one')).toBeUndefined();
+    expect(loadDotDraft('other|a', key, 'one')).toBeUndefined();
+    saveDotDraft('relay|a', key, { text: '', version: 8, pending: 'sent' });
+    expect(loadDotDraft('relay|a', key, 'one')).toEqual({ text: '', version: 8, pending: 'sent' });
 });

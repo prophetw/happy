@@ -24,7 +24,8 @@ import { Session, Machine } from './storageTypes';
 import { InvalidateSync } from '@/utils/sync';
 import { kvBulkGet, kvMutate } from './apiKv';
 import { SESSION_ATTENTION_PREFIX, RelaySessionAttentionSchema, decodeAttentionItem, encodeAttentionValue, type SessionAttentionRecords } from './sessionAttention';
-import { loadSessionAttention, saveSessionAttention } from './persistence';
+import { dotDrafts } from './dotDrafts';
+import { loadDotDraft, saveDotDraft, loadSessionAttention, saveSessionAttention } from './persistence';
 import { delay } from '@/utils/time';
 import { ActivityUpdateAccumulator } from './reducer/activityUpdateAccumulator';
 import { randomUUID, getRandomBytes } from 'expo-crypto';
@@ -322,6 +323,8 @@ class Sync {
         // Listen for app state changes to refresh purchases
         AppState.addEventListener('change', (nextAppState) => {
             this.appState = nextAppState;
+            if (nextAppState === 'active') dotDrafts.refresh();
+            else dotDrafts.flush();
             this.flushStreamActivity();
             this.flushStreamMessages();
             storage.setState({ appIsActive: getCurrentAppState() === 'active' });
@@ -390,6 +393,8 @@ class Sync {
                 }
                 const state = storage.getState();
                 const active = getCurrentAppState() === 'active';
+                if (active && !state.appIsActive) dotDrafts.refresh();
+                if (!active) dotDrafts.flush();
                 storage.setState({ appIsActive: active });
                 apiSocket.sendAppState(getCurrentAppState());
                 // A window can regain focus without AppState changing.
@@ -527,6 +532,19 @@ class Sync {
 
         this.attentionUnsubscribe?.();
         this.attentionScope = `${getServerUrl()}|${this.serverID}`;
+        const account = this.encryption;
+        // The generic KV backoff replays requests forever. Drafts always restart
+        // with a read, including after a lost mutation response.
+        const once = <T>(run: () => Promise<T>) => run();
+        dotDrafts.start({
+            current: () => this.encryption === account && this.attentionScope === `${getServerUrl()}|${this.serverID}`,
+            load: (key, id) => loadDotDraft(this.attentionScope, key, id),
+            save: (key, draft) => saveDotDraft(this.attentionScope, key, draft),
+            read: keys => kvBulkGet(this.credentials, keys, once),
+            write: change => kvMutate(this.credentials, [change], once),
+            encrypt: value => account.encryptRaw(value),
+            decrypt: value => account.decryptRaw(value),
+        });
         const cachedAttention = loadSessionAttention(this.attentionScope);
         storage.setState({ sessionAttention: cachedAttention.records, relaySessionAttention: undefined,
             unreadSessionIds: new Set(cachedAttention.unread), appIsActive: getCurrentAppState() === 'active' });
@@ -2010,6 +2028,10 @@ class Sync {
         if (!loadDirectory && sessionId === undefined && !storage.getState().dormantDirectoryLoaded && sessions.length >= 150) {
             storage.getState().setDormantDirectoryState({ dormantDirectoryHasMore: true });
         }
+        for (const session of decryptedSessions) {
+            const dot = readTestloopDotsMetadata(session.metadata);
+            if (dot?.kind === 'dot') dotDrafts.get(dot.dotId, session.id);
+        }
         this.projectsSync.invalidate();
         log.log(`📥 fetchSessions completed - processed ${decryptedSessions.length} sessions`);
         this.attentionSync.invalidate();
@@ -3444,6 +3466,7 @@ class Sync {
         let interrupted: AbortController | undefined;
         apiSocket.onStatusChange(status => {
             if (status === 'connected' && apiSocket.recovered) {
+                dotDrafts.refresh();
                 this.machinesSync.invalidate();
                 const state = storage.getState();
                 if (!state.isDataReady || state.sessionsReadError) this.sessionsSync.invalidate();
@@ -3456,6 +3479,7 @@ class Sync {
             interrupted = id ? this.historyReads.get(id) : undefined;
         });
         apiSocket.onReconnected(() => {
+            dotDrafts.refresh();
             this.attentionSync.invalidate();
             this.attentionReadSync.invalidate();
             this.refreshMobileSessionAttention();
@@ -3517,6 +3541,7 @@ class Sync {
         console.log(`🔄 Sync: Validated update type: ${updateData.body.t}`);
 
         if (updateData.body.t === 'kv-batch-update') {
+            for (const change of updateData.body.changes) dotDrafts.changed(change.key);
             const records = Object.fromEntries(updateData.body.changes.filter(item => item.value !== null)
                 .map(item => decodeAttentionItem({ ...item, value: item.value! })).filter(item => item !== null));
             if (Object.keys(records).length) storage.getState().applySessionAttention(records);

@@ -1,3 +1,4 @@
+import type { SavedDotDraft } from './dotDrafts';
 import { MMKV } from 'react-native-mmkv';
 import { z } from 'zod';
 import { Settings, settingsDefaults, settingsParse, settingsToSyncPayload, SettingsSchema } from './settings';
@@ -172,8 +173,8 @@ export function loadSessionDrafts(): Record<string, string> {
     if (drafts) {
         try {
             return JSON.parse(drafts);
-        } catch (e) {
-            console.error('Failed to parse session drafts', e);
+        } catch {
+            console.error('Failed to parse session drafts');
             return {};
         }
     }
@@ -182,6 +183,28 @@ export function loadSessionDrafts(): Record<string, string> {
 
 export function saveSessionDrafts(drafts: Record<string, string>) {
     mmkv.set('session-drafts', JSON.stringify(drafts));
+}
+
+export function saveDotDraft(scope: string, key: string, draft: SavedDotDraft) {
+    mmkv.set(scope + '|' + key, JSON.stringify(draft));
+}
+
+export function loadDotDraft(scope: string, key: string, sessionId: string): SavedDotDraft | undefined {
+    const raw = mmkv.getString(scope + '|' + key);
+    if (raw) {
+        try {
+            return z.object({ text: z.string(), version: z.number().int(),
+                pending: z.enum(['edit', 'sent']).nullable() }).parse(JSON.parse(raw));
+        } catch { return undefined; }
+    }
+    // Migrate once, only after the authenticated session identifies itself as a Dot.
+    const legacy = loadSessionDrafts();
+    if (typeof legacy[sessionId] !== 'string' || !legacy[sessionId].trim()) return;
+    const draft = { text: legacy[sessionId], version: -1, pending: 'edit' as const };
+    saveDotDraft(scope, key, draft);
+    delete legacy[sessionId];
+    saveSessionDrafts(legacy);
+    return draft;
 }
 
 const RIG_COMPOSER_DRAFT_KEY = 'session-rig-composer-draft:';

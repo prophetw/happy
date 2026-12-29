@@ -1,4 +1,5 @@
 import React from 'react';
+import { dotDrafts, draftPreview } from '@/sync/dotDrafts';
 import { dotOpening } from '@/sync/testloopDotsNavigation';
 import { ActivityIndicator, Platform, Pressable, View } from 'react-native';
 import { Swipeable } from 'react-native-gesture-handler';
@@ -25,6 +26,7 @@ import { getSessionAttentionStatus } from '@/utils/sessionListStatus';
 
 // Roughly three quarters of the row, the proportion a chat list uses: the row
 // is 10 + 61 + 10, so 60 leaves an even 10 either side of the avatar.
+const noSubscription = () => () => {};
 const AVATAR_SIZE = 60;
 const ROW_PADDING_LEFT = 16;
 const AVATAR_GAP = 12;
@@ -59,6 +61,9 @@ export const FlatSessionRow = React.memo(({ row, selected, showBorder, archived 
     const styles = stylesheet;
     const { theme } = useUnistyles();
     const sessionPressHandlers = useSessionPressHandlers(session.id, !!session.testloopDotsKind);
+    const draft = session.dotId ? dotDrafts.get(session.dotId, session.id) : undefined;
+    const preview = React.useSyncExternalStore(draft?.subscribe ?? noSubscription,
+        () => draft ? draftPreview(draft.text) : '', () => '');
     const opening = React.useSyncExternalStore(dotOpening.subscribe, () => dotOpening.target() === session.id, () => false);
     const swipeableRef = React.useRef<Swipeable | null>(null);
     const { sleepAction, busy: sleepBusy, onPress: handleSleepSwipeAction } = useSessionSleepSwipeAction(session.id);
@@ -212,7 +217,7 @@ export const FlatSessionRow = React.memo(({ row, selected, showBorder, archived 
                 </View>
 
                 <Text style={styles.project} numberOfLines={1}>
-                    {projectName}
+                    {preview ? '[草稿] ' + preview : projectName}
                 </Text>
 
                 <View style={styles.workspaceRow}>
@@ -231,7 +236,7 @@ export const FlatSessionRow = React.memo(({ row, selected, showBorder, archived 
                         )}
                     </View>
                     <View style={styles.workspaceMeta}>
-                        {session.hasDraft && (
+                        {(session.hasDraft || !!preview) && (
                             <Ionicons
                                 name="create-outline"
                                 size={13}

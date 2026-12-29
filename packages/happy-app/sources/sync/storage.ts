@@ -8,6 +8,7 @@ import { Session, Machine, GitStatus, SessionAgentModesPatch, SessionComposerPat
 import type { GitStatusFiles } from "./gitStatusFiles";
 import type { ProjectFilesList } from "./projectFiles";
 import { buildPathProjectGroups, buildProjectGroups, isProjectSession, isReadOnlyInvestigation, type ProjectGroupData } from "./projectGroups";
+import { readTestloopDotsMetadata } from './testloopDots';
 import { buildTestloopDotsListItem, testloopDotsKind } from './testloopDotsList';
 import { hasAutoSleepFailure, isLegacyArchivedSession, isSessionArchived, isSessionDormant, isSleepingSession } from './sessionArchive';
 import { sessionSleepOperationStore } from './sessionSleepAction';
@@ -121,6 +122,7 @@ interface SessionMessages {
 
 // Display-only row data — all primitives, cheap to deep-equal
 export interface SessionRowData {
+    dotId?: string;
     testloopDotsKind?: 'workspace' | 'dot';
     attentionKind?: 'done' | 'permission' | 'question' | 'failed' | 'intervention';
     botId?: string | null;
@@ -214,7 +216,8 @@ function buildSessionRowData(
     const metadataBranch = session.metadata?.gitBranch;
     const projectAvatar = isHappyAgentSession(session) ? linkedProject?.avatar : null;
     const avatar = resolveSessionAvatar(session, projects);
-    const dotsKind = testloopDotsKind(session);
+    const dots = readTestloopDotsMetadata(session.metadata);
+    const dotsKind = dots?.kind;
     const readOnlyInvestigation = isReadOnlyInvestigation(session.metadata);
     const name = getSessionName(session);
     const dormant = isSessionDormant(session, archivingSessionIds);
@@ -222,6 +225,7 @@ function buildSessionRowData(
     const legacyArchived = isLegacyArchivedSession(session);
     const sleepFailed = !dormant && hasAutoSleepFailure(session.metadata);
     return {
+        ...(dots?.kind === 'dot' ? { dotId: dots.dotId } : {}),
         ...(dotsKind ? { testloopDotsKind: dotsKind } : {}),
         ...(readOnlyInvestigation ? { readOnlyInvestigation } : {}),
         id: session.id,
@@ -681,7 +685,7 @@ export const storage = create<StorageState>()((set, get) => {
                 mergedSessions[session.id] = {
                     ...session,
                     presence,
-                    draft: existingDraft || savedDraft || session.draft || null,
+                    draft: testloopDotsKind(session) === 'dot' ? null : existingDraft || savedDraft || session.draft || null,
                     permissionMode: resolvedPermissionMode,
                     modelMode: resolvedModelMode,
                     effortLevel: resolvedEffortLevel,
@@ -1329,10 +1333,11 @@ export const storage = create<StorageState>()((set, get) => {
             // Don't store empty strings, convert to null
             const normalizedDraft = draft?.trim() ? draft : null;
 
-            // Collect all drafts for persistence
-            const allDrafts: Record<string, string> = {};
+            // Keep unloaded drafts, including Dot text awaiting one-time migration.
+            const allDrafts = loadSessionDrafts();
             Object.entries(state.sessions).forEach(([id, sess]) => {
                 if (id === sessionId) {
+                    delete allDrafts[id];
                     if (normalizedDraft) {
                         allDrafts[id] = normalizedDraft;
                     }

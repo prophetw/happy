@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react';
 import { TokenStorage, AuthCredentials } from '@/auth/tokenStorage';
+import { dotDrafts } from '@/sync/dotDrafts';
 import { syncCreate } from '@/sync/sync';
 import * as Updates from 'expo-updates';
 import { clearPersistence, loadRegisteredPushToken } from '@/sync/persistence';
@@ -57,6 +58,7 @@ export function AuthProvider({ children, initialCredentials }: { children: React
                 console.log('Failed to unregister push token during logout:', error);
             }
         }
+        dotDrafts.stop();
         await clearPersistence();
         const removed = await TokenStorage.removeCredentials();
         if (options?.beforeReload) {
