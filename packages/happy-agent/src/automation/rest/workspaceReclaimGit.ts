@@ -24,6 +24,15 @@ export async function reclaimRemotePin(policy: Policy): Promise<string> {
     return pin;
 }
 
+// Use the same SSH endpoint as dot-publish when port 22 is unavailable.
+async function remoteGit(root:string,url:string,args:string[],timeout:number) {
+    try { return await workspaceGit(root,args,undefined,timeout); }
+    catch (cause) {
+        if (!/^git@github\.com:[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(url)) throw cause;
+        return workspaceGit(root,['-c','core.sshCommand=ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlias=github.com -o HostName=ssh.github.com -p 443',...args],undefined,timeout);
+    }
+}
+
 export async function readReclaimTarget(policy: Policy): Promise<{ commit: string; remoteURL: string }> {
     const pin = await reclaimRemotePin(policy);
     try {
@@ -34,8 +43,8 @@ export async function readReclaimTarget(policy: Policy): Promise<{ commit: strin
             'refs/remotes/' + policy.remote + '/' + policy.mainRef.slice('refs/heads/'.length) + '^{commit}']) : undefined;
         // Give the pinned SSH host time to finish a cold connection. The
         // Owner still bounds a probe and retains the checkout on timeout.
-        const result = await workspaceGit(policy.root, [...(http ? ['-c','http.followRedirects=false'] : []),
-            'ls-remote','--refs','--',pin,policy.mainRef],undefined,12_000);
+        const result = await remoteGit(policy.root, pin, [...(http ? ['-c','http.followRedirects=false'] : []),
+            'ls-remote','--refs','--',pin,policy.mainRef],12_000);
         const [commit,ref] = result.split('\t');
         if (/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(commit) && ref === policy.mainRef
             && (localTips === undefined || localTips === commit + '\n' + commit))
@@ -58,8 +67,8 @@ export async function withTargetObjects<T>(policy:Pick<Policy,'root'|'mainRef'>,
             await workspaceGit(scratch, ['init', '--bare', '--object-format=' + format]);
             await writeFile(join(scratch, 'objects', 'info', 'alternates'), join(repository, 'objects') + '\n', { mode: 0o600 });
             const transport = target.remoteURL.includes(':') ? target.remoteURL : resolve(policy.root,target.remoteURL);
-            await workspaceGit(scratch, ['fetch', '--no-tags', '--no-write-fetch-head', '--refmap=', '--',
-                transport, policy.mainRef], undefined, 25_000);
+            await remoteGit(scratch, transport, ['fetch', '--no-tags', '--no-write-fetch-head', '--refmap=', '--',
+                transport, policy.mainRef], 25_000);
             await workspaceGit(scratch, ['cat-file', '-e', target.commit + '^{commit}']);
             proofRoot = scratch;
         }

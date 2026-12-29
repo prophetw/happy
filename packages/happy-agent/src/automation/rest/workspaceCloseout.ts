@@ -30,8 +30,9 @@ export function taskDiscardReceipt(directory:string, w:Workspace, task?:QueueTas
     if (op?.state!=='removed' || !op.removal || op.retainedRef!=='') return;
     if (record.data.discard) {
         const target=record.data.discard.task;
-        if (target && (!task || target.queueID!==task.id || target.requestID!==task.requestID || target.sessionID!==task.sessionID
-            || target.grantID && target.grantID!==task.grantID)) return;
+        // The plan is bound to one initiating turn, but removal retires the entire verified checkout.
+        if (target && (target.sessionID!==w.sessionID || target.grantID && target.grantID!==w.grantID
+            || target.queueID!==hash(w.grantID+'\n'+target.requestID))) return;
         if (!op.planID) return;
         return {state:'released' as const,operationID:op.id,reason:undefined,removal:op.removal};
     }

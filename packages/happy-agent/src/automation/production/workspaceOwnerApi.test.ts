@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync, symlinkSync, renameSync, linkSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync, symlinkSync, renameSync, linkSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:net';
@@ -479,19 +479,116 @@ it('derives one failed task workspace from queue evidence and rechecks exact bin
     expect(fixtureGit(f.repo,'for-each-ref','--format=%(refname)','refs/heads/'+w.branch)).toBe('');
 });
 
-it('refuses task discard when a second send has reused the checkout',async()=>{
+it('binds a failed send to its shared checkout, rechecking every sibling before removal',async()=>{
     const f=await fixture(),w=f.workspaces.ready;
     writeFileSync(f.policyFile,JSON.stringify({...f.policy,allowDiscard:true}));
     const first=f.queue.tasks().find(task=>task.workspaceID===w.id)!;
     f.queue.update(first.id,t=>{t.state='failed';});
     const next=f.queue.enqueue({requestID:'second',grantID:first.grantID,workerID:first.workerID,sessionID:first.sessionID,
         workspaceID:w.id,authorization:'',text:'isolated second request',resources:first.resources});
+    const input={action:'task-discard-plan',...f.scope,
+        task:{queueID:first.id,sessionID:first.sessionID,requestID:first.requestID}};
+    expect((await f.api('/write',input)).body.data.plan.reasons).toContain('queued_running_or_recovery_reference');
     f.queue.update(next.id,t=>{t.state='completed';});
-    const plan=await f.api('/write',{action:'task-discard-plan',...f.scope,
-        task:{queueID:first.id,sessionID:first.sessionID,requestID:first.requestID}});
-    expect(plan.body.data.plan).toMatchObject({eligible:false,reasons:['WORKSPACE_TASK_DISCARD_BINDING']});
+    const proof=(await f.api('/write',input)).body.data;
+    expect(proof.plan).toMatchObject({eligible:true,reasons:[]});
+    writeFileSync(join(w.cwd,'sibling.txt'),'keep');
+    const confirm=f.request('ready','discard',{operationID:'shared-dirty',ticket:proof.ticket,confirmedPlanID:proof.plan.id});
+    expect((await f.api('/write',confirm)).body.data.error).toBe('WORKSPACE_UNSAVED_ARTIFACTS');
     expect(existsSync(w.cwd)).toBe(true);
-});
+    rmSync(join(w.cwd,'sibling.txt'));
+    const fresh=(await f.api('/write',input)).body.data;
+    expect((await f.api('/write',{...confirm,operationID:'shared-clean',ticket:fresh.ticket,confirmedPlanID:fresh.plan.id})).body.data.receipt.state).toBe('removed');
+    expect(existsSync(w.cwd)).toBe(false);
+    const {workspaceReclaimReceipt}=await import('../rest/workspaceCloseout');
+    const retired=f.queue.workspaceById(w.id)!;
+    expect(workspaceReclaimReceipt(f.queue.directory,retired,next).reclaim?.state).toBe('released');
+    expect(workspaceReclaimReceipt(f.queue.directory,retired,{...next,sessionID:'foreign'}).reclaim).toBeUndefined();
+},30000);
+
+it('retires an archived read-only checkout under its original binding and preserves cold history',async()=>{
+    const f=await fixture(),w=f.workspaces.legacy;
+    const first=f.queue.tasks().find(t=>t.workspaceID===w.id)!;
+    f.queue.transaction((state,cold)=>{
+        const saved=state.workspaces.splice(state.workspaces.findIndex(row=>row.id===w.id),1)[0];
+        saved.execution.mode='read-only';
+        cold!.saveWorkspace(saved);
+        cold!.saveTask(state.tasks.splice(state.tasks.findIndex(row=>row.id===first.id),1)[0]);
+    });
+    const proof=(await f.api('/write',f.request('legacy','discard-plan'))).body.data;
+    expect(proof.plan).toMatchObject({eligible:true,reasons:[]});
+    const res=await f.api('/write',f.request('legacy','discard',{operationID:'cold',ticket:proof.ticket,confirmedPlanID:proof.plan.id}));
+    expect(res.body.data.receipt.state).toBe('removed');
+    expect(f.queue.workspaceById(w.id)?.retirement?.phase).toBe('retired');
+    expect(f.queue.tasks().find(row=>row.id===first.id)?.state).toBe('completed');
+    expect(existsSync(w.cwd)).toBe(false);
+},30000);
+
+it('rechecks the same failed automatic operation on manual retry and preserves the original branch after detaching',async()=>{
+    const f=await fixture(), w=f.workspaces.ready;
+    const current=f.queue.tasks().find(t=>t.workspaceID===w.id)!;
+    f.queue.update(current.id,t=>{t.state='failed';});
+    const original=fixtureGit(w.cwd,'rev-parse','HEAD');
+    fixtureGit(w.cwd,'checkout','--detach','-q');
+    writeFileSync(join(w.cwd,'pending.txt'),'unique');
+    fixtureGit(w.cwd,'add','pending.txt');fixtureGit(w.cwd,'commit','-qm','detached result');
+    const head=fixtureGit(w.cwd,'rev-parse','HEAD');
+    const run=()=>executeWorkspaceReclamation(f.configFile,'fixture-owner',f.policy.projectID,async()=>{},async()=>({confirmed:true,blockers:[],fingerprint:'idle'}),false);
+    const binding=(await f.api('/read',f.request('ready','detail'))).body.data.plan.binding;
+    const {hash}=await import('../journal');
+    const {canonicalBody}=await import('../rest/auth');
+    const {workspacePolicySchema}=await import('../rest/workspaceLifecycle');
+    const policy=hash(canonicalBody(workspacePolicySchema.parse(f.policy)));
+    const operationID='a'.repeat(64);
+    saveReclaimRequest(f.queue.directory,{workspaceID:w.id,binding,projectID:f.policy.projectID,ownerID:'fixture-owner',policy,
+        progress:{operationID,permanent:true,state:'waiting',updatedAt:Date.now()},nextAt:0,attempts:0},true);
+    await run();
+    expect(existsSync(w.cwd)).toBe(true);
+    expect(readReclaimRequest(f.queue.directory,w.id)?.progress.reason).toBe('WORKSPACE_NOT_IN_MAIN');
+    expect((await f.api('/write',f.request('ready','discard-plan'))).body.data.plan.eligible).toBe(false);
+    fixtureGit(f.repo,'merge','--ff-only',head);
+    const prior=readReclaimRequest(f.queue.directory,w.id)!;
+    saveReclaimRequest(f.queue.directory,{...prior,progress:{...prior.progress,state:'attention',reason:'WORKSPACE_HEAD_UNREFERENCED'},nextAt:Date.now()+1800000,attempts:6},true);
+    const reply=await f.api('/reclaim',{...f.scope,workspaceID:w.id});
+    expect(reply.body.data).toMatchObject({operationID,state:'waiting',permanent:true});
+    expect(readReclaimRequest(f.queue.directory,w.id,true)?.attempts).toBe(0);
+    expect(readReclaimRequest(f.queue.directory,w.id,false)).toBeUndefined();
+    await run();
+    expect(readReclaimRequest(f.queue.directory,w.id)?.progress).toMatchObject({operationID,state:'released',releaseKind:'merged'});
+    expect(existsSync(w.cwd)).toBe(false);
+    expect(fixtureGit(f.repo,'rev-parse',w.branch!)).toBe(original);
+},30000);
+
+it('manually removes a merged detached checkout with no branch deletion',async()=>{
+    const f=await fixture(), w=f.workspaces.ready;
+    fixtureGit(w.cwd,'checkout','--detach','-q');
+    const proof=(await f.api('/write',f.request('ready','discard-plan'))).body.data;
+    expect(proof.plan).toMatchObject({eligible:true,discardImpact:{branchPreserved:true}});
+    const res=await f.api('/write',f.request('ready','discard',{operationID:'detached',ticket:proof.ticket,confirmedPlanID:proof.plan.id}));
+    expect(res.body.data.receipt.state).toBe('removed');
+    expect(fixtureGit(f.repo,'rev-parse',w.branch!)).toBe(w.baseCommit);
+},30000);
+
+it('only releases an unstaged executable bit when both mode and bytes match the pinned main',async()=>{
+    const f=await fixture(), w=f.workspaces.ready;
+    fixtureGit(f.repo,'remote','add','origin',f.repo);
+    writeFileSync(f.policyFile,JSON.stringify({...f.policy,remote:'origin',reclaimRemoteURL:f.repo}));
+    f.queue.transaction(s=>{s.workspaces.find(x=>x.id===w.id)!.permanentReclaim=true;});
+    const run=()=>executeWorkspaceReclamation(f.configFile,'fixture-owner',f.policy.projectID,async()=>{},async()=>({confirmed:true,blockers:[],fingerprint:'idle'}),false);
+    const retry=async()=>{await f.api('/reclaim',{...f.scope,workspaceID:w.id});await run();};
+    chmodSync(join(w.cwd,'base.txt'),0o755);
+    await retry();
+    expect(readReclaimRequest(f.queue.directory,w.id)?.progress.reason).toBe('WORKSPACE_UNSAVED_ARTIFACTS');
+    chmodSync(join(f.repo,'base.txt'),0o755);
+    fixtureGit(f.repo,'commit','-am','make executable');
+    writeFileSync(join(w.cwd,'base.txt'),'local changes');
+    await retry();
+    expect(existsSync(w.cwd)).toBe(true);
+    writeFileSync(join(w.cwd,'base.txt'),readFileSync(join(f.repo,'base.txt')));
+    await retry();
+    expect(readReclaimRequest(f.queue.directory,w.id)?.progress).toMatchObject({state:'released'});
+    expect(existsSync(w.cwd)).toBe(false);
+},45000);
 
 it('releases physical checkout while preserving local branch on clean unmerged permanentReclaim worktrees',async()=>{
     const f=await fixture();

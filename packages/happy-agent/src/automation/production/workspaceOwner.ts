@@ -159,7 +159,7 @@ export async function executeWorkspaceOwnerJob(file: string, ownerID: string, ra
         currentLocalCheckout:currentLocalCheckout(file,ownerID,project.id),
         homeDirectory: scope.config.homeDirectory,
         activity: dependencies.activity,
-        reclaimRemoteURL:reclaim.success?reclaimPin(request.projectID):undefined,
+        reclaimRemoteURL:reclaim.success || request.action.includes('discard') ? reclaimPin(request.projectID) : undefined,
         legacyDeliveryReclaimPin:project.policy.delivery && !project.policy.reclaimRemoteURL ? reclaimPin(request.projectID) : undefined,
         processProbeSocket: scope.config.processProbeSocket,
         readOnly: ['inventory','delivery-inventory','detail','result','plan','discard-plan','task-discard-plan','create-discard-plan'].includes(request.action),
