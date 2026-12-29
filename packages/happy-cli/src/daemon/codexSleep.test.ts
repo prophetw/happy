@@ -14,7 +14,44 @@ vi.mock('happy-agent/automation', async (importOriginal) => ({
   readLinuxProcess: mocks.readLinuxProcess,
 }));
 
-import { readPreviousCodexTaskProcess, readyTaskSleep } from './codexSleep';
+import axios from 'axios';
+import { encodeBase64, encrypt } from '@/api/encryption';
+import { FileEventMessageSchema, UserMessageSchema } from '@/api/types';
+import { readCodexSleepPage, readPreviousCodexTaskProcess, readyTaskSleep } from './codexSleep';
+
+it('scans encrypted outputs without parsing them as attachments or wake requests', async () => {
+  const key = new Uint8Array(32);
+  const encode = (value: unknown) => encodeBase64(encrypt(key, 'dataKey', value));
+  const get = vi.spyOn(axios, 'get');
+  const file = vi.spyOn(FileEventMessageSchema, 'safeParse');
+  const user = vi.spyOn(UserMessageSchema, 'safeParse');
+  const page = (body: unknown) => {
+    get.mockResolvedValueOnce({ status: 200, data: {
+      sleepState: { seq: 1, metadata: encode({}), archiveVersion: 0, metadataVersion: 1, agentStateVersion: 1 },
+      messages: [{ seq: 1, content: { t: 'encrypted', c: encode(body) } }], hasMore: false,
+    } });
+    return readCodexSleepPage('http://localhost', 'fixture', 'session', 0, 50, {
+      encryptionKey: key, encryptionVariant: 'dataKey', seq: 0, metadataVersion: 1, agentStateVersion: 1,
+    });
+  };
+  try {
+    expect(await page({ role: 'agent' })).toMatchObject({ onlyOutputs: true, scanSeq: 1, hasUserInput: false });
+    expect(file).not.toHaveBeenCalled();
+    expect(user).not.toHaveBeenCalled();
+    expect(await page({ role: 'session', content: { type: 'session', data: {
+      id: 'file', time: 0, role: 'user', ev: { t: 'file', ref: 'ref', name: 'a', size: 1 },
+    } } })).toMatchObject({ onlyOutputs: false, hasUserInput: false });
+    const input = { role: 'user', content: { type: 'text', text: 'wake' } };
+    expect(await page(input)).toMatchObject({ hasUserInput: true, manualUserInput: true });
+    expect(await page({ ...input, meta: { sentFrom: 'happy-automation' } })).toMatchObject({ manualUserInput: false });
+    expect(await page({ ...input, content: { type: 'text', text: '/sleep' } })).toMatchObject({ sleepCommand: true, hasUserInput: false });
+    expect(await page({ role: 'user' })).toMatchObject({ onlyOutputs: false, hasUserInput: false });
+  } finally {
+    get.mockRestore();
+    file.mockRestore();
+    user.mockRestore();
+  }
+});
 
 it('attests only a ready idle handoff from the same owner, thread and Relay with no wake attempt', () => {
   const metadata = { machineId: 'machine', host: 'fixture', hostPid: 12345, path: '/project', flavor: 'codex',

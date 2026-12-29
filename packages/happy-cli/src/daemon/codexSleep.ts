@@ -208,7 +208,10 @@ export async function readCodexSleepPage(
       startupOnly = event.role === 'agent' && event.content?.type === 'event' && event.content.data?.type === 'ready';
     }
     const role = (body as { role?: string }).role;
-    if ((role !== 'agent' && role !== 'session') || FileEventMessageSchema.safeParse(body).success) onlyOutputs = false;
+    // Output pages can contain hundreds of rows. Both schemas require a specific role.
+    if (role === 'agent') continue;
+    if (role !== 'session' || FileEventMessageSchema.safeParse(body).success) onlyOutputs = false;
+    if (role !== 'user') continue;
     const user = UserMessageSchema.safeParse(body);
     if (user.success) {
       // The control row can close an idle turn, but repeated /sleep on a
