@@ -273,7 +273,7 @@ export const CompactSessionRow = React.memo(({ session, selected, showBorder }: 
                     color={theme.colors.textSecondary}
                 />
             );
-        } else if ((Platform.OS === 'web' || Platform.OS === 'ios') && !session.machineOffline
+        } else if (!session.machineOffline
             && (needsUserAction || session.state === 'thinking' || session.hasUnread)) {
             indicator = <SessionStatusBadge state={session.state} hasUnread={session.hasUnread} kind={session.attentionKind} />;
         } else if (needsUserAction) {

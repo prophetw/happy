@@ -30,7 +30,7 @@ const noSubscription = () => () => {};
 const AVATAR_SIZE = 60;
 const ROW_PADDING_LEFT = 16;
 const AVATAR_GAP = 12;
-const TOP_RIGHT_DOT_SIZE = 20;
+const TOP_RIGHT_DOT_SIZE = 10;
 const TOP_RIGHT_SLOT_MIN_WIDTH = 56;
 const UNREAD_DOT_CLEAR_GRACE_MS = 350;
 
@@ -94,7 +94,7 @@ export const FlatSessionRow = React.memo(({ row, selected, showBorder, archived 
         hasUnread: showUnreadDot,
         faded,
     });
-    const showStatusBadge = (Platform.OS === 'web' || Platform.OS === 'ios') && !faded && !!getSessionAttentionStatus(session.state, showUnreadDot, session.attentionKind);
+    const showStatusBadge = !faded && !!getSessionAttentionStatus(session.state, showUnreadDot, session.attentionKind);
     const topRightAccessibilityLabel = presentation.topRight.type === 'dot'
         ? session.state === 'input_required'
             ? t('status.inputRequired')

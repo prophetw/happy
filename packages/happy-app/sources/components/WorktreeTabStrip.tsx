@@ -582,7 +582,7 @@ const stylesheet = StyleSheet.create((theme) => ({
         width: 7,
         height: 7,
         borderRadius: 4,
-        backgroundColor: (Platform.OS === 'web' || Platform.OS === 'ios') ? '#34C759' : '#007AFF',
+        backgroundColor: '#34C759',
     },
     divider: {
         width: StyleSheet.hairlineWidth,

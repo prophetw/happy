@@ -996,7 +996,7 @@ const SessionItem = React.memo(({ session, selected, isFirst, isLast, isSingle }
                 )}
 
                 <View style={styles.statusRow}>
-                    {(Platform.OS === 'web' || Platform.OS === 'ios') && !session.archived && !session.machineOffline && (needsUserAction || session.state === 'thinking' || session.hasUnread) ? (
+                    {!session.archived && !session.machineOffline && (needsUserAction || session.state === 'thinking' || session.hasUnread) ? (
                         <>
                             <SessionStatusBadge state={session.state} hasUnread={session.hasUnread} kind={session.attentionKind} />
                             {(session.modelName || session.activitySummary) && (

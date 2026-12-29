@@ -770,7 +770,7 @@ const ChatRow = React.memo(({ session, bot = false, archived = false }: {
                 style={styles.projectNameText}
             />
             <View style={styles.trailing}>
-                {(Platform.OS === 'web' || Platform.OS === 'ios') && !archived && !session.machineOffline && getSessionAttentionStatus(session.state, session.hasUnread, session.attentionKind) ? (
+                {!archived && !session.machineOffline && getSessionAttentionStatus(session.state, session.hasUnread, session.attentionKind) ? (
                     <SessionStatusBadge state={session.state} hasUnread={session.hasUnread} kind={session.attentionKind} />
                 ) : presentation.topRight.type === 'dot' ? (
                     <StatusDot color={presentation.topRight.color} size={10} />
@@ -983,7 +983,7 @@ const stylesheet = StyleSheet.create((theme) => ({
         width: 7,
         height: 7,
         borderRadius: 4,
-        backgroundColor: (Platform.OS === 'web' || Platform.OS === 'ios') ? '#34C759' : '#007AFF',
+        backgroundColor: '#34C759',
     },
     changes: {
         flexDirection: 'row',
