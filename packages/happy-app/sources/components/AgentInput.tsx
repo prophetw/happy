@@ -942,6 +942,8 @@ const AgentInputContextChips = React.memo(function AgentInputContextChips(p: Con
     );
 });
 
+export const agentInputHorizontalPadding = (screenWidth: number) => screenWidth > 700 ? 12 : 8;
+
 export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, AgentInputProps>((props, ref) => {
     const maxWidth = React.useContext(ChatContentWidthContext) ?? layout.maxWidth;
     const styles = stylesheet;
@@ -2095,7 +2097,7 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
     return (
         <View style={[
             styles.container,
-            { paddingHorizontal: screenWidth > 700 ? 12 : 8 }
+            { paddingHorizontal: agentInputHorizontalPadding(screenWidth) }
         ]}>
             <View style={[
                 styles.innerContainer,

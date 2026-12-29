@@ -3,7 +3,7 @@ import { AgentContentView } from '@/components/AgentContentView';
 import { MobileGlassBackdrop } from '@/components/MobileGlass';
 import { AgentGoalBar, type AgentGoalAction } from '@/components/AgentGoalBar';
 import { AgentQuestionBanner } from '@/components/AgentQuestionBanner';
-import { AgentInput } from '@/components/AgentInput';
+import { AgentInput, agentInputHorizontalPadding } from '@/components/AgentInput';
 import { resolveVisibleAgentGoalStatus } from '@/components/agentGoalStatus';
 import type { MultiTextInputHandle } from '@/components/MultiTextInput';
 import { ChatContentWidthContext } from '@/components/ChatContentWidthContext';
@@ -1028,6 +1028,7 @@ export function SessionViewLoaded({
     const pendingCommunications = useSessionPendingCommunications(sessionId ?? '');
     const acknowledgedCliVersions = useLocalSetting('acknowledgedCliVersions');
     const zenMode = useLocalSetting('zenMode');
+    const { width: screenWidth } = useLayoutDimensions();
     const sessionInputHorizontalPadding = Platform.OS === 'web' || isRunningOnMac() || isTablet ? 12 : 8;
     const chatListTopContentInset = embedded || parentHandlesInsets || (isLandscape && !isTablet)
         ? 12
@@ -1588,7 +1589,11 @@ export function SessionViewLoaded({
                     <Text style={{ color: theme.colors.textSecondary, fontSize: 13 }}>{supplement ? '切换到普通消息' : mode === 'checking' ? '核对原任务' : mode === 'continue' ? '切换到继续原任务' : '切换到原任务补充'}</Text>
                 </Pressable>}
             </CenteredInputWidth>}
-            {!supplement && dotFiles?.referenceBar}
+            {!supplement && dotFiles?.referenceBar && (
+                <CenteredInputWidth horizontalPadding={agentInputHorizontalPadding(screenWidth)}>
+                    {dotFiles?.referenceBar}
+                </CenteredInputWidth>
+            )}
             {!supplement && dotDispatchBar && (
                 <CenteredInputWidth horizontalPadding={sessionInputHorizontalPadding}>
                     {dotDispatchBar}

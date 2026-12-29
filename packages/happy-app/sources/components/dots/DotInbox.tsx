@@ -11,6 +11,10 @@ export const disposition = { open: '待继续', handled: '已处理', parked: '�
 export function workLabel(value: string) {
     return value.replace(/\bdir_[a-z0-9_-]*|(?:sha256:)?[a-f0-9]{32,}|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}/ig, '').replace(/[\s·]+$/, '').trim();
 }
+export function workReferenceLabel(title: string, projectID: string | null) {
+    const label = [workLabel(title), workLabel(projectID ?? '')].filter(Boolean).join(' · ');
+    return label.slice(0, 240).replace(/[\s·]+$/, '') || '工作回报';
+}
 export const DotInboxContext = React.createContext<{
     scope: Parameters<typeof readReportCards>[0];
     revision: string;

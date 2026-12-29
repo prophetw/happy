@@ -104,6 +104,7 @@ vi.mock('./useDotsWorkspace', () => ({ useDotsWorkspace: () => ({ ready: true, r
 }) }));
 import { DotExecutionSupplement } from './DotWorkSupplement';
 import { DotSessionContent } from './DotSessionContent';
+import { workReferenceLabel } from './DotInbox';
 import { ChatContentWidthContext } from '../ChatContentWidthContext';
 beforeAll(() => {
     (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -1840,6 +1841,15 @@ it.each(['web', 'ios', 'android'])('switches menus on %s while keeping work and 
     expect(mounts).toBe(1);
     expect(mocks.submit).not.toHaveBeenCalled();
     await act(async () => renderer.unmount());
+});
+
+it('keeps readable work references without internal IDs or dangling separators', () => {
+    const title = '追查 SPAWN_EXITED_UNVERIFIED';
+    expect(workReferenceLabel(title, 'dir_' + 'a'.repeat(64))).toBe(title);
+    expect(workReferenceLabel(title + ' · dir_', '移动端')).toBe(title + ' · 移动端');
+    expect(workReferenceLabel('22222222-2222-4222-8222-222222222222', 'Happy')).toBe('Happy');
+    expect(workReferenceLabel('dir_', null)).toBe('工作回报');
+    expect(workReferenceLabel('长'.repeat(238), '项目')).toBe('长'.repeat(238));
 });
 
 it('keeps blocked deliveries actionable, hides internal identifiers and limits pinned messages to valid menu actions', async () => {

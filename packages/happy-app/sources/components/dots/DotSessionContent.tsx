@@ -1,4 +1,4 @@
-import { DotInboxContext, disposition, workLabel, type InboxWork } from './DotInbox';
+import { DotInboxContext, disposition, workLabel, workReferenceLabel, type InboxWork } from './DotInbox';
 import type { InboxChange } from '@/sync/dotsWorkspaceCommand';
 import type { DotWorkReference } from '@slopus/happy-wire';
 import { DotSearch } from './DotSearch';
@@ -916,8 +916,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
     const continueWork = (task: InboxWork) => {
         if (!task.inbox) return;
         closeWorkTask(); returnToDot?.(); selectTab('chat');
-        setReference({ id: task.id, version: task.inbox.version,
-            label: workLabel([task.title, task.projectID].filter(Boolean).join(' · ')).slice(0, 240) || '工作回报' });
+        setReference({ id: task.id, version: task.inbox.version, label: workReferenceLabel(task.title, task.projectID) });
     };
     const disposeWork = (task: InboxWork, state: 'handled' | 'parked' | 'open') => {
         if (task.inbox) void changeInbox(task.id, { operation: 'dispose', version: task.inbox.version, state });
@@ -1296,9 +1295,9 @@ export function DotSessionContent({ session, metadata, active, children, search,
                         } : undefined, !retired && own && dotRecordScope ? {
                             reference,
                             clearReference: () => setReference(current => current === reference ? undefined : current),
-                            referenceBar: reference && <View style={{ marginHorizontal: 12, paddingHorizontal: 10, borderRadius: 10,
+                            referenceBar: reference && <View style={{ paddingHorizontal: 10, borderRadius: 10,
                                 backgroundColor: colors.surfaceHigh, flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                                <Text style={[body, { flex: 1 }]} numberOfLines={2}>引用 · {reference.label}</Text>
+                                <Text style={[body, { flex: 1, minWidth: 0 }]} numberOfLines={2}>引用 · {reference.label}</Text>
                                 {action('取消引用', () => setReference(undefined), false, true)}
                             </View>,
                             onPickCredential: () => setCredentialMode('pick'),
