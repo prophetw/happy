@@ -4,7 +4,7 @@ import { ActivityIndicator, Modal as RNModal, Pressable, ScrollView, StyleSheet,
 import { Modal as GlobalModal } from '@/modal';
 import { randomUUID } from 'expo-crypto';
 import { useFocusEffect } from '@react-navigation/native';
-import { RecentOutputs } from './DotOutputImages';
+import { DotFilesModal } from './DotFilesPanel';
 import { useLocalSearchParams } from 'expo-router';
 import { DotsConnectionsPanel } from './DotsConnectionsPanel';
 import { DotsWorkspacesPanel } from './DotsWorkspacesPanel';
@@ -240,7 +240,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
         deleteId.current = null;
         closeEdit();
     }, [data.projection, editing]);
-    const [outputs, setOutputs] = React.useState(false);
+    const [files, setFiles] = React.useState(false);
     const openDot = async (dot: TestloopDot, dotTaskId?: string) => {
         const intent = dotOpening.begin(dot.sessionId);
         if (!intent) return;
@@ -515,21 +515,14 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
         attention: { padding: 18, gap: 14, backgroundColor: theme.colors.surfaceHigh, borderRadius: 14 },
     }), [theme, compact, topInset]);
     return <View onLayout={event => setWidth(event.nativeEvent.layout.width)} style={{ flex: 1, backgroundColor: theme.colors.surface }}>
-        {outputs && active && snapshot?.ok && <RecentOutputs key={workspaceId} workspaceSessionId={session.id}
-            workspaceId={workspaceId} dots={snapshot.dots} onClose={() => setOutputs(false)}
-            onOpen={row => {
-                setOutputs(false);
-                const dot = snapshot.dots.find(d => d.id === row.dotId && d.sessionId === row.dotSessionId);
-                if (dot) void openDot(dot, row.taskId);
-                else setOpenError('Dot 信息已变化，请刷新后重试。');
-            }} />}
+        {files && active && snapshot?.ok && <DotFilesModal key={workspaceId} onClose={() => setFiles(false)} />}
         <ScrollView contentContainerStyle={s.page} keyboardShouldPersistTaps="handled">
             <View style={[s.row, { justifyContent: 'space-between' }]}><View style={{ gap: 7, flex: 1, minWidth: 160 }}>
                 <Text accessibilityRole="header" style={s.title}>Dots</Text><Text style={s.muted}>你的长期助理与正在推进的工作。</Text>
             </View><Pressable accessibilityRole="button" accessibilityLabel="新建 Dot" disabled={!data.ready || !preferences.value} onPress={openCreate}
                 style={[s.button, { backgroundColor: '#6650b7', opacity: data.ready && preferences.value ? 1 : 0.5 }]}><Text style={{ color: '#fff', fontWeight: '600' }}>＋ 新建 Dot</Text></Pressable>
-                <Pressable accessibilityRole="button" accessibilityLabel="最近产出" disabled={!snapshot?.ok} onPress={() => setOutputs(true)} style={s.button}>
-                    <Text style={{ color: theme.colors.textLink, fontWeight: '600' }}>最近产出</Text>
+                <Pressable accessibilityRole="button" accessibilityLabel="文件" disabled={!snapshot?.ok} onPress={() => setFiles(true)} style={s.button}>
+                    <Text style={{ color: theme.colors.textLink, fontWeight: '600' }}>文件</Text>
                 </Pressable>
                 <Pressable accessibilityRole="button" accessibilityLabel="刷新 Dot 列表" disabled={data.refreshing} onPress={() => void data.refresh()} style={s.button}><Text style={s.muted}>刷新</Text></Pressable>
                 <Pressable accessibilityRole="button" accessibilityLabel="连接与授权" onPress={() => setManagingConnections(true)} style={s.button}><Text style={s.muted}>连接与授权</Text></Pressable>

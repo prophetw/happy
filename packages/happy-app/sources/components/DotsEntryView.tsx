@@ -7,7 +7,7 @@ import { useUnistyles } from 'react-native-unistyles';
 import { useAuth } from '@/auth/AuthContext';
 import { sessionArchiveDotsWorkspace, sessionDeleteDotsWorkspace, sessionRestoreDotsWorkspace } from '@/sync/ops';
 import { storage, useSession } from '@/sync/storage';
-import { RecentOutputs } from '@/components/dots/DotOutputImages';
+import { DotFilesModal } from '@/components/dots/DotFilesPanel';
 import { DotsWorkspacePanel } from '@/components/dots/DotsWorkspaceHome';
 import { sync } from '@/sync/sync';
 import { getServerUrl } from '@/sync/serverConfig';
@@ -37,7 +37,7 @@ export function DotsEntryView({ topContentInset = 0 }: { topContentInset?: numbe
     const navigation = React.useMemo(createTestloopDotsNavigationGuard, []);
     const inFlight = React.useRef<AbortController | null>(null);
     const [state, setState] = React.useState<EntryState | null>(null);
-    const [outputs, setOutputs] = React.useState<{ scope: object; workspaces: DotsWorkspaceChoice[] }>();
+    const [files, setFiles] = React.useState<{ scope: object; workspaces: DotsWorkspaceChoice[] }>();
     const subscribeDots = React.useCallback((listener: () => void) => storage.subscribe(listener), []);
     const dotsSignature = React.useSyncExternalStore(subscribeDots, () => {
         const parts: string[] = [];
@@ -180,7 +180,7 @@ export function DotsEntryView({ topContentInset = 0 }: { topContentInset?: numbe
     return <ScrollView testID="dots-entry-view" style={{ flex: 1, backgroundColor: theme.colors.surface }}
         contentContainerStyle={{ paddingHorizontal: 24, paddingTop: 32 + topContentInset, paddingBottom: 48,
             width: '100%', maxWidth: 760, alignSelf: 'center', gap: 18 }}>
-        {outputs?.scope === scope && <RecentOutputs workspaces={outputs.workspaces} onClose={() => setOutputs(undefined)} />}
+        {files?.scope === scope && <DotFilesModal workspaces={files.workspaces} onClose={() => setFiles(undefined)} />}
         {busy ? <View style={{ alignItems: 'center', paddingVertical: 36, gap: 16 }}>
             <ActivityIndicator color="#4f46e5" />
             <Text style={{ color: theme.colors.text, fontSize: 16 }}>{view?.phase === 'opening'
@@ -190,10 +190,10 @@ export function DotsEntryView({ topContentInset = 0 }: { topContentInset?: numbe
                 <Text accessibilityRole="header" style={{ color: theme.colors.text, fontSize: 22, fontWeight: '600' }}>
                     {manageMode ? '管理 Dots 工作台' : '选择 Dots 工作台'}
                 </Text>
-                {!manageMode && <Pressable accessibilityRole="button" accessibilityLabel="最近产出"
-                    onPress={() => setOutputs({ scope, workspaces: view.workspaces.filter(w => !w.archived) })}
+                {!manageMode && <Pressable accessibilityRole="button" accessibilityLabel="文件"
+                    onPress={() => setFiles({ scope, workspaces: view.workspaces.filter(w => !w.archived) })}
                     style={{ padding: 12, borderRadius: 10, backgroundColor: theme.colors.surfaceHigh }}>
-                    <Text style={{ color: theme.colors.textLink, fontWeight: '600' }}>最近产出</Text>
+                    <Text style={{ color: theme.colors.textLink, fontWeight: '600' }}>文件</Text>
                 </Pressable>}
                 <Pressable accessibilityRole="button" testID="dots-toggle-manage-btn"
                     onPress={() => { setManageMode(v => !v); setSelectedIds([]); setPendingAction(null); }}

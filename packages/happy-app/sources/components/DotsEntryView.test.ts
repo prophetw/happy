@@ -23,7 +23,7 @@ const mocks = vi.hoisted(() => {
     };
 });
 
-vi.mock('@/components/dots/DotOutputImages', () => ({ RecentOutputs: () => null }));
+vi.mock('@/components/dots/DotFilesPanel', () => ({ DotFilesModal: () => null }));
 vi.mock('@/auth/AuthContext', () => ({ useAuth: () => mocks.auth }));
 vi.mock('react-native', async () => {
     const module = await import('react');
@@ -132,7 +132,7 @@ it('waits for a newly synced local workspace and does not push API Key setup whe
     expect(renderer.toJSON()?.type).toBe('MockWorkspacePanel');
 });
 
-it('keeps recent outputs available when ongoing activity updates a multi-workspace directory', async () => {
+it('keeps files available when ongoing activity updates a multi-workspace directory', async () => {
     const choices = [choice, { ...choice, sessionId: 'manager-2', workspaceId: '22222222-2222-4222-8222-222222222222' }];
     mocks.sessions['manager-1'] = workspaceSession;
     vi.mocked(sync.refreshDotsSessions).mockClear();
@@ -144,7 +144,7 @@ it('keeps recent outputs available when ongoing activity updates a multi-workspa
     });
     let renderer: any;
     await act(async () => { renderer = create(React.createElement(DotsEntryView)); });
-    expect(textOf(renderer.toJSON())).toContain('最近产出');
+    expect(textOf(renderer.toJSON())).toContain('文件');
     const update = async (metadataVersion: number) => {
         mocks.sessions['manager-1'] = { ...workspaceSession, updatedAt: 100, metadataVersion };
         await act(async () => { mocks.notify(); });
@@ -155,7 +155,7 @@ it('keeps recent outputs available when ongoing activity updates a multi-workspa
     await update(3);
     expect(mocks.discover).toHaveBeenCalledTimes(2);
     expect(sync.refreshDotsSessions).toHaveBeenCalledTimes(1);
-    expect(textOf(renderer.toJSON())).toContain('最近产出');
+    expect(textOf(renderer.toJSON())).toContain('文件');
     await act(async () => { finish(); });
     await act(async () => { renderer.unmount(); });
 });

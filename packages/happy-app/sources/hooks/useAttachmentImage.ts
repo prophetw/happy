@@ -25,7 +25,7 @@ const inFlight = new Map<string, Promise<string | null>>();
 // decoded cache. A single original can occupy ~14 MB as a data URI.
 const waiting: Array<() => void> = [];
 let active = 0;
-async function limited<T>(load: () => Promise<T>) {
+export async function limitAttachmentImageLoad<T>(load: () => Promise<T>) {
     if (active >= 3) await new Promise<void>(resume => waiting.push(resume));
     else active++;
     try { return await load(); }
@@ -163,7 +163,7 @@ export function useAttachmentImage(sessionId: string, ref: string | undefined): 
         let promise = inFlight.get(key);
         if (!promise) {
             const account = sync.encryption;
-            promise = limited(async () => account === sync.encryption ? loadAttachmentDataUri(sessionId, ref) : null)
+            promise = limitAttachmentImageLoad(async () => account === sync.encryption ? loadAttachmentDataUri(sessionId, ref) : null)
                 .finally(() => { inFlight.delete(key); });
             inFlight.set(key, promise);
         }

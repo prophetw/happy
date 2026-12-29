@@ -668,7 +668,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
         : <Text style={muted}>{data.ready ? '当前会话无法查看此 Dot 的随记。' : '正在读取随记…'}</Text>;
     const filesPanel = own && !retired && isAuthenticated && credentials?.token && dotRecordScope
         ? <DotFilesPanel key={JSON.stringify([server, dotRecordScope.encryption.anonID, metadata.workspaceSessionId, metadata.dotId, session.id])}
-            scope={dotRecordScope} sessionId={session.id} visible={active && (!wide || expanded) && !toolOpen}
+            scope={dotRecordScope} dotName={ownedDot!.name} visible={active && (!wide || expanded) && !toolOpen}
             refreshKey={filesRefreshKey}
             onAttachExisting={attachExistingFile}
             onQuoteDelivery={quoteDeliveryToChat}
@@ -1182,9 +1182,9 @@ export function DotSessionContent({ session, metadata, active, children, search,
             {!compactPanel && tools}
             {compactPanel && showTools && <View style={{ width: '100%', flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>{tools}</View>}
         </View>}
-        <ScrollView key={workSelected && workView ? JSON.stringify([panelTab, historyPage?.offset, filter?.section, filter?.query])
-            : compactPanel || aboutSelected ? panelTab : 'panel'} keyboardShouldPersistTaps={noteSelected || filesSelected || aboutSelected ? 'handled' : undefined} contentContainerStyle={{ padding: compactPanel ? 12 : 16, gap: compactPanel ? 10 : 14 }}>
-            {!aboutSelected && !filesSelected && !noteSelected && <>
+        {filesSelected ? filesPanel : <ScrollView key={workSelected && workView ? JSON.stringify([panelTab, historyPage?.offset, filter?.section, filter?.query])
+            : compactPanel || aboutSelected ? panelTab : 'panel'} keyboardShouldPersistTaps={noteSelected || aboutSelected ? 'handled' : undefined} contentContainerStyle={{ padding: compactPanel ? 12 : 16, gap: compactPanel ? 10 : 14 }}>
+            {!aboutSelected && !noteSelected && <>
                 {data.refreshing && !workView && (!compactPanel || workSelected && detail) && <Text accessibilityLiveRegion="polite" style={muted}>{compactPanel ? '正在刷新工作…' : '正在刷新工作与记忆…'}</Text>}
                 {pending && <Text accessibilityLiveRegion="polite" style={body}>{pending.message}</Text>}
                 {workError && <Text accessibilityRole="alert" style={body}>{workError}</Text>}
@@ -1202,7 +1202,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
                     }, pending.checking)}
                 </View>}
             </>}
-            {aboutSelected ? aboutPanel : noteSelected ? notePanel : filesSelected ? filesPanel : compactPanel && panelTab === 'activity' ? <>
+            {aboutSelected ? aboutPanel : noteSelected ? notePanel : compactPanel && panelTab === 'activity' ? <>
                 <Text accessibilityRole="header" style={heading}>{tabLabels.activity}</Text>
                 {own ? observationPanel('activity') : !workError && <Text accessibilityLiveRegion="polite" style={muted}>正在读取此 Dot 的活动…</Text>}
             </> : !workSelected ? (!compactPanel || own ? observationPanel('memory') : !workError && <Text style={muted}>正在读取此 Dot 的记忆…</Text>) : workView ? workHome : compactPanel || page ? <>
@@ -1240,7 +1240,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
                 {workTruncated && <Text style={muted}>当前展示 {detail.tasks.length} 项，其余工作可在对话中按名称或编号查询。</Text>}
             </>}
             {!aboutSelected && !compactPanel && view && <Text style={muted}>列表读取于 {new Date(view.asOf).toLocaleString()}</Text>}
-        </ScrollView>
+        </ScrollView>}
     </View>;
     if (retired) return <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', padding: 24, paddingTop: topInset, gap: 12 }}>
         <Text accessibilityRole="header" style={body}>旧对话已删除</Text>
