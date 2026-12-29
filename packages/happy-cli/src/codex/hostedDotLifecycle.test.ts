@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { prepareHostedStorage, readHostedStorage, saveHostedStorage } from './hostedDotStorage';
-import { prepareHostedCodexAuth, recoverHostedDot, statusHostedDot, startHostedDot, prepareHostedDotClear, clearHostedDot, readHostedDotEventReceipt } from './hostedDotLifecycle';
+import { prepareHostedCodexAuth, recoverHostedDot, statusHostedDot, startHostedDot, prepareHostedDotClear, clearHostedDot, readHostedDotEventReceipt, createHostedDotEventReceiptReader, readHostedDotEpoch } from './hostedDotLifecycle';
 import { AgyHostedDotConfig, checkHostedAgyHome, HOSTED_STATE_MAX_BYTES, hostedProducerIdentity, hash } from './hostedDotState';
 
 const hooks = vi.hoisted(() => ({
@@ -97,7 +97,11 @@ it('queries only the exact bound notification, distinguishing durable reception 
         expect(readHostedDotEventReceipt({ ...key, epoch: 4 })).toBeUndefined();
         expect(readHostedDotEventReceipt({ ...key, eventId: 'task-' + 'b'.repeat(64) })).toBeUndefined();
         expect(() => readHostedDotEventReceipt({ ...key, sessionId: 'wrong' })).toThrow();
+        const view = createHostedDotEventReceiptReader(f.binding);
+        expect(readHostedDotEpoch(f.binding).epoch).toBe(3);
         save(true);
+        expect(view(key)).toEqual({ status: 'queued' });
+        expect(view({ ...key, epoch: 4 })).toBeUndefined();
         expect(readHostedDotEventReceipt(key)).toEqual({ status: 'completed', acceptedAt: 42 });
     } finally { rmSync(f.directory, { recursive: true, force: true }); }
 });

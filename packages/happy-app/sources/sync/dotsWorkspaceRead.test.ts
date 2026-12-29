@@ -1,7 +1,7 @@
 import { beforeEach, afterEach, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({ rpc: vi.fn() }));
 vi.mock('./apiSocket', () => ({ apiSocket: { sessionRPC: mocks.rpc } }));
-import { readDotDispatchOptions, readDotsWorkspace, readDotExecutionWork, readDotWorkReport, resolveExecutionWork } from './dotsWorkspaceRead';
+import { readCompletedWork, readManualFollowups, readDotDispatchOptions, readDotsWorkspace, readDotExecutionWork, readDotWorkReport, resolveExecutionWork } from './dotsWorkspaceRead';
 const workspaceId = '11111111-1111-4111-8111-111111111111', requestId = '22222222-2222-4222-8222-222222222222';
 const request = { schemaVersion: 1 as const, workspaceId, requestId, action: 'list' as const };
 const snapshot = { schemaVersion: 1, workspaceId, requestId, revision: 1, ok: true, dots: [] };
@@ -156,4 +156,40 @@ it('validates the execution reference and merges time-ordered pages from availab
     expect(page.partial).toBe(true);
     expect(page.next).toBe('0000000000000178:' + taskId + ':0000000000000014');
     await expect(readRecentOutputs('wrong',workspaceId,requestId)).rejects.toThrow('binding_changed');
+});
+
+it('falls back through both older inspect formats only on an explicit unsupported request', async () => {
+    const binding = { workspaceId, dotId: requestId, dotSessionId: 'dot', taskId: workspaceId };
+    const unsupported = { ok: false, error: 'workspace_invalid_request' };
+    mocks.rpc.mockResolvedValueOnce(unsupported).mockResolvedValueOnce(unsupported).mockResolvedValueOnce(snapshot);
+    expect(await readCompletedWork('workspace-session', requestId, binding)).toBeNull();
+    const inspect = { ...request, action: 'inspect' as const, dotId: requestId,
+        workView: { taskId: workspaceId, deferFollowups: true as const } };
+    await readDotsWorkspace('workspace-session', inspect);
+    expect(mocks.rpc.mock.calls[2][2].workView).toEqual({ taskId: workspaceId, inbox: true });
+    mocks.rpc.mockResolvedValueOnce(unsupported).mockResolvedValueOnce(unsupported).mockResolvedValueOnce(snapshot);
+    await readDotsWorkspace('workspace-session', inspect);
+    expect(mocks.rpc.mock.calls[5][2].workView).toBeUndefined();
+    mocks.rpc.mockResolvedValueOnce({ ok: false, error: 'workspace_not_authorized' });
+    await expect(readCompletedWork('workspace-session', requestId, binding)).rejects.toThrow();
+});
+
+it('rejects mismatched work identities, original turns and unrelated followup replies', async () => {
+    const binding = { workspaceId, dotId: requestId, dotSessionId: 'dot', taskId: workspaceId };
+    const base = { ...request, ...binding, ok: true };
+    const read = () => readManualFollowups('workspace-session', requestId, binding, 'original');
+    const extra = { ...base, action: 'work-followups', turnID: 'original' };
+    mocks.rpc.mockResolvedValueOnce(extra);
+    expect(await read()).toBeNull();
+    for (const patch of [{ requestId: workspaceId }, { workspaceId: requestId }, { taskId: requestId },
+        { dotId: workspaceId }, { dotSessionId: 'other' }]) {
+        mocks.rpc.mockResolvedValueOnce({ ...base, action: 'work-detail', recordRevision: 1, task: null, ...patch });
+        await expect(readCompletedWork('workspace-session', requestId, binding)).rejects.toThrow('unconfirmed');
+        mocks.rpc.mockResolvedValueOnce({ ...extra, ...patch });
+        await expect(read()).rejects.toThrow('unconfirmed');
+    }
+    mocks.rpc.mockResolvedValueOnce({ ...extra, turnID: 'other' });
+    await expect(read()).rejects.toThrow('unconfirmed');
+    mocks.rpc.mockResolvedValueOnce({ ...extra, manualFollowups: [{ source: 'manual', inputSeq: 4, state: 'running', turnID: 'original' }] });
+    await expect(read()).rejects.toThrow('unconfirmed');
 });

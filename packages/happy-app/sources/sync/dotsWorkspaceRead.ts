@@ -1,10 +1,11 @@
 import { z } from 'zod';
 import { workspaceDiscardCreateSchema, workspaceDiscardTaskSchema } from '@slopus/happy-wire';
 import { apiSocket } from './apiSocket';
-import { outputImage, workInbox, dotSupplementReceipt, dotDispatchCatalog, dotDispatchDefaults, dotDispatchTarget, dotMachineProject, dotProjectSummary, dotProjectKey, dotProjectRevision, TestloopDotsSnapshotSchema, type DotDispatchTarget, type TestloopDotsSnapshot } from './testloopDots';
+import { workDetail, manualFollowups, outputImage, workInbox, dotSupplementReceipt, dotDispatchCatalog, dotDispatchDefaults, dotDispatchTarget, dotMachineProject, dotProjectSummary, dotProjectKey, dotProjectRevision, TestloopDotsSnapshotSchema, type DotDispatchTarget, type TestloopDotsSnapshot } from './testloopDots';
 
 export type DotWorkGroupPage = { offset: number; key: string };
 export type DotWorkViewQuery = {
+    deferFollowups?: true;
     history?: { offset: number; key?: string };
     filter?: { section: 'current' | 'attention' | 'follow'; query: string; page?: DotWorkGroupPage };
     taskId?: string;
@@ -24,6 +25,10 @@ async function requestWorkspaceRead<T>(sessionId: string, request: T, timeout = 
 export async function readDotsWorkspace(sessionId: string, request: ReadRequest): Promise<TestloopDotsSnapshot> {
     const { workView, workPage, ...binding } = request.action === 'inspect' ? request : { ...request, workView: undefined, workPage: undefined };
     let reply = await requestWorkspaceRead(sessionId, workView ? { ...binding, workView: { ...workView, inbox: true } } : request);
+    if (workView?.deferFollowups && (reply as { error?: string } | null)?.error === 'workspace_invalid_request') {
+        const { deferFollowups, ...legacy } = workView;
+        reply = await requestWorkspaceRead(sessionId, { ...binding, workView: { ...legacy, inbox: true } });
+    }
     // Older hosts reject the new inspect field. Keep the previous bounded view during a host rollback.
     if (workView && (reply as { error?: string } | null)?.error === 'workspace_invalid_request') {
         reply = await requestWorkspaceRead(sessionId, { ...binding, workPage });
@@ -318,6 +323,32 @@ const workReportReply = z.object({ schemaVersion: z.literal(1), action: z.litera
 export type DotWorkReportData = z.infer<typeof dotWorkReport>;
 export type DotWorkReportRequest = Pick<z.infer<typeof workReportReply>, 'workspaceId' | 'dotId' | 'dotSessionId' | 'taskId'>;
 export type DotWorkReportOptions = { paged?: true; charOffset?: number; maxChars?: number };
+
+const workBinding = workReportReply.omit({ report: true, action: true });
+const detailReply = workBinding.extend({ action: z.literal('work-detail'), recordRevision: z.number().int().nonnegative(), task: workDetail.nullable() });
+const followupReply = workBinding.extend({ action: z.literal('work-followups'), turnID: z.string(),
+    manualFollowups: manualFollowups.optional(), statusLabel: z.string().max(200).optional() });
+
+export async function readCompletedWork(sessionId: string, requestId: string, binding: DotWorkReportRequest) {
+    const request = { schemaVersion: 1, action: 'work-detail', requestId, ...binding };
+    const reply = await requestWorkspaceRead(sessionId, request);
+    if ((reply as { error?: string } | null)?.error === 'workspace_invalid_request') return null;
+    const data = detailReply.parse(reply);
+    if (data.requestId !== requestId || data.workspaceId !== binding.workspaceId || data.dotId !== binding.dotId
+        || data.dotSessionId !== binding.dotSessionId || data.taskId !== binding.taskId
+        || data.task && (data.task.id !== binding.taskId || data.task.status !== 'completed'))
+        throw new Error('dots_work_detail_unconfirmed');
+    return data;
+}
+
+export async function readManualFollowups(sessionId: string, requestId: string, binding: DotWorkReportRequest, turnID: string) {
+    const request = { schemaVersion: 1, action: 'work-followups', requestId, ...binding, turnID };
+    const data = followupReply.parse(await requestWorkspaceRead(sessionId, request, 15_000));
+    if (data.requestId !== requestId || data.workspaceId !== binding.workspaceId || data.dotId !== binding.dotId
+        || data.dotSessionId !== binding.dotSessionId || data.taskId !== binding.taskId || data.turnID !== turnID
+        || data.manualFollowups?.some(row => row.turnID === turnID)) throw new Error('dots_work_followups_unconfirmed');
+    return data.manualFollowups?.length ? { manualFollowups: data.manualFollowups, statusLabel: data.statusLabel } : null;
+}
 
 export async function readDotWorkReport(sessionId: string, requestId: string, binding: DotWorkReportRequest, options?: DotWorkReportOptions) {
     const reply = await requestWorkspaceRead(sessionId, {

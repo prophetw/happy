@@ -165,13 +165,14 @@ function configFor(b: HostedDotBinding) {
     if (config.directory !== b.directory || config.dotId !== b.dotId || config.sessionId !== b.sessionId) throw Error('hosted_lifecycle_binding_changed');
     return config;
 }
-function journalFor(b: HostedDotBinding, config: HostedDotConfig | null, full = false) {
+const journalGroups = { full: undefined, status: ['inputs', 'controls'], receipts: ['inputs'], epoch: [] } as const;
+function journalFor(b: HostedDotBinding, config: HostedDotConfig | null, view: keyof typeof journalGroups = 'status') {
     const file = join(b.directory, 'state.json');
-    const stored = readHostedStorage(file, full ? undefined : ['inputs', 'controls']);
+    const stored = readHostedStorage(file, journalGroups[view]);
     if (!stored) return null;
     if (!config) throw Error('hosted_lifecycle_binding_missing');
     const state = HostedDotJournal.parse(stored);
-    if (!full) state.inputs = stored.inputs; // preserve absent consumer fields; validation above is still mandatory
+    if (view === 'status') state.inputs = stored.inputs; // preserve absent consumer fields; validation above is still mandatory
     if (state.binding !== hash(config)) {
         const { effort, ...legacy } = config;
         if (state.binding !== hash(legacy)) throw Error('hosted_lifecycle_binding_changed');
@@ -201,18 +202,23 @@ export function statusHostedDot(raw: HostedDotBinding) {
 }
 /** A persisted queued row prevents republication. Native acceptance alone
  * supplies the delivery timestamp. Return no input text or runner metadata. */
-export function readHostedDotEventReceipt(raw: HostedDotBinding & { epoch: number; eventId: string }) {
-    const b = binding({ directory: raw.directory, dotId: raw.dotId, sessionId: raw.sessionId });
-    const { epoch, eventId } = z.object({ epoch: integer, eventId: z.string().regex(/^task-[a-f0-9]{64}$/) }).parse(raw);
-    const config = configFor(b);
-    if (!config) return;
-    const state = journalFor(b, config);
-    if (state && epoch > state.epoch) return;
-    const live = state?.epoch === epoch && state.inputs.find(input =>
-        input.epoch === epoch && input.origin === 'task-result' && input.id === eventId);
-    const row = live || (present(join(b.directory, 'state-history.sqlite')) && hostedHistoryEvent(b.directory, epoch, eventId));
-    if (!row) return;
-    return { status: row.status, ...(row.acceptedAt ? { acceptedAt: row.acceptedAt } : {}) };
+export function createHostedDotEventReceiptReader(raw: HostedDotBinding) {
+    const b = binding(raw), config = configFor(b);
+    // One validated projection per synchronous view. Never retain it between RPCs.
+    const state = config && journalFor(b, config, 'receipts');
+    return (request: { epoch: number; eventId: string }) => {
+        const { epoch, eventId } = z.object({ epoch: integer, eventId: z.string().regex(/^task-[a-f0-9]{64}$/) }).parse(request);
+        if (!config || state && epoch > state.epoch) return;
+        const live = state?.epoch === epoch && state.inputs.find(input =>
+            input.epoch === epoch && input.origin === 'task-result' && input.id === eventId);
+        const row = live || (present(join(b.directory, 'state-history.sqlite')) && hostedHistoryEvent(b.directory, epoch, eventId));
+        if (!row) return;
+        return { status: row.status, ...(row.acceptedAt ? { acceptedAt: row.acceptedAt } : {}) };
+    };
+}
+
+export function readHostedDotEventReceipt({ directory, dotId, sessionId, ...key }: HostedDotBinding & { epoch: number; eventId: string }) {
+    return createHostedDotEventReceiptReader({ directory, dotId, sessionId })(key);
 }
 
 /** An archived event proves exact identity and prior native acceptance.
@@ -264,7 +270,7 @@ function recoverLocked(b: HostedDotBinding) {
     if (status.running) return { recovered: false, reason: 'running' };
     const release = lock(join(b.directory, 'runtime.lock'), 0);
     try {
-        const config = configFor(b), state = journalFor(b, config, true);
+        const config = configFor(b), state = journalFor(b, config, 'full');
         if (!state || state.status !== 'blocked' || state.bootstrap?.stage === 'injecting'
             || state.inputs.some(row => uncertain.has(row.status))) return { recovered: false, reason: 'not_safe' };
         if (recoverable.has(state.error ?? '')) return beginRecovery(b, state);
@@ -309,7 +315,7 @@ export async function reconcileHostedDotRelaySequence(raw: HostedDotBinding & { 
             try {
                 const loadedConfig = configFor(b);
                 const stored = readHostedStorage(journalPath);
-                const parsedState = journalFor(b, loadedConfig, true);
+                const parsedState = journalFor(b, loadedConfig, 'full');
                 if (!loadedConfig || !stored || !parsedState) throw Error('hosted_lifecycle_journal_missing');
                 if (parsedState.status !== 'blocked' || parsedState.error !== 'hosted_relay_sequence_regressed') {
                     return { outcome: 'not_needed' as const, afterSeq: parsedState.afterSeq, status: parsedState.status };
@@ -618,7 +624,7 @@ export async function stopHostedDot(raw: HostedDotBinding & { requestId: string;
                 const runtimeRelease = lock(join(b.directory, 'runtime.lock'), 0);
                 try {
                     if (status.userStop === 'stopped' && action === 'stop') return;
-                    const state = journalFor(b, configFor(b), true);
+                    const state = journalFor(b, configFor(b), 'full');
                     if (!state && action === 'stop' && !status.userStop) {
                         // No producer ever needs to consume a stop for an absent journal.
                         // Only this exact request (checked above) may remove its pending stop.
@@ -750,7 +756,7 @@ export function readHostedDotJournal(raw: HostedDotBinding) {
     return { version: 1 as const, dotId: b.dotId, sessionId: b.sessionId, epoch: state.epoch, status: state.status, inputs: state.inputs };
 }
 export function readHostedDotEpoch(raw: HostedDotBinding) {
-    const b = binding(raw), state = journalFor(b, configFor(b));
+    const b = binding(raw), state = journalFor(b, configFor(b), 'epoch');
     if (!state) throw Error('hosted_lifecycle_journal_missing');
     return { version: 1 as const, dotId: b.dotId, sessionId: b.sessionId, epoch: state.epoch };
 }

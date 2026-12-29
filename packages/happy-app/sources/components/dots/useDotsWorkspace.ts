@@ -6,7 +6,7 @@ import { useSessionVisibility } from '@/hooks/useSessionVisibility';
 import { storage, useAppIsActive, useRealtimeStatus, useSessionMessages, useSocketStatus } from '@/sync/storage';
 import { sync } from '@/sync/sync';
 import { sessionArchiveTestloopDot, sessionUpdateDotIdentity } from '@/sync/ops';
-import { readDotDispatchConfig, readDotDispatchOptions, readDotsWorkspace, readDotProjectOptions, resolveDotProject,
+import { readCompletedWork, readManualFollowups, readDotDispatchConfig, readDotDispatchOptions, readDotsWorkspace, readDotProjectOptions, resolveDotProject,
     type DotWorkGroupPage, type DotWorkViewQuery, type ReadDotDispatchConfig, type ReadDotDispatchOptions, type ReadDotProjectOptions, type ResolveDotProject } from '@/sync/dotsWorkspaceRead';
 import { discardDotsWorkspaceCommand, isPreEnqueueDotsRejection, isTerminalDotsWorkspaceResult, loadAbandonedDotsCommandIds,
     loadDotsWorkspaceCommandStates, loadReconciledDotArchives, readDotsWorkspaceCommandReceipt, requestDotsWorkspaceCommand, requestDotWorkAction,
@@ -14,7 +14,7 @@ import { discardDotsWorkspaceCommand, isPreEnqueueDotsRejection, isTerminalDotsW
     type DotsWorkspaceCommandState, type DotWorkAction, type ReconciledDotArchive } from '@/sync/dotsWorkspaceCommand';
 import { getServerUrl } from '@/sync/serverConfig';
 import { dotProjectError, dotsWorkspaceCommandTarget, formatDotCloneWarning, retiredDotSessionIds, projectTestloopDotsMessages, readTestloopDotsMetadata,
-    isOlderDotsWorkspaceSnapshot, mergeDotsWorkspaceRead, mergeDotsWorkspaceReceipt, needsWorkRefresh, type TestloopDotsSnapshot, type DotsWorkspaceCommand } from '@/sync/testloopDots';
+    isOlderDotsWorkspaceSnapshot, mergeDotsWorkspaceRead, mergeDotsWorkspaceReceipt, needsWorkRefresh, type TestloopDotsSnapshot, type TestloopDotWork, type DotsWorkspaceCommand } from '@/sync/testloopDots';
 
 export type PendingReceiptStatus = 'pending' | 'queued' | 'processing' | 'unknown' | 'unconfirmed';
 export type DotArchiveIssueReason = 'binding_mismatch' | 'unauthorized' | 'unloaded' | 'network_error' | 'archive_failed';
@@ -119,6 +119,12 @@ function mergeWorkGroupPage(snapshot: TestloopDotsSnapshot, previous: TestloopDo
     } } };
 }
 
+function withSelection(snapshot: TestloopDotsSnapshot, selectedTask?: TestloopDotWork): TestloopDotsSnapshot {
+    const view = snapshot.workbench, detail = view?.detail;
+    if (!view || !detail) return snapshot;
+    return { ...snapshot, workbench: { ...view, detail: { ...detail, selectedTask } } };
+}
+
 // The host previews two rows per group. Fill visible groups from its bounded first
 // page without replacing the home view, selection or archive proofs.
 async function fillWorkPreview(sessionId: string, snapshot: TestloopDotsSnapshot, prior?: TestloopDotsSnapshot) {
@@ -169,7 +175,7 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
     const journalRead = React.useRef(0);
     const [live, setLive] = React.useState<{ key: string; snapshot: TestloopDotsSnapshot } | null>(null);
     const workOffsets = React.useMemo(() => ({ activeOffset: 0, historyOffset: 0 }), [readKey]);
-    const workRequest = React.useMemo<{ query: DotWorkViewQuery; snapshot?: TestloopDotsSnapshot }>(() => ({ query: {} }), [readKey]);
+    const workRequest = React.useMemo<{ query: DotWorkViewQuery; snapshot?: TestloopDotsSnapshot; detailRevision?: number }>(() => ({ query: {} }), [readKey]);
     const raw = React.useMemo(() => {
         const read = mergeDotsWorkspaceRead(history, live?.key === readKey ? live.snapshot : readResults.get(readKey));
         return states.reduce((projection, { command, result }) => {
@@ -274,10 +280,10 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
     workVisibleRef.current = workVisible;
     const readGeneration = React.useRef(0);
     useSessionVisibility(sessionId, active && ready, Boolean(detailDotId), realtime);
-    const refreshDirectory = React.useCallback((options: { append?: DotWorkGroupPage; keepExpanded?: boolean; poll?: boolean } = {}): Promise<void> => {
+    const refreshDirectory = React.useCallback((options: { append?: DotWorkGroupPage; keepExpanded?: boolean; poll?: boolean; select?: boolean } = {}): Promise<void> => {
         if (!validBinding() || !active) return Promise.resolve();
         const epoch = generation.current;
-        if (inFlightRead.current?.epoch === epoch) return inFlightRead.current.promise;
+        if (!options.select && inFlightRead.current?.epoch === epoch) return inFlightRead.current.promise;
         const version = ++readGeneration.current;
         const current = () => mounted.current && generation.current === epoch && version === readGeneration.current && validBinding();
         const query = workRequest.query;
@@ -285,7 +291,7 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
         const workView = options.append && query.filter ? { ...query, filter: { ...query.filter, page: options.append } } : query;
         if (!options.poll) setRefreshing(true);
         // A visible work item needs one inspect, not a scan of every archived session.
-        const archiveSessionIds = options.poll ? [] : Object.values(storage.getState().sessions).flatMap(session => {
+        const archiveSessionIds = options.poll || options.select ? [] : Object.values(storage.getState().sessions).flatMap(session => {
             const binding = readTestloopDotsMetadata(session.metadata);
             return binding?.kind === 'dot' && binding.workspaceId === workspaceId && binding.workspaceSessionId === sessionId
                 && !(session.active === false && session.metadata?.lifecycleState === 'archived') ? [session.id] : [];
@@ -293,22 +299,44 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
         const batches = archiveSessionIds.length ? Array.from({ length: Math.ceil(archiveSessionIds.length / 50) },
             (_, index) => archiveSessionIds.slice(index * 50, index * 50 + 50)) : [[]];
         const promise = (async () => {
+            const detail = prior?.workbench?.detail;
+            const dot = prior?.dots.find(row => row.id === detailDotId);
+            const row = detail?.tasks.find(item => item.id === query.taskId);
+            if (options.select && query.taskId && prior?.workDetailRead && dot && detail?.dotId === dot.id
+                && row?.inbox && !row.inbox.message && row.status === 'completed' && !row.continuation) {
+                const reply = await readCompletedWork(sessionId, randomUUID(), {
+                    workspaceId, dotId: dot.id, dotSessionId: dot.sessionId, taskId: query.taskId,
+                });
+                if (!current()) return;
+                const projected = latestProjection.current.snapshot;
+                if (reply?.task && reply.recordRevision >= (prior.workbench?.recordRevision ?? 0)
+                    && (!projected?.ok || !isOlderDotsWorkspaceSnapshot(prior, projected))) {
+                    // The list keeps its own revision. A detail read never certifies unrelated rows.
+                    const snapshot = withSelection(prior, reply.task);
+                    workRequest.detailRevision = reply.recordRevision;
+                    workRequest.snapshot = snapshot;
+                    setReadError(null);
+                    setLive({ key: readKey, snapshot });
+                    return;
+                }
+            }
             const deletions = new Map<string, Deletion>();
             for (const batch of batches) {
                 const request = { schemaVersion: 1 as const, workspaceId, requestId: randomUUID(),
                     ...(detailDotId ? { action: 'inspect' as const, dotId: detailDotId } : { action: 'list' as const }),
-                    ...(detailDotId ? { workView } : {}),
+                    ...(detailDotId ? { workView: prior?.workDetailRead && query.taskId ? { ...workView, deferFollowups: true as const } : workView } : {}),
                     ...(detailDotId && (workOffsets.activeOffset || workOffsets.historyOffset) ? { workPage: { ...workOffsets } } : {}),
                     ...(batch.length ? { archiveSessionIds: batch } : {}) };
                 // Only repeat the read-only RPC, never a task/command or its write.
                 const received = await readDotsWorkspace(sessionId, request).catch(error => {
-                    if (!current() || !(error instanceof Error) || error.message !== 'dots_read_timeout') throw error;
+                    if (query.taskId || !current() || !(error instanceof Error) || error.message !== 'dots_read_timeout') throw error;
                     return readDotsWorkspace(sessionId, { ...request, requestId: randomUUID() });
                 });
                 if (!current()) return;
                 const latest = workRequest.snapshot ?? prior;
                 const projected = latestProjection.current.snapshot;
-                if ((latest && isOlderDotsWorkspaceSnapshot(received, latest))
+                if ((received.workbench?.recordRevision ?? Infinity) < (workRequest.detailRevision ?? 0)
+                    || (latest && isOlderDotsWorkspaceSnapshot(received, latest))
                     || (projected?.ok && isOlderDotsWorkspaceSnapshot(received, projected))) {
                     if (detailDotId) setReadError('收到较早的工作台快照，已保留上次读取的内容。');
                     continue;
@@ -318,11 +346,27 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
                 let snapshot = mergeWorkGroupPage(
                     { ...received, ...(deletions.size ? { deletedDots: [...deletions.values()] } : {}) },
                     prior, Boolean(options.keepExpanded));
+                // Publish the selected body even if either of the preview pages stalls.
+                if (query.taskId && snapshot.workbench?.detail?.selectedTask) {
+                    const selected = snapshot.workbench.detail.selectedTask;
+                    const previous = latest?.workbench?.detail?.selectedTask;
+                    if (previous?.id === selected.id && previous.turnID === selected.turnID
+                        && previous.executionSessionId === selected.executionSessionId && previous.status === selected.status
+                        && previous.manualFollowups?.length && !selected.manualFollowups?.length) {
+                        snapshot = withSelection(snapshot, { ...selected, manualFollowups: previous.manualFollowups, statusLabel: previous.statusLabel });
+                    }
+                    workRequest.snapshot = snapshot;
+                    setReadError(null);
+                    setLive({ key: readKey, snapshot });
+                }
                 let previewError = false;
                 if (workVisibleRef.current && batch === batches.at(-1)) {
+                    const initial = snapshot;
                     try { snapshot = await fillWorkPreview(sessionId, snapshot, prior); }
                     catch { previewError = true; }
                     if (!current()) return;
+                    if (query.taskId && workRequest.snapshot !== initial && workRequest.snapshot?.workbench?.detail?.selectedTask?.id === query.taskId)
+                        snapshot = withSelection(snapshot, workRequest.snapshot.workbench.detail.selectedTask);
                 }
                 if (snapshot.workbench?.detail?.workPage) {
                     const { activeOffset, historyOffset } = snapshot.workbench.detail.workPage;
@@ -581,17 +625,33 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
         workOffsets[section === 'active' ? 'activeOffset' : 'historyOffset'] = offset;
         await refreshDirectory();
     };
-    const updateWorkQuery = async (patch: Partial<DotWorkViewQuery>, read = true) => {
+    const loadWorkView = async (query: Pick<DotWorkViewQuery, 'history' | 'filter'>) => {
         if (!ready || !active || !validBinding()) return;
         const epoch = generation.current;
-        workRequest.query = { ...workRequest.query, ...patch };
-        if (read) await inFlightRead.current?.promise;
+        workRequest.query = { ...workRequest.query, history: query.history, filter: query.filter };
+        await inFlightRead.current?.promise;
         if (!mounted.current || epoch !== generation.current || !validBinding()) return;
-        if (read) await refreshDirectory({ keepExpanded: Boolean(patch.taskId) });
+        await refreshDirectory();
     };
-    const loadWorkView = (query: Pick<DotWorkViewQuery, 'history' | 'filter'>) =>
-        updateWorkQuery({ history: query.history, filter: query.filter });
-    const selectWorkTask = (taskId?: string) => updateWorkQuery({ taskId }, Boolean(taskId));
+    const selectWorkTask = (taskId?: string) => {
+        if (!ready || !active || !validBinding()) return Promise.resolve();
+        const previous = workRequest.query.taskId;
+        if (previous === taskId && inFlightRead.current) return inFlightRead.current.promise;
+        workRequest.query = { ...workRequest.query, taskId };
+        if (previous !== taskId) {
+            workRequest.detailRevision = undefined;
+            const prior = workRequest.snapshot;
+            if (prior?.workbench?.detail?.selectedTask) {
+                workRequest.snapshot = withSelection(prior);
+                setLive({ key: readKey, snapshot: workRequest.snapshot });
+            }
+        }
+        if (taskId) return refreshDirectory({ keepExpanded: true, select: true });
+        ++readGeneration.current;
+        inFlightRead.current = null;
+        setRefreshing(false);
+        return Promise.resolve();
+    };
     const loadMoreWork = () => {
         const filter = workRequest.snapshot?.workbench?.detail?.workView?.filter;
         const query = workRequest.query.filter, page = filter?.page;
@@ -601,11 +661,34 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
     const workDetail = detailDotId ? raw.details[detailDotId]?.data : undefined;
     const waitingForWorkCancel = workDetail?.selectedTask?.cancelPending || workDetail?.tasks.some(task => task.cancelPending);
     const selected = workDetail?.selectedTask;
+    const selectedId = selected?.id, turnID = selected?.turnID;
+    const dotSessionId = raw.snapshot?.dots.find(dot => dot.id === detailDotId)?.sessionId;
+    const discover = ready && active && raw.snapshot?.workDetailRead && selected?.status === 'completed'
+        && !selected.manualFollowups?.length && Boolean(selected.executionSessionId);
+    React.useEffect(() => {
+        if (!discover || !selectedId || !turnID || !detailDotId || !dotSessionId || workRequest.query.taskId !== selectedId) return;
+        const epoch = generation.current;
+        let cancelled = false;
+        // Give a quick switch or close a chance to cancel the optional historical lookup.
+        const timer = setTimeout(() => {
+            void readManualFollowups(sessionId, randomUUID(), { workspaceId, dotId: detailDotId, dotSessionId, taskId: selectedId }, turnID)
+                .then(extra => {
+                    const prior = workRequest.snapshot, task = prior?.workbench?.detail?.selectedTask;
+                    if (!extra || cancelled || generation.current !== epoch || !validBinding() || !prior
+                        || workRequest.query.taskId !== selectedId || task?.id !== selectedId || task.turnID !== turnID
+                        || task.status !== 'completed' || task.manualFollowups?.length) return;
+                    const snapshot = withSelection(prior, { ...task, ...extra });
+                    workRequest.snapshot = snapshot;
+                    setLive({ key: readKey, snapshot });
+                }).catch(() => { /* Keep the verified original. Reopening the item retries discovery. */ });
+        }, 250);
+        return () => { cancelled = true; clearTimeout(timer); };
+    }, [discover, selectedId, turnID, detailDotId, dotSessionId, sessionId, workspaceId, workRequest, readKey, validBinding]);
     // The process can exit while a permission prompt or stop reconciliation is open.
     const waitingOnExecutor = selected?.executionSessionId && !selected.dismissedAt
         && (selected.status === 'awaiting_user' || selected.reason === 'hosted_task_stopped_without_result');
     const pollWork = waitingForWorkCancel || (workVisible && (waitingOnExecutor || selected && needsWorkRefresh(selected)
-        || workDetail?.tasks.some(needsWorkRefresh)));
+        || !selected && workDetail?.tasks.some(needsWorkRefresh)));
     const asOf = detailDotId && raw.details[detailDotId]?.asOf;
     const staleWork = Boolean(pollWork && asOf && Date.now() - Date.parse(asOf) > 30_000);
     useFocusEffect(React.useCallback(() => {

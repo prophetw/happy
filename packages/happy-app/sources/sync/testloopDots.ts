@@ -329,7 +329,12 @@ export const outputImage = z.object({
 }).refine(image => image.seq > image.sentSeq);
 export type OutputImage = z.infer<typeof outputImage>;
 
-const workDetail = workSummary.extend({
+export const manualFollowups = z.array(z.object({
+    source: z.literal('manual'), turnID: dispatchTargetID, inputSeq: z.number().int().positive(),
+    state: z.enum(['running', 'completed', 'partial', 'failed', 'cancelled']),
+    result: z.string().max(4000).optional(), truncated: z.boolean().optional(),
+})).max(8);
+export const workDetail = workSummary.extend({
     outputImages: z.array(outputImage).optional(),
     inbox: workInbox.optional(), previousId: uuid.optional(),
     resultPreview: z.string().max(72).optional(), originalTitle: z.string().max(200).optional(),
@@ -351,11 +356,7 @@ const workDetail = workSummary.extend({
     retryable: z.boolean().optional(), retryAt: z.string().optional(),
     failureActions: z.array(z.string().max(40)).max(8).optional(),
     autoContinueEnabled: z.boolean().optional(), autoContinueNextAt: z.string().optional(), autoContinueAttempts: z.number().int().nonnegative().optional(),
-    manualFollowups: z.array(z.object({
-        source: z.literal('manual'), turnID: dispatchTargetID, inputSeq: z.number().int().positive(),
-        state: z.enum(['running', 'completed', 'partial', 'failed', 'cancelled']),
-        result: z.string().max(4000).optional(), truncated: z.boolean().optional(),
-    })).max(8).optional(),
+    manualFollowups: manualFollowups.optional(),
     manualTurn: z.object({
         turnID: dispatchTargetID,
         seq: z.number().int().positive(),
@@ -420,6 +421,7 @@ const workbench = z.object({ schemaVersion: z.literal(1), revision: z.number().i
         tasks: z.array(workSummary).max(5), error: z.string().max(200).optional() })).max(50), detail: dotDetail.optional() });
 
 export const TestloopDotsSnapshotSchema = z.object({
+    workDetailRead: z.literal(1).optional(),
     schemaVersion: z.literal(1), workspaceId: uuid, revision: z.number().int().nonnegative(), requestId: uuid,
     ok: z.boolean(), error: z.string().max(1000).optional(), instructionEditor: z.literal(true).optional(),
     workerInstructionEditor: z.literal(true).optional(),

@@ -14,7 +14,7 @@ const clearRequest = { schemaVersion: 1 as const, requestId: clearId, action: 'c
 const deleteRequest = { schemaVersion: 1 as const, requestId: deleteId, action: 'delete' as const, dotId };
 const mocks = vi.hoisted(() => ({
     messages: [] as any[], values: [] as any[], sendMessage: vi.fn(), ensureSessionReady: vi.fn(),
-    archive: vi.fn(), updateIdentity: vi.fn(), read: vi.fn(), loaded: false, token: 'token',
+    archive: vi.fn(), updateIdentity: vi.fn(), read: vi.fn(), completed: vi.fn(), followups: vi.fn(), loaded: false, token: 'token',
     rpc: vi.fn(), valuesOnDisk: new Map<string, string>(), encryptions: new Map<string, any>(), failStorage: false,
     extraSessions: {} as Record<string, any>,
     inspectSessionById: undefined as ((id: string) => Promise<any>) | undefined,
@@ -65,7 +65,7 @@ vi.mock('@/sync/sync', () => ({ sync: {
 } }));
 vi.mock('@/sync/ops', () => ({ sessionArchiveTestloopDot: mocks.archive, sessionUpdateDotIdentity: mocks.updateIdentity }));
 
-vi.mock('@/sync/dotsWorkspaceRead', () => ({ readDotsWorkspace: mocks.read }));
+vi.mock('@/sync/dotsWorkspaceRead', () => ({ readDotsWorkspace: mocks.read, readCompletedWork: mocks.completed, readManualFollowups: mocks.followups }));
 
 import { useDotsWorkspace } from './useDotsWorkspace';
 
@@ -874,5 +874,57 @@ it('fills bounded home previews only while visible and never mixes a reordered p
     revision++;
     await act(async () => mocks.values[0].refresh());
     expect(detail().tasks).toEqual(rows.slice(0, 2));
+    await act(async () => renderer.unmount());
+});
+
+it('opens the selected body ahead of a stalled preview, ignores older choices and clears it on close', async () => {
+    mocks.detail = mocks.workVisible = true;
+    const rows = [clearId, deleteId].map(id => ({ id, inbox: { state: 'open' }, status: 'completed', workSection: 'follow' }));
+    const home = { schemaVersion: 1, workspaceId, revision: 1, workDetailRead: 1, requestId: listId, ok: true, dots: [dot],
+        workbench: { revision: 1, recordRevision: 1, asOf: new Date().toISOString(), dots: [],
+            detail: { dotId, tasks: rows, workView: { followTotal: 2 } } } };
+    mocks.read.mockResolvedValue(home);
+    const renderer = await render();
+    const selected = () => mocks.values[0].projection.details[dotId].data.selectedTask;
+    const select = (id?: string) => mocks.values[0].selectWorkTask(id);
+    let finishRefresh!: (value: unknown) => void, finishFirst!: (value: unknown) => void;
+    mocks.read.mockImplementationOnce(() => new Promise(resolve => { finishRefresh = resolve; }));
+    mocks.completed.mockReset().mockImplementationOnce(() => new Promise(resolve => { finishFirst = resolve; }))
+        .mockResolvedValue({ recordRevision: 2, task: { ...rows[1], instruction: 'second' } });
+    try {
+        await act(async () => { void mocks.values[0].refresh(); });
+        await act(async () => { void select(clearId); });
+        await act(async () => { await select(deleteId); });
+        expect(selected().instruction).toBe('second');
+        await act(async () => { finishRefresh(home); finishFirst({ recordRevision: 3, task: rows[0] }); });
+        expect(selected().id).toBe(deleteId);
+        await act(async () => { await select(); });
+        expect(selected()).toBeUndefined();
+        mocks.completed.mockRejectedValueOnce(new Error('dots_read_timeout'));
+        await act(async () => { await select(deleteId); });
+        expect(selected()).toBeUndefined();
+        expect(mocks.completed).toHaveBeenCalledTimes(3);
+        expect(mocks.values[0].error).toContain('暂时无法刷新');
+        await act(async () => { await select(deleteId); });
+        expect(selected().instruction).toBe('second');
+    } finally { await act(async () => renderer.unmount()); }
+});
+
+it('renders a legacy selection before preview pages finish and never revives a closed sheet', async () => {
+    mocks.detail = mocks.workVisible = true;
+    const rows = [clearId, deleteId].map(id => ({ id, workSection: 'follow', status: 'completed' }));
+    const snapshot = (selectedTask?: unknown) => ({ schemaVersion: 1, workspaceId, revision: 1, requestId: listId, ok: true, dots: [dot],
+        workbench: { revision: 1, asOf: new Date().toISOString(), dots: [], detail: { dotId, tasks: rows,
+            selectedTask, workView: { followTotal: selectedTask ? 3 : 2 } } } });
+    mocks.read.mockResolvedValue(snapshot());
+    const renderer = await render();
+    const detail = () => mocks.values[0].projection.details[dotId].data;
+    let finish!: (value: unknown) => void;
+    mocks.read.mockResolvedValueOnce(snapshot({ ...rows[0], instruction: 'fresh' }))
+        .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    await act(async () => { void mocks.values[0].selectWorkTask(clearId); });
+    expect(detail().selectedTask.instruction).toBe('fresh');
+    await act(async () => { await mocks.values[0].selectWorkTask(); finish(snapshot()); });
+    expect(detail().selectedTask).toBeUndefined();
     await act(async () => renderer.unmount());
 });
