@@ -9,7 +9,7 @@ type Card = Awaited<ReturnType<typeof readReportCards>>[number];
 export type InboxWork = Pick<Card, 'id' | 'title' | 'inbox'> & { projectID: string | null };
 export const disposition = { open: '待继续', handled: '已处理', parked: '已搁置', linked: '已接续' };
 export function workLabel(value: string) {
-    return value.replace(/(?:sha256:)?[a-f0-9]{32,}|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}/ig, '').trim();
+    return value.replace(/\bdir_[a-z0-9_-]*|(?:sha256:)?[a-f0-9]{32,}|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}/ig, '').replace(/[\s·]+$/, '').trim();
 }
 export const DotInboxContext = React.createContext<{
     scope: Parameters<typeof readReportCards>[0];

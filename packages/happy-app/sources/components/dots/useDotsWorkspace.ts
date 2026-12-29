@@ -119,6 +119,31 @@ function mergeWorkGroupPage(snapshot: TestloopDotsSnapshot, previous: TestloopDo
     } } };
 }
 
+// The host previews two rows per group. Fill visible groups from its bounded first
+// page without replacing the home view, selection or archive proofs.
+async function fillWorkPreview(sessionId: string, snapshot: TestloopDotsSnapshot, prior?: TestloopDotsSnapshot) {
+    const view = snapshot.workbench, detail = view?.detail, work = detail?.workView;
+    if (!view || !detail || !work || work.history || work.filter) return snapshot;
+    const previous = prior?.workbench;
+    const extra = await Promise.all((['follow', 'current'] as const).map(async section => {
+        const total = (section === 'follow' ? work.followTotal : work.currentTotal) ?? 0;
+        const head = detail.tasks.filter(row => row.workSection === section);
+        if (head.length >= total) return [];
+        const cached = previous?.recordRevision != null && previous.recordRevision === view.recordRevision
+            && previous.detail?.dotId === detail.dotId && !previous.detail.workView?.filter
+            ? previous.detail.tasks.filter(row => row.workSection === section) : [];
+        if (cached.length > head.length) return cached.slice(head.length);
+        const page = await readDotsWorkspace(sessionId, { schemaVersion: 1, action: 'inspect', workspaceId: snapshot.workspaceId,
+            dotId: detail.dotId, requestId: randomUUID(), workView: { filter: { section, query: '' } } });
+        const group = page.workbench?.detail, filter = group?.workView?.filter;
+        if (!group || filter?.section !== section || filter.query || filter.total !== total
+            || isOlderDotsWorkspaceSnapshot(page, snapshot) || !head.every((row, i) => group.tasks[i]?.id === row.id)
+            || group.tasks.some(row => row.workSection !== section)) return [];
+        return group.tasks.slice(head.length, section === 'follow' ? 10 : 5);
+    }));
+    return { ...snapshot, workbench: { ...view, detail: { ...detail, tasks: [...detail.tasks, ...extra.flat()] } } };
+}
+
 /** The UI reads encrypted host receipts; sending a message is never a business success receipt. */
 export function useDotsWorkspace(sessionId: string, workspaceId: string, active: boolean, detailDotId?: string, workVisible = false) {
     const auth = useAuth();
@@ -245,6 +270,8 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
     const realtime = useRealtimeStatus();
     const { status: socketStatus } = useSocketStatus();
     const foreground = useAppIsActive();
+    const workVisibleRef = React.useRef(workVisible);
+    workVisibleRef.current = workVisible;
     const readGeneration = React.useRef(0);
     useSessionVisibility(sessionId, active && ready, Boolean(detailDotId), realtime);
     const refreshDirectory = React.useCallback((options: { append?: DotWorkGroupPage; keepExpanded?: boolean; poll?: boolean } = {}): Promise<void> => {
@@ -288,9 +315,15 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
                 }
                 for (const deletion of received.deletedDots ?? []) deletions.set(deletion.requestId, deletion);
                 // Each network page is bounded to 50 proofs; the local view combines verified pages.
-                const snapshot = mergeWorkGroupPage(
+                let snapshot = mergeWorkGroupPage(
                     { ...received, ...(deletions.size ? { deletedDots: [...deletions.values()] } : {}) },
                     prior, Boolean(options.keepExpanded));
+                let previewError = false;
+                if (workVisibleRef.current && batch === batches.at(-1)) {
+                    try { snapshot = await fillWorkPreview(sessionId, snapshot, prior); }
+                    catch { previewError = true; }
+                    if (!current()) return;
+                }
                 if (snapshot.workbench?.detail?.workPage) {
                     const { activeOffset, historyOffset } = snapshot.workbench.detail.workPage;
                     Object.assign(workOffsets, { activeOffset, historyOffset });
@@ -304,7 +337,7 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
                     if (readResults.size > 16) readResults.delete(readResults.keys().next().value!);
                 }
                 workRequest.snapshot = snapshot;
-                setReadError(null);
+                setReadError(previewError ? '部分工作项未加载，请刷新或查看全部。' : null);
                 setLive({ key: readKey, snapshot });
             }
         })().catch(() => {

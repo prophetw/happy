@@ -1841,3 +1841,37 @@ it.each(['web', 'ios', 'android'])('switches menus on %s while keeping work and 
     expect(mocks.submit).not.toHaveBeenCalled();
     await act(async () => renderer.unmount());
 });
+
+it('keeps blocked deliveries actionable, hides internal identifiers and limits pinned messages to valid menu actions', async () => {
+    const dotId = '22222222-2222-4222-8222-222222222222';
+    const tasks = Array.from({ length: 7 }, (_, index) => ({
+        id: String(index), title: '验收工作' + index, status: 'completed', workSection: 'follow',
+        projectID: 'dir_' + 'a'.repeat(64),
+        execution: index === 0 ? { mode: 'worktree', deliveryBlocker: 'merge_conflict' } : undefined,
+        inbox: { state: 'open', version: String(index), message: index === 1 ? { id: 'original' } : undefined },
+    }));
+    mocks.data = { ready: true, projection: {
+        snapshot: { dots: [{ id: dotId, sessionId: 'dot-session' }] },
+        details: { [dotId]: { data: { dotId, tasks, workView: { followTotal: 7, currentTotal: 0, attentionTotal: 0 } } } },
+    } };
+    let renderer!: ReturnType<typeof create>;
+    await act(async () => { renderer = create(React.createElement(DotSessionContent, {
+        session: { id: 'dot-session', presence: 'online' }, active: true,
+        metadata: { schemaVersion: 1, kind: 'dot', workspaceId: '11111111-1111-4111-8111-111111111111', workspaceSessionId: 'workspace', dotId },
+        children: () => null,
+    })); });
+    await pressControl(renderer, '工作');
+    const text = () => JSON.stringify(renderer.root.findAllByType('Text').map((node: any) => node.props.children));
+    expect(text()).toContain('交付需处理');
+    expect(text()).not.toMatch(/dir_|已回报|验收工作6|推进中/);
+    const expand = renderer.root.findAllByType('Pressable').find((node: any) => node.props.accessibilityState?.expanded === false
+        && !node.props.accessibilityLabel);
+    await act(async () => expand.props.onPress());
+    expect(text()).toContain('验收工作6');
+    await pressControl(renderer, '更多操作：验收工作1');
+    expect(text()).toContain('标记已处理');
+    expect(text()).not.toMatch(/打开执行会话|查看回报/);
+    await pressControl(renderer, '查看原文');
+    expect(mocks.push).toHaveBeenCalledWith(expect.objectContaining({ params: { id: 'dot-session', messageId: 'original' } }));
+    await act(async () => renderer.unmount());
+});

@@ -847,3 +847,32 @@ it('exposes clone notice, mapped warnings, and clonedDotId on applied clone rece
     expect(mocks.values[0].clonedDotId).toBeNull();
     await act(async () => renderer.unmount());
 });
+
+it('fills bounded home previews only while visible and never mixes a reordered page into the preview', async () => {
+    mocks.detail = true;
+    const rows = [clearId, deleteId, listId].map(id => ({ id, workSection: 'follow', status: 'completed' }));
+    let revision = 1;
+    mocks.read.mockImplementation(async (_session, request) => {
+        const filter = request.workView?.filter;
+        return { schemaVersion: 1, workspaceId, revision, requestId: listId, ok: true, dots: [dot],
+            workbench: { revision, recordRevision: revision, asOf: new Date().toISOString(), dots: [],
+                detail: { dotId, tasks: filter ? (revision === 1 ? rows : rows.slice().reverse()) : rows.slice(0, 2),
+                    workView: { followTotal: 3, currentTotal: 0, attentionTotal: 0, historyTotal: 0,
+                        filter: filter && { ...filter, total: 3 } } } } };
+    });
+    const renderer = await render();
+    const detail = () => mocks.values[0].projection.details[dotId].data;
+    expect(mocks.read).toHaveBeenCalledTimes(1);
+    mocks.workVisible = true;
+    await update(renderer);
+    await act(async () => mocks.values[0].refresh());
+    expect(detail().tasks).toEqual(rows);
+    expect(detail().workView.filter).toBeUndefined();
+    expect(mocks.read.mock.calls.at(-1)![1].workView.filter).toEqual({ section: 'follow', query: '' });
+    await act(async () => mocks.values[0].refresh());
+    expect(mocks.read).toHaveBeenCalledTimes(4);
+    revision++;
+    await act(async () => mocks.values[0].refresh());
+    expect(detail().tasks).toEqual(rows.slice(0, 2));
+    await act(async () => renderer.unmount());
+});

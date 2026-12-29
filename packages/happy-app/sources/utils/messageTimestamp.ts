@@ -55,16 +55,19 @@ export function formatMessageTimestamp(timestamp: number, now: number = Date.now
     return `${date.getFullYear()}/${month}/${day} ${timeString}`;
 }
 
-/** Work list rows always show the local calendar date and a 24-hour time. */
+/** Use local time today and a compact calendar date for older work. */
 export function formatWorkItemTimestamp(work: { createdAt?: string; updatedAt?: string }, now = Date.now()): string {
     const updatedAt = Date.parse(work.updatedAt ?? '');
     const hasUpdate = Number.isFinite(updatedAt);
     const timestamp = hasUpdate ? updatedAt : Date.parse(work.createdAt ?? '');
     if (!Number.isFinite(timestamp)) return '';
     const date = new Date(timestamp);
-    const year = date.getFullYear() === new Date(now).getFullYear() ? '' : `${date.getFullYear()}年`;
-    const hour = String(date.getHours()).padStart(2, '0'), minute = String(date.getMinutes()).padStart(2, '0');
-    return `${hasUpdate ? '更新于' : '创建于'} ${year}${date.getMonth() + 1}月${date.getDate()}日 ${hour}:${minute}`;
+    const today = new Date(now);
+    if (date.toDateString() === today.toDateString()) {
+        return [date.getHours(), date.getMinutes()].map(value => String(value).padStart(2, '0')).join(':');
+    }
+    const year = date.getFullYear() === today.getFullYear() ? '' : date.getFullYear() + '/';
+    return `${year}${date.getMonth() + 1}/${date.getDate()}`;
 }
 
 /**
