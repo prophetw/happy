@@ -1,6 +1,6 @@
 import { DotOutputImages } from './DotOutputImages';
 import * as React from 'react';
-import { Pressable, Text, View } from 'react-native';
+import { Platform, Pressable, Text, View } from 'react-native';
 import { useUnistyles } from 'react-native-unistyles';
 import type { AgentTextMessage, UserTextMessage } from '@/sync/typesMessage';
 import { readReportCards } from '@/sync/dotsWorkspaceRead';
@@ -30,7 +30,7 @@ export function MessageInbox({ message }: { message: UserTextMessage | AgentText
     if (!inbox || !message.text.trim()) return null;
     const reference = message.kind === 'user-text' && message.meta?.workReference;
     const event = message.kind === 'agent-text' && message.meta?.dotReport;
-    if (event) return <ReportActions key={event.eventId} inbox={inbox} event={event} messageId={message.id} />;
+    if (event) return <ReportActions key={[event.eventId, ...event.taskIds].join('/')} inbox={inbox} event={event} messageId={message.id} />;
     return <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
         {reference && <Text numberOfLines={2} style={{ color: colors.textSecondary }}>引用 · {reference.label}</Text>}
         {message.serverId && <Pressable accessibilityRole="button" accessibilityLabel="稍后跟进" hitSlop={4}
@@ -49,17 +49,31 @@ function ReportActions({ inbox, event, messageId }: {
     const [cards, setCards] = React.useState<Card[]>();
     const [retry, setRetry] = React.useState(0);
     const scope = inbox.scope;
+    // Message projections can recreate the same event. Its ID and task IDs key this component.
+    const report = React.useRef(event).current;
+    const anchor = React.useRef<View>(null);
+    const [nearby, setNearby] = React.useState(Platform.OS !== 'web' || typeof IntersectionObserver === 'undefined');
     // The session list is newest first. Multiple text blocks or a replay of the same
     // event should show one set of controls, independent of the wording of the report.
     const visible = storage(state => state.sessionMessages[scope.dotSessionId]?.messages.find(
         m => m.kind === 'agent-text' && !m.isThinking && m.meta?.dotReport?.eventId === event.eventId)?.id === messageId);
     React.useEffect(() => {
-        if (!visible) return;
+        // A mounted chat transcript may contain dozens of off-screen reports.
+        if (!visible || nearby || !anchor.current) return;
+        const observer = new IntersectionObserver(entries => {
+            if (entries.some(entry => entry.isIntersecting)) setNearby(true);
+        }, { rootMargin: '160px 0px' });
+        observer.observe(anchor.current as unknown as Element);
+        return () => observer.disconnect();
+    }, [visible, nearby]);
+    React.useEffect(() => {
+        if (!visible || !nearby) return;
         let current = true;
-        void readReportCards(scope, event).then(rows => { if (current) setCards(rows); },
+        void readReportCards(scope, report).then(rows => { if (current) setCards(rows); },
             () => { if (current) setCards([]); });
         return () => { current = false; };
-    }, [scope, event, visible, retry, inbox.revision]);
+    }, [scope, report, visible, nearby, retry, inbox.revision]);
+    if (visible && !nearby) return <View ref={anchor} />;
     if (!visible || !cards) return null;
     return <>
         {cards.map(card => <View key={card.id} style={{ padding: 12, gap: 6, borderRadius: 12, backgroundColor: colors.surfaceHigh, marginTop: 8 }}>

@@ -681,7 +681,7 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
                     workRequest.snapshot = snapshot;
                     setLive({ key: readKey, snapshot });
                 }).catch(() => { /* Keep the verified original. Reopening the item retries discovery. */ });
-        }, 250);
+        }, 750);
         return () => { cancelled = true; clearTimeout(timer); };
     }, [discover, selectedId, turnID, detailDotId, dotSessionId, sessionId, workspaceId, workRequest, readKey, validBinding]);
     // The process can exit while a permission prompt or stop reconciliation is open.
