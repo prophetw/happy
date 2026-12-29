@@ -6,6 +6,11 @@ import {
 } from '../executionPolicy';
 
 describe('resolveCodexExecutionPolicy', () => {
+    it.each(['default', 'read-only', 'safe-yolo', 'auto'] as const)('keeps the native %s policy inside an automated Happy sandbox', mode => {
+        expect(resolveCodexExecutionPolicy(mode, true, true)).toEqual(resolveCodexExecutionPolicy(mode, false));
+        expect(shouldAutoApproveCodexApproval(mode, true, true)).toBe(false);
+    });
+
     it('forces never + danger-full-access when sandbox is managed by Happy', () => {
         const policy = resolveCodexExecutionPolicy('default', true);
 

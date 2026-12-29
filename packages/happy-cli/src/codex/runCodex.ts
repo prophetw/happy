@@ -29,7 +29,7 @@ import packageJson from '../../package.json';
 import { MessageQueue2, type PendingAttachment } from '@/utils/MessageQueue2';
 import { projectPath } from '@/projectPath';
 import { dirname, join } from 'node:path';
-import { createSessionMetadata } from '@/utils/createSessionMetadata';
+import { createSessionMetadata, isAutomationExecution } from '@/utils/createSessionMetadata';
 import { startHappyServer } from '@/claude/utils/startHappyServer';
 import { MessageBuffer } from "@/ui/ink/messageBuffer";
 import { CodexDisplay } from "@/ui/ink/CodexDisplay";
@@ -194,6 +194,9 @@ export async function runCodex(opts: {
     // Create session
     //
 
+    // The outer Happy sandbox stays enabled. Automation still needs the native
+    // approval and filesystem policies promised by the Worker receipt.
+    const automation = isAutomationExecution();
     const initialPermissionMode = restriction ? 'read-only' : opts.permissionMode ?? DEFAULT_CODEX_PERMISSION_MODE;
     const launchMode = {
         permissionMode: initialPermissionMode,
@@ -940,8 +943,8 @@ export async function runCodex(opts: {
             ? remoteModeState.currentPermissionMode
             : undefined;
 
-        if (shouldAutoApproveCodexApproval(activePermissionMode, client.sandboxEnabled)
-            || (latestPermissionMode !== undefined && shouldAutoApproveCodexApproval(latestPermissionMode, client.sandboxEnabled))) {
+        if (shouldAutoApproveCodexApproval(activePermissionMode, client.sandboxEnabled, automation)
+            || (latestPermissionMode !== undefined && shouldAutoApproveCodexApproval(latestPermissionMode, client.sandboxEnabled, automation))) {
             logger.debug(`[Codex] Auto-approving ${params.type} approval in ${activePermissionMode} mode (latest: ${latestPermissionMode ?? 'n/a'})`);
             return 'approved';
         }
@@ -1287,7 +1290,7 @@ export async function runCodex(opts: {
                 publishMetadata: wakeAfterSeq === undefined,
                 restricted: !!restriction,
                 ...(wakeAfterSeq !== undefined && (taskSleepSupported || sleepPolicy.reason === 'background-session') && !restriction ? {
-                    launchPolicy: { ...resolveCodexExecutionPolicy(initialPermissionMode, client.sandboxEnabled), model: launchMode.model },
+                    launchPolicy: { ...resolveCodexExecutionPolicy(initialPermissionMode, client.sandboxEnabled, automation), model: launchMode.model },
                 } : {}),
             });
             threadMode = resumed;
@@ -1493,6 +1496,7 @@ export async function runCodex(opts: {
                 const executionPolicy = resolveCodexExecutionPolicy(
                     message.mode.permissionMode,
                     sandboxManagedByHappy,
+                    automation,
                 );
                 activeTurnPermissionMode = message.mode.permissionMode;
 

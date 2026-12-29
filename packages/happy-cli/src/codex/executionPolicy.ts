@@ -17,8 +17,9 @@ export function isRemoteCodexPermissionMode(value: unknown): value is typeof COD
 export function resolveCodexExecutionPolicy(
     permissionMode: PermissionMode,
     sandboxManagedByHappy: boolean,
+    automation = false,
 ): { approvalPolicy: ApprovalPolicy; sandbox: SandboxMode } {
-    if (sandboxManagedByHappy) {
+    if (sandboxManagedByHappy && !automation) {
         return {
             approvalPolicy: 'never',
             sandbox: 'danger-full-access',
@@ -63,8 +64,9 @@ export function resolveCodexExecutionPolicy(
 export function shouldAutoApproveCodexApproval(
     permissionMode: PermissionMode,
     sandboxManagedByHappy: boolean,
+    automation = false,
 ): boolean {
-    if (sandboxManagedByHappy) {
+    if (sandboxManagedByHappy && !automation) {
         return true;
     }
 
