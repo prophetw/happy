@@ -324,6 +324,7 @@ export const workInbox = z.object({
 });
 const workDetail = workSummary.extend({
     inbox: workInbox.optional(), previousId: uuid.optional(),
+    resultPreview: z.string().max(72).optional(), originalTitle: z.string().max(200).optional(),
     mandateStatus: z.string().max(80).optional(),
     workspaceCreation: workspaceCreationScopeSchema.optional(), workspaceCardTarget:workspaceCardTargetSchema.optional(),
     requestedCloseout:workspaceCloseoutChoice.optional(), createRequestID: z.string().max(200).optional(), sendRequestID:z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).optional(), timing: workTiming.optional(), waitingSince: z.number().optional(), execution: executionLocation.optional(), queueID: z.string().optional(), queueReason: z.string().max(200).optional(), canCancel: z.boolean().optional(), canCancelQueued: z.boolean().optional(), canCloseUnverifiedCreate: z.boolean().optional(), canDismiss: z.boolean().optional(), cancelUnavailable: z.boolean().optional(), recovery: z.string().nullable().optional(), instruction: z.string().max(600), workerInstructions: hostedWorkerInstructions.optional(), runId: uuid.nullable(), reason: z.string().max(200).nullable(),

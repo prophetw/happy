@@ -1007,9 +1007,10 @@ export function DotSessionContent({ session, metadata, active, children, search,
         const color = needsDelivery(task) ? panelColors.attention : accent ?? panelColors.secondary;
         return <View key={task.id} style={{ paddingBottom: follow ? 0 : 10, borderBottomWidth: 1, borderBottomColor: colors.divider }}>
             <Pressable testID={`dot-work-task-${task.id}`} accessibilityRole="button" accessibilityLabel={`查看工作项：${label}`}
-                accessibilityHint={[status, timestamp, detailLabel].filter(Boolean).join('，')}
+                accessibilityHint={[follow && task.resultPreview, status, timestamp, detailLabel].filter(Boolean).join('，')}
                 onPress={() => openOriginal(task)} style={{ minHeight: 44, paddingTop: 12, gap: 5, justifyContent: 'center' }}>
-                <Text style={{ color: colors.text, fontSize: 15, lineHeight: 22, fontWeight: foreground ? '500' : '400' }}>{label}</Text>
+                <Text numberOfLines={follow ? 2 : undefined} style={{ color: colors.text, fontSize: 15, lineHeight: 22, fontWeight: foreground ? '500' : '400' }}>{label}</Text>
+                {follow && !!task.resultPreview && <Text numberOfLines={1} style={muted}>{task.resultPreview}</Text>}
                 {legacyDetail && <Text style={muted}>{detailLabel}</Text>}
                 {!follow && <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', columnGap: 7 }}>
                     {!!status && foreground && <View style={{ width: 7, height: 7, borderRadius: 4, borderWidth: 1,
@@ -1453,6 +1454,8 @@ export function DotSessionContent({ session, metadata, active, children, search,
                     released={!!selectedTask.execution.reclaimOperationID && selectedTask.execution.reclaimState==='released'}
                     state={selectedTask.execution.reclaimPolicy === 'automatic' || selectedTask.execution.reclaimOperationID
                         ? selectedTask.execution.reclaimState : undefined} reason={selectedTask.execution.reclaimReason} open={openSelectedWorkspace}/>}
+            {!!selectedTask.originalTitle && selectedTask.originalTitle !== selectedTask.instruction &&
+                <Text selectable style={muted}>原标题 · {selectedTask.originalTitle}</Text>}
             {selectedTask.instruction !== selectedTask.title && <Text style={body}>{selectedTask.instruction}</Text>}
             {selectedTask.mandateStatus === 'active' && <Text style={muted}>Dot 正在按原目标持续推进。可在对话中暂停、继续或停止。停止后不再派发，已发出的任务需另行核对。</Text>}
             {active && !retired && own && selectedTask.sendRequestID && <DotWorkSupplement

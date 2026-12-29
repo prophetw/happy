@@ -1856,6 +1856,7 @@ it('keeps blocked deliveries actionable, hides internal identifiers and limits p
     const dotId = '22222222-2222-4222-8222-222222222222';
     const tasks = Array.from({ length: 7 }, (_, index) => ({
         id: String(index), title: '验收工作' + index, status: 'completed', workSection: 'follow',
+        resultPreview: index === 2 ? '候选列表已通过复审。' : undefined,
         projectID: 'dir_' + 'a'.repeat(64),
         execution: index === 0 ? { mode: 'worktree', deliveryBlocker: 'merge_conflict' } : undefined,
         inbox: { state: 'open', version: String(index), message: index === 1 ? { id: 'original' } : undefined },
@@ -1874,6 +1875,8 @@ it('keeps blocked deliveries actionable, hides internal identifiers and limits p
     const text = () => JSON.stringify(renderer.root.findAllByType('Text').map((node: any) => node.props.children));
     expect(text()).toContain('交付需处理');
     expect(text()).not.toMatch(/dir_|已回报|验收工作6|推进中/);
+    const preview = renderer.root.findByProps({ children: '候选列表已通过复审。' });
+    expect(preview.props.numberOfLines).toBe(1);
     const expand = renderer.root.findAllByType('Pressable').find((node: any) => node.props.accessibilityState?.expanded === false
         && !node.props.accessibilityLabel);
     await act(async () => expand.props.onPress());
