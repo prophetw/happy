@@ -2424,13 +2424,27 @@ export class HTTPWorkerRunner {
             if (!scope.agents.length) throw new ApiError('LAUNCH_POLICY_NO_INTERSECTION', 403);
             return { ...grant, options: scope };
         };
+        // Multiple dispatched turns may share a grant during one scheduler tick.
+        // Drop the entry BEFORE issuing the request. A later recheck cannot join
+        // an in-flight request or reuse its decision. Never batch writes or history proofs.
+        const pendingReads = new Map<string, ReturnType<ProofClient['request']>>();
+        const observationGrant = (grantID: string) => {
+            const pending = pendingReads.get(grantID);
+            if (pending) return pending;
+            const request = Promise.resolve().then(() => {
+                pendingReads.delete(grantID);
+                return client.request('POST', '/worker/authorize', { grantID });
+            });
+            pendingReads.set(grantID, request);
+            return request;
+        };
         this.worker = new ScopedWorker(registration, transport, directory, async jobID => {
             const response = await client.request('POST', '/worker/check', { jobID });
             const live = checked(response);
             if (!response.catalogPeers) return live;
             return { ...live, catalogPeers: response.catalogPeers.map((data: Connection) => checked({ ...response, data })) };
         }, now, canonicalDirectory, async (grantID, observe) => {
-            const response = await client.request('POST', '/worker/authorize', { grantID });
+            const response = await (observe ? observationGrant(grantID) : client.request('POST', '/worker/authorize', { grantID }));
             if (observe && !response.ok && ['GRANT_REVOKED', 'DOT_EXECUTOR_NOT_ISOLATED'].includes(response.error?.code)) {
                 const read = checked(await client.request('POST', '/worker/authorize', { grantID, observe }));
                 if (read.expiresAt !== observe.deadline || !read.dotBinding

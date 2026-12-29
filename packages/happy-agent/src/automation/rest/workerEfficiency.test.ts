@@ -167,6 +167,30 @@ it('does not attribute a new pending input to the cached completed turn or dispa
     expect(f.transport.send).not.toHaveBeenCalled();
 });
 
+it('shares only unsent observation grant checks and keeps rechecks, sends and history proofs independent', async () => {
+    const f = fixture();
+    let revoked = false;
+    const request = vi.fn(async (_method: string, route: string, { grantID, observe }: any) => {
+        expect(route).toBe('/worker/authorize');
+        if (revoked && !observe) return { ok: false, error: { code: 'GRANT_REVOKED' } };
+        return { ok: true, data: { id: grantID, dotBinding: {}, methods: ['sessions.status'], expiresAt: observe?.deadline } };
+    });
+    const runner = new HTTPWorkerRunner({ request } as any, f.registration, f.transport, join(f.root, 'worker'), Date.now, undefined, join(f.root, 'queue'));
+    const authorize = runner.worker['authorizeGrant']!;
+    const a = { requestID: 'first', sessionID: 'one', deadline: Date.now() + 10000 };
+    const b = { requestID: 'second', sessionID: 'two', deadline: a.deadline };
+    const first = Promise.all([authorize('same', a), authorize('same', b), authorize('other', b), authorize('same')]);
+    await Promise.resolve();
+    expect(request).toHaveBeenCalledTimes(3);
+    revoked = true;
+    const recheck = Promise.all([authorize('same', a), authorize('same', b)]);
+    await expect(authorize('same')).rejects.toMatchObject({ code: 'GRANT_REVOKED' });
+    expect((await first).map(g => g.id)).toEqual(['same', 'same', 'other', 'same']);
+    await recheck;
+    expect(request).toHaveBeenCalledTimes(7);
+    expect(request.mock.calls.flatMap(([, , body]) => body.observe ? [body.observe] : [])).toEqual([a, b]);
+});
+
 function runnerFixture() {
     const f = fixture();
     const request = vi.fn(async (_method: string, path: string) => ({ ok: true, data: path === '/compatibility' ? { projectScopes: 1 } : null }));
