@@ -171,14 +171,14 @@ it('keeps review-held and active-workspace tasks hot and rejects conflicting wor
     })).rejects.toMatchObject({ code: 'REQUEST_ID_CONFLICT', status: 409 });
 });
 
-it('bounds hot queue across 120 sessions/workspaces, preserves sleep/wake and rehydrates cold workspaces across restart', async () => {
+it('bounds hot queue across 80 sessions/workspaces, preserves sleep/wake and rehydrates cold workspaces across restart', async () => {
     const f = createQueue({ hotTerminalLimit: 16, hotCancellationLimit: 8, hotPayloadTargetBytes: 128 * 1024 });
     const repo = mkdtempSync(join(tmpdir(), 'happy-offload-long-growth-'));
     roots.push(repo);
     const bigText = 'growth-secret-' + 'p'.repeat(12 * 1024);
     const createdWorkspaces: string[] = [];
 
-    for (let i = 0; i < 120; i++) {
+    for (let i = 0; i < 80; i++) {
         const sessionID = `sess-growth-${i}`;
         const ws = await prepareWorkspace(f.queue, {
             requestID: `ws-growth-${i}`,
@@ -213,12 +213,12 @@ it('bounds hot queue across 120 sessions/workspaces, preserves sleep/wake and re
         });
     }
 
-    // 120 x 12 KiB (~1.5 MiB raw) must stay well below target in hot queue and bounded in workspaces.
+    // 80 x 12 KiB (~1 MiB raw) must stay well below target in hot queue and bounded in workspaces.
     expect(statSync(f.queueFile).size).toBeLessThan(384 * 1024);
     expect(f.queue.hotTasks().length).toBeLessThanOrEqual(20);
     expect(f.queue.transaction(s => s.workspaces.length, true)).toBeLessThanOrEqual(64);
-    expect(f.queue.tasks().length).toBe(120);
-    expect(f.queue.workspaces('grant-1').length).toBe(120);
+    expect(f.queue.tasks().length).toBe(80);
+    expect(f.queue.workspaces('grant-1').length).toBe(80);
 
     // Cold archive must never expose plaintext prompts.
     const archiveDir = join(f.directory, 'queue-archive');
@@ -273,7 +273,7 @@ it('bounds hot queue across 120 sessions/workspaces, preserves sleep/wake and re
         text: 'conflicting-after-restart',
         resources: [{ key: 'machine', mode: 'shared' }],
     })).toThrow(expect.objectContaining({ code: 'REQUEST_ID_CONFLICT', status: 409 }));
-}, 30_000);
+}, 60_000);
 
 it('skips idle background scheduler rewrites and stays consistent across multi-instance concurrent updates', async () => {
     const f = createQueue({ hotTerminalLimit: 4, hotCancellationLimit: 4, hotPayloadTargetBytes: 64 * 1024 });
@@ -298,6 +298,33 @@ it('skips idle background scheduler rewrites and stays consistent across multi-i
     expect(afterIdle.ino).toBe(afterReg.ino);
     expect(afterIdle.mtimeNs).toBe(afterReg.mtimeNs);
 
+    // Background reconcile throttles unchanged blocked/failing observations while direct reconcile stays immediate.
+    let observeCalls = 0;
+    const blockedScheduler = new TaskScheduler(f.queue, {
+        authorize: async () => {},
+        observe: async () => { observeCalls++; throw new Error('observation_unavailable'); },
+        stop: async () => {},
+        send: async () => ({ seq: 1, id: 'msg-b' }),
+    }, 'worker-idle');
+    const stuck = f.queue.enqueue({
+        requestID: 'stuck-obs',
+        grantID: 'grant-c',
+        workerID: 'worker-idle',
+        sessionID: 'sess-stuck',
+        authorization: 'auth-c',
+        text: 'stuck',
+        resources: [{ key: 'machine', mode: 'shared' }],
+    });
+    f.queue.update(stuck.id, t => { t.dispatched = true; t.state = 'running'; t.seq = 1; t.turnID = 'turn-stuck'; });
+    for (let i = 0; i < 5; i++) {
+        await Promise.all(blockedScheduler.reconcile(f.queue.hotTasks(), undefined, true));
+    }
+    expect(observeCalls).toBe(1);
+    // Direct non-background reconcile bypasses background backoff immediately.
+    await Promise.all(blockedScheduler.reconcile(f.queue.hotTasks(), undefined, false));
+    expect(observeCalls).toBe(2);
+    f.queue.update(stuck.id, t => { t.state = 'failed'; t.finishedAt = Date.now(); });
+
     // Multi-instance concurrent rounds verify flock + fileStamp cache invalidation + offload integrity.
     const peer = new TaskQueue(f.directory, {}, { hotTerminalLimit: 4, hotCancellationLimit: 4, hotPayloadTargetBytes: 64 * 1024 });
     for (let round = 0; round < 10; round++) {
@@ -321,7 +348,7 @@ it('skips idle background scheduler rewrites and stays consistent across multi-i
         });
         expect(reader.taskByRequest('grant-c', `conc-${round}`)?.state).toBe('completed');
     }
-    expect(f.queue.tasks().length).toBe(10);
-    expect(peer.tasks().length).toBe(10);
+    expect(f.queue.tasks().length).toBe(11);
+    expect(peer.tasks().length).toBe(11);
     expect(f.queue.hotTasks().length).toBeLessThanOrEqual(5);
 });

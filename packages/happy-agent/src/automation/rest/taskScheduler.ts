@@ -88,6 +88,7 @@ export class TaskScheduler {
     fenceDispatch() { this.fenced = true; }
     private readonly work = new Map<string, Promise<void>>();
     private readonly failedContinuationNextCheck = new Map<string, number>();
+    private readonly backgroundObserveNextCheck = new Map<string, number>();
     constructor(readonly queue: TaskQueue, private executor: QueueExecutor, private workerID?: string) {}
     private start(task: QueueTask, action: () => Promise<void>) {
         const work = action().finally(() => { this.work.delete(task.id); });
@@ -139,15 +140,29 @@ export class TaskScheduler {
                 const retryAt = this.failedContinuationNextCheck.get(`${task.id}:${task.turnID}`);
                 if (retryAt !== undefined && now < retryAt) continue;
             }
+            if (background && !continueFromFailed) {
+                const retryAt = this.backgroundObserveNextCheck.get(task.id);
+                if (retryAt !== undefined && now < retryAt) continue;
+            }
             // A different live dispatcher may be between its durable claim and send.
             if (task.state === 'preparing' && alive(task.ownerPID)) continue;
             if (!task.dispatched && task.state !== 'canceling') {
                 this.queue.update(task.id, t => { if (!t.dispatched && t.state === 'preparing') { t.state = 'queued'; t.reason = 'dispatcher_recovered'; } });
                 continue;
             }
-            work.push(this.start(task, () => this.observe(task, continueFromFailed)));
+            work.push(this.start(task, () => this.observe(task, continueFromFailed, background)));
         }
         return work;
+    }
+    private noteBackgroundObserveBackoff(taskId: string, delayMs: number) {
+        if (delayMs <= 0) {
+            this.backgroundObserveNextCheck.delete(taskId);
+            return;
+        }
+        this.backgroundObserveNextCheck.set(taskId, Date.now() + delayMs);
+        if (this.backgroundObserveNextCheck.size > 1024) {
+            this.backgroundObserveNextCheck.delete(this.backgroundObserveNextCheck.keys().next().value!);
+        }
     }
     private noteFailedContinuationBackoff(linkKey: string, task: QueueTask, continued: boolean) {
         if (continued) {
@@ -160,7 +175,7 @@ export class TaskScheduler {
             this.failedContinuationNextCheck.delete(this.failedContinuationNextCheck.keys().next().value!);
         }
     }
-    private async observe(task: QueueTask, continueFromFailed = false) {
+    private async observe(task: QueueTask, continueFromFailed = false, background = false) {
         let writing = false;
         const linkKey = continueFromFailed && task.turnID ? `${task.id}:${task.turnID}` : undefined;
         try {
@@ -258,12 +273,20 @@ export class TaskScheduler {
                 else { current.state = 'blocked'; current.reason = 'dispatch_receipt_unknown'; }
             });
             writing = false;
+            if (terminalTask(current) || current.state !== task.state || current.cursor !== task.cursor) {
+                this.noteBackgroundObserveBackoff(task.id, 0);
+            } else if (current.state === 'blocked') {
+                this.noteBackgroundObserveBackoff(task.id, 5_000);
+            } else if (background) {
+                this.noteBackgroundObserveBackoff(task.id, 1_000);
+            }
             if (current.state === 'canceling' && observation.process !== 'stopped') await this.requestStop(current);
         } catch (e) {
             // Never turn a failed checkpoint write into a failed send
             // using the sleeping owner's exit as a fallback.
             if (writing || e instanceof QueueLedgerError) throw e;
             if (linkKey) this.noteFailedContinuationBackoff(linkKey, task, false);
+            else this.noteBackgroundObserveBackoff(task.id, 5_000);
             // The local process owner may still attest exit after grant revocation; it
             // does not disclose content or regain dispatch authority.
             let stopped = false; try { stopped = await this.executor.stopped?.(task) ?? false; } catch { /* Unknown keeps the lease. */ }
