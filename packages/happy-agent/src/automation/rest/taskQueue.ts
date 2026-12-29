@@ -1,3 +1,4 @@
+import { measureWorkerSync } from './workerTiming';
 import { workspaceCloseoutEvidence, workspaceReclaimReceipt } from './workspaceCloseout';
 import { workspaceAdmissionSchema, type WorkspaceAdmission } from '@slopus/happy-wire';
 import { constants, closeSync, fstatSync, lstatSync, openSync, readdirSync, statSync, writeFileSync, fsyncSync } from 'node:fs';
@@ -686,6 +687,9 @@ export class TaskQueue {
         return true;
     }
     transaction<T>(fn: (s: State, cold?: ColdQueueLookup) => T, readOnly = false): T {
+        return measureWorkerSync('queue', () => this.transact(fn, readOnly));
+    }
+    private transact<T>(fn: (s: State, cold?: ColdQueueLookup) => T, readOnly: boolean): T {
         if(this.access.readOnly&&!readOnly)throw new ApiError('QUEUE_READ_ONLY',503);
         readOnly ||= Boolean(this.access.readOnly);
         privateDirectory(this.directory);

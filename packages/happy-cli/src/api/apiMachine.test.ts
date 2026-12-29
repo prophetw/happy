@@ -265,7 +265,7 @@ describe('ApiMachineClient socket reconnection', () => {
         client.shutdown();
     });
 
-    it('republishes the running CLI version without dropping stored machine fields', () => {
+    it('republishes the running CLI version without dropping stored machine fields', async () => {
         vi.useFakeTimers();
         mockSocket.emitWithAck.mockImplementation(() => new Promise(() => {}));
         const machine = makeMachine();
@@ -281,6 +281,7 @@ describe('ApiMachineClient socket reconnection', () => {
 
         emitSocketEvent('connect');
 
+        await vi.advanceTimersByTimeAsync(0);
         expect(publishedMetadata).toEqual(expect.objectContaining({
             displayName: 'My Mac',
             happyCliVersion: 'test',
@@ -534,6 +535,7 @@ describe('ApiMachineClient keepalive availability republish', () => {
         client.connect();
         emitSocketEvent('connect');
 
+        await vi.advanceTimersByTimeAsync(0);
         // First keepalive publishes everything, whatever the values are.
         expect(updateSpy).toHaveBeenCalledTimes(1);
         updateSpy.mockClear();

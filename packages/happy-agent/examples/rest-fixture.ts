@@ -129,13 +129,13 @@ export async function fixtureRig(options: { timeoutMs?: number; offerRetryMs?: n
         // Lose a handoff after the real HTTP request, or before posting a committed queue receipt.
         const workerTransport = new Proxy(workerClient, { get(target, prop, receiver) {
             if (prop !== 'request') return Reflect.get(target, prop, receiver);
-            return async (method: string, route: string, body?: unknown, grantID = '') => {
+            return async (method: string, route: string, body?: unknown, grantID = '', timing?: Parameters<ProofClient['request']>[4]) => {
                 const posted = body as { jobID?: string; result?: { ok?: boolean; data?: { queueID?: string } } } | undefined;
                 const sendJob = !!posted?.jobID && sendOffers.includes(posted.jobID);
                 const drop = () => { sendHandoffFault = undefined; sendHandoffDrops++; throw new Error('fixture send handoff lost'); };
                 if (sendHandoffFault === 'result' && sendJob && route === '/worker/result'
                     && posted?.result?.ok && posted.result.data?.queueID) drop();
-                const reply = await target.request(method, route, body, grantID);
+                const reply = await target.request(method, route, body, grantID, timing);
                 if (route === '/worker/poll' && reply?.data?.command?.method === 'sessions.send') {
                     sendOffers.push(reply.data.id);
                     if (sendHandoffFault === 'poll') drop();

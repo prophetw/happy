@@ -5,6 +5,7 @@ export { createGateway } from './gateway';
 export type { GatewayOptions } from './gateway';
 export { WorkerRegistry, signWorkerRegistrationProof, workerRegistrationProofMessage } from './workerRegistrations';
 export type { WorkerEnrollment, WorkerEnrollmentState } from './workerRegistrations';
+export { measureWorkerSync } from './workerTiming';
 export { HTTPWorkerRunner, ScopedWorker } from './worker';
 export type { WorkerPresenceEvent } from './worker';
 export { ProofClient, ServiceTokenClient } from './client';

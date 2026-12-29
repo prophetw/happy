@@ -1,3 +1,4 @@
+import { relayRequest } from './rest/workerTiming';
 import axios from 'axios';
 import { io } from 'socket.io-client';
 import { getServerSocketEndpoint } from '@slopus/happy-wire/serverUrl';
@@ -102,7 +103,7 @@ export function recordMessageTransport(serverUrl: string, token: string): Requir
         Authorization: `Bearer ${token}`, 'X-Happy-Client': 'automation-worker/1',
     } });
     async function read(session: DecryptedSession, cursor: { after_seq: number } | { before_seq: number }, limit: number, signal?: AbortSignal) {
-        const { data } = await http.get<{ messages: RawMessage[]; hasMore: boolean }>(`/v3/sessions/${encodeURIComponent(session.id)}/messages`, { params: { ...cursor, limit }, signal });
+        const { data } = await relayRequest(() => http.get<{ messages: RawMessage[]; hasMore: boolean }>(`/v3/sessions/${encodeURIComponent(session.id)}/messages`, { params: { ...cursor, limit }, signal }));
         return { hasMore: data.hasMore, messages: data.messages.map(m => ({
             id: m.id, seq: m.seq, localId: m.localId ?? null, content: decryptField(m.content.c, session.encryption),
         })) };
@@ -120,9 +121,9 @@ export function recordMessageTransport(serverUrl: string, token: string): Requir
                 role: 'user', content: { type: 'text', text },
                 meta: { sentFrom: 'happy-automation', ...(speed ? { speed } : {}), ...(model ? { model, modelOneShot: true } : {}) },
             }));
-            const { data } = await http.post<{ messages: { id: string; seq: number; localId: string }[] }>(`/v3/sessions/${encodeURIComponent(session.id)}/messages`, {
+            const { data } = await relayRequest(() => http.post<{ messages: { id: string; seq: number; localId: string }[] }>(`/v3/sessions/${encodeURIComponent(session.id)}/messages`, {
                 messages: [{ content, localId: `automation:${requestID}` }],
-            });
+            }));
             const message = data.messages.find(m => m.localId === `automation:${requestID}`);
             if (!message) throw new ControlError('INVALID_RELAY_RESPONSE');
             return { id: message.id, seq: message.seq };

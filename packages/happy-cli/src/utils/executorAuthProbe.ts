@@ -235,7 +235,7 @@ export function probeCodexOfficialAuth(
     return parseCodexOfficialAuthResult(res);
 }
 
-const authCache = new Map<string, { authenticated: boolean; expiresAt: number }>();
+const authCache = new Map<string, { authenticated: Promise<boolean>; expiresAt: number }>();
 const AUTH_CACHE_TTL_MS = 120_000;
 
 export function clearExecutorAuthCache() {
@@ -257,12 +257,12 @@ export function extractBinaryPathFromStatKey(encoded: string | undefined): strin
  * Determine whether an installed Codex or Claude binary has verified authentication
  * via Happy's bound BYOK provider runtime, ambient env key presence, or official CLI status.
  */
-export function isExecutorOfficiallyAuthenticated(
+export async function isExecutorOfficiallyAuthenticated(
     agent: 'claude' | 'codex',
     binPath: string,
     runtimeEnvPath?: string,
-    opts?: { env?: NodeJS.ProcessEnv; runner?: CliReadOnlyRunner; bypassCache?: boolean },
-): boolean {
+    opts?: { env?: NodeJS.ProcessEnv; runner?: CliReadOnlyRunner; asyncRunner?: CliReadOnlyAsyncRunner; bypassCache?: boolean },
+): Promise<boolean> {
     const env = opts?.env ?? process.env;
     if (runtimeEnvPath) {
         const runtime = readProviderRuntimeEnvFile(runtimeEnvPath);
@@ -286,9 +286,26 @@ export function isExecutorOfficiallyAuthenticated(
         const hit = authCache.get(cacheKey);
         if (hit && Date.now() < hit.expiresAt) return hit.authenticated;
     }
-    const result = agent === 'claude'
-        ? probeClaudeOfficialAuth(binPath, opts)
-        : probeCodexOfficialAuth(binPath, opts);
-    authCache.set(cacheKey, { authenticated: result.loggedIn, expiresAt: Date.now() + AUTH_CACHE_TTL_MS });
-    return result.loggedIn;
+    // Keep the daemon's six-second deadline and share only this in-flight
+    // status check. Clearing the cache also fences late subprocess results.
+    const start = performance.now();
+    const asyncRunner: CliReadOnlyAsyncRunner = (cmd, args, options) =>
+        (opts?.asyncRunner ?? runCliReadOnlyAsync)(cmd, args, { ...options, timeoutMs: 6000 });
+    const probe = agent === 'claude' ? probeClaudeOfficialAuthAsync : probeCodexOfficialAuthAsync;
+    const authenticated = probe(binPath, { ...opts, asyncRunner }).then(result => {
+        const entry = authCache.get(cacheKey);
+        if (entry?.authenticated !== authenticated) return false;
+        entry.expiresAt = Date.now() + AUTH_CACHE_TTL_MS;
+        return result.loggedIn;
+    }, () => {
+        if (authCache.get(cacheKey)?.authenticated === authenticated) authCache.delete(cacheKey);
+        return false;
+    });
+    authCache.set(cacheKey, { authenticated, expiresAt: Infinity });
+    return authenticated.finally(() => {
+        const durationMs = Math.round(performance.now() - start);
+        if (durationMs >= 500) {
+            try { console.info(JSON.stringify({ event: 'automation-auth-timing', agent, durationMs })); } catch { /* diagnostic only */ }
+        }
+    });
 }

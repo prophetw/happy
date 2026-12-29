@@ -18,6 +18,7 @@ import { AutomationControl, projectMessage, type Policy } from '../control';
 import { Journal, hash } from '../journal';
 import { ControlError, type Transport, type TransportSession } from '../relay';
 import { canonicalBody } from './auth';
+import { pollClock, traceJob, type PollTiming } from './workerTiming';
 import { ProofClient } from './client';
 import { projectJobResponse } from './projection';
 import { ApiError, QueueLedgerError, cancelSchema, sendSchema, checkBoundProjects, taskTitleSchema, type Connection, type WorkerRegistration } from './schema';
@@ -1833,8 +1834,8 @@ export class ScopedWorker {
                 const body = appendTaskCloseoutInstruction(rawBody, {
                     skip: Boolean(w?.permanentReclaim || w?.execution.candidate || (w && !['legacy', 'worktree'].includes(w.execution.mode))),
                 });
-                const send = () => launch.dispatch(() => this.transport.send(s, localID, body, undefined,
-                    this.queue.turnSpeed(live.id, id, w)));
+                const send = () => launch.dispatch(() => traceJob(hash(id).slice(0, 16), undefined, () =>
+                    this.transport.send(s, localID, body, undefined, this.queue.turnSpeed(live.id, id, w)), 'send'));
                 return w ? withWorkspaceAccess(this.queue,w.id,send) : send();
             },
             rpc: async (m, input) => {
@@ -2454,9 +2455,11 @@ export class HTTPWorkerRunner {
             return checked(response);
         }, queueDirectory, undefined, remoteRefPins, lookupReclaimPolicy, admitWorkspace);
     }
-    private async poll(inFlight = 0): Promise<Job | null> {
+    private async poll(inFlight = 0, timing?: PollTiming): Promise<Job | null> {
         if (this.projectScopes === undefined || this.compatibilityUntil <= this.now()) {
-            const compatibility = await this.client.request('GET', '/compatibility');
+            const start = performance.now();
+            const compatibility = await this.client.request('GET', '/compatibility')
+                .finally(() => { if (timing) timing.compatibilityMs = Math.round(performance.now() - start); });
             if (!compatibility.ok) throw new ApiError('WORKER_CHANNEL_UNAVAILABLE', 503);
             this.projectScopes = compatibility.data?.projectScopes === 1;
             this.turnSteer = compatibility.data?.turnSteer === 1;
@@ -2473,7 +2476,7 @@ export class HTTPWorkerRunner {
         const busy = inFlight >= 4 && !readSlot;
         const response = await this.client.request('POST', '/worker/poll', { protocol: 1, ...(this.turnSteer ? { turnSteer: 1 } : {}), busy,
             ...(readSlot ? { readSlot } : {}), ...(this.projectScopes ? { projectScopes: 1 } : {}),
-            ...(this.directoryScopes ? { directoryScopes: 1 } : {}), ...(this.hostRead ? { hostRead: 1 } : {}), ...(this.dotPaths ? { dotPaths: 1 } : {}), ...(this.sendFence ? { sendFence: 1 } : {}) });
+            ...(this.directoryScopes ? { directoryScopes: 1 } : {}), ...(this.hostRead ? { hostRead: 1 } : {}), ...(this.dotPaths ? { dotPaths: 1 } : {}), ...(this.sendFence ? { sendFence: 1 } : {}) }, undefined, timing);
         // A control-plane downgrade must renegotiate instead of weakening a live grant.
         if (!response.ok && response.error?.code === 'INVALID_REQUEST') this.projectScopes = undefined;
         if (!response.ok) throw new ApiError(response.error?.code ?? 'WORKER_CHANNEL_UNAVAILABLE', 503);
@@ -2578,20 +2581,30 @@ export class HTTPWorkerRunner {
                     if (pendingWake) { pendingWake = false; schedule(); }
                 });
         };
+        const clock = pollClock();
         try {
             while (!signal.aborted) {
+                const start = performance.now(), timing: PollTiming = {};
+                let job: Job | null = null, digest: string | undefined;
                 try {
                     // Keep presence and receipt queries alive during a slow spawn; bounded concurrency.
-                    const job = await this.poll(active.size);
+                    try {
+                        job = await this.poll(active.size, timing);
+                        if (typeof job?.command?.requestID === 'string') digest = hash(job.command.requestID).slice(0, 16);
+                    } finally { clock.complete(start, timing, digest); }
                     channelObserved = true; channelFailure = undefined;
                     // Observation/preparation must not starve gateway presence or receipt RPCs.
                     if (this.now() - lastScheduled >= 1000) schedule();
                     if (job && !active.has(job.id)) {
-                        const work = this.handleJob(job, schedulerUnavailable, () => schedule(true)).catch(unavailable).finally(() => active.delete(job.id));
+                        const claimed = job;
+                        const run = () => this.handleJob(claimed, schedulerUnavailable, () => schedule(true));
+                        const work = (digest ? traceJob(digest, timing.pollID, run) : run())
+                            .catch(unavailable).finally(() => active.delete(claimed.id));
                         active.set(job.id, work);
                     }
                     notify();
                 } catch (error) { unavailable(error); }
+                clock.sleep();
                 await new Promise<void>(resolve => { const timer = setTimeout(done, intervalMs); function done() { clearTimeout(timer); signal.removeEventListener('abort', done); resolve(); } signal.addEventListener('abort', done, { once: true }); if (signal.aborted) done(); });
             }
         } finally {

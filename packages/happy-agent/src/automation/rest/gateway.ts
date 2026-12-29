@@ -41,7 +41,7 @@ export type GatewayOptions = {
     ipRateLimit?: number; serviceClientRateLimit?: number; httpMcp?: boolean; serviceTokenMcp?: boolean;
     serviceTokens?: ServiceTokensConfig;
     audit: (event: { method: string; principalID?: string; status: number;
-        requestDigest?: string; claimWaitMs?: number; workerReportMs?: number;
+        pollID?: string; requestDigest?: string; claimWaitMs?: number; workerReportMs?: number;
         workspaceId?: string; dotId?: string; grantID?: string }) => void;
 };
 const base = '/happy-control/v1';
@@ -156,10 +156,18 @@ export function createGateway(options: GatewayOptions) {
         }
         // Exact additional origins only. No wildcard CORS or cookies.
     });
+    app.addHook('onSend', async (req, reply, payload) => {
+        if (req.routeOptions.url === base + '/worker/poll') {
+            reply.header('x-happy-poll', randomUUID().replaceAll('-', '').slice(0, 16));
+            reply.header('x-happy-processing-ms', Math.round(reply.elapsedTime));
+        }
+        return payload;
+    });
     app.addHook('onResponse', async (req, reply) => {
         const timing = timings.get(req);
         try {
             options.audit({ method: req.routeOptions.url ?? '<unmatched>', principalID: principals.get(req), status: reply.statusCode, ...dotAudits.get(req),
+                ...(reply.hasHeader('x-happy-poll') && { pollID: String(reply.getHeader('x-happy-poll')) }),
                 ...(timing && { requestDigest: timing.requestDigest }),
                 ...(timing?.claimedAt !== undefined && { claimWaitMs: Math.round(timing.claimedAt - timing.receivedAt) }),
                 ...(timing?.reportedAt !== undefined && timing.claimedAt !== undefined

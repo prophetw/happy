@@ -21,6 +21,7 @@ import { registerCommonHandlers, SpawnSessionOptions, SpawnSessionResult } from 
 import { encodeBase64, decodeBase64, encrypt, decrypt } from './encryption';
 import { backoff } from '@/utils/time';
 import { RpcHandlerManager } from './rpc/RpcHandlerManager';
+import { measureWorkerSync } from 'happy-agent/automation';
 import { detectCLIAvailability, CLIAvailability, type DispatchExecutables } from '@/utils/detectCLI';
 import { clearExecutorAuthCache, extractBinaryPathFromStatKey, isExecutorOfficiallyAuthenticated } from '@/utils/executorAuthProbe';
 import { readDynamicProviderCatalogOverrides, resolveProviderRuntimeEnvPath } from '@/daemon/providerRuntimeEnv';
@@ -235,6 +236,7 @@ export class ApiMachineClient {
     private reconnectTimeout: NodeJS.Timeout | null = null;
     private reconnectCapabilityHeld = false;
     private shutdownRequested = false;
+    private discoveryGeneration = 0;
 
     constructor(
         private token: string,
@@ -855,6 +857,7 @@ export class ApiMachineClient {
 
     /** Invalidate cached executor auth and model catalog probes after a provider update. */
     invalidateCatalogProbes() {
+        this.discoveryGeneration++;
         clearExecutorAuthCache();
         this.dispatchProbes.clear();
         this.lastKnownCLIAvailability = null;
@@ -863,11 +866,24 @@ export class ApiMachineClient {
         }
     }
 
-    private isRealBinaryAuthenticated(agent: 'claude' | 'codex', binaryStatKey: string | undefined): boolean {
+    private isRealBinaryAuthenticated(agent: 'claude' | 'codex', binaryStatKey: string | undefined) {
         const binPath = extractBinaryPathFromStatKey(binaryStatKey);
         if (!binPath) return true; // Keep mocked / unit-test paths without real binaries unchanged.
         const runtimeEnvPath = resolveProviderRuntimeEnvPath(configuration.happyHomeDir);
         return isExecutorOfficiallyAuthenticated(agent, binPath, runtimeEnvPath);
+    }
+
+    private async discoverExecutors(scope: 'all' | 'dispatch') {
+        const generation = this.discoveryGeneration;
+        const binaries: DispatchExecutables = {};
+        const raw = measureWorkerSync('discovery', () => scope === 'dispatch'
+            ? detectCLIAvailability(binaries, scope) : detectCLIAvailability(binaries));
+        const [claude, codex] = await Promise.all([
+            raw.claude && this.isRealBinaryAuthenticated('claude', binaries.claude),
+            raw.codex && this.isRealBinaryAuthenticated('codex', binaries.codex),
+        ]);
+        if (this.shutdownRequested || generation !== this.discoveryGeneration) return;
+        return { binaries, raw, available: { ...raw, claude, codex } };
     }
 
     private sendKeepAlive() {
@@ -881,13 +897,13 @@ export class ApiMachineClient {
         this.socket.emit('machine-alive', payload);
 
         // Re-detect CLI availability and push metadata update if changed
-        const binaries: DispatchExecutables = {};
-        const rawAvailability = detectCLIAvailability(binaries);
-        const newAvailability: CLIAvailability = {
-            ...rawAvailability,
-            claude: rawAvailability.claude && this.isRealBinaryAuthenticated('claude', binaries.claude),
-            codex: rawAvailability.codex && this.isRealBinaryAuthenticated('codex', binaries.codex),
-        };
+        void this.refreshAvailability().catch(() => logger.debug('[API MACHINE] Availability refresh failed'));
+    }
+
+    private async refreshAvailability() {
+        const discovery = await this.discoverExecutors('all');
+        if (!discovery) return;
+        const { binaries, available: newAvailability } = discovery;
         void this.refreshCatalogs(newAvailability, binaries);
         const prev = this.lastKnownCLIAvailability;
         const newResumeSupport = detectResumeSupport();
@@ -943,13 +959,9 @@ export class ApiMachineClient {
     /** Used by both options and create. Recheck PATH even between heartbeats. */
     async getAutomationMetadata(): Promise<AutomationMetadata | null> {
         if (this.shutdownRequested || !this.machine.metadata) return null;
-        const binaries: DispatchExecutables = {};
-        const rawAvailable = detectCLIAvailability(binaries, 'dispatch');
-        const available: CLIAvailability = {
-            ...rawAvailable,
-            claude: rawAvailable.claude && this.isRealBinaryAuthenticated('claude', binaries.claude),
-            codex: rawAvailable.codex && this.isRealBinaryAuthenticated('codex', binaries.codex),
-        };
+        const discovery = await this.discoverExecutors('dispatch');
+        if (!discovery) return null;
+        const { binaries, raw: rawAvailable, available } = discovery;
         const refresh = this.refreshCatalogs(available, binaries);
         // Routine refreshes stay bounded to 2s so slow probes never block other executors.
         // Cold first-time discovery (no cached catalog yet, e.g. `agy models` taking 3-5s on
@@ -1173,6 +1185,7 @@ export class ApiMachineClient {
     }
 
     private stopKeepAlive() {
+        this.discoveryGeneration++;
         if (this.keepAliveInterval) {
             clearInterval(this.keepAliveInterval);
             this.keepAliveInterval = null;

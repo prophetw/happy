@@ -172,6 +172,30 @@ describe('4-level official CLI executor discovery & auth probe', () => {
         });
     });
 
+    it('shares pending status without blocking timers and fences cleared results', async () => {
+        let calls = 0;
+        let finish!: () => void;
+        const options = { env: {}, asyncRunner: async (_cmd: string, _args: string[], opts?: { timeoutMs?: number }) => {
+            calls++;
+            expect(opts?.timeoutMs).toBe(6000);
+            await new Promise<void>(resolve => { finish = resolve; });
+            return { ok: true, exitCode: 0, stdout: 'Logged in using ChatGPT', stderr: '' };
+        } };
+        const check = () => isExecutorOfficiallyAuthenticated('codex', 'fixture', undefined, options);
+        const first = check(), joined = check();
+        await new Promise(resolve => setTimeout(resolve, 1));
+        expect(calls).toBe(1);
+        const stale = finish;
+        clearExecutorAuthCache();
+        const fresh = check();
+        stale();
+        expect(await Promise.all([first, joined])).toEqual([false, false]);
+        finish();
+        expect(await fresh).toBe(true);
+        expect(await check()).toBe(true);
+        expect(calls).toBe(2);
+    });
+
     it('captures stderr on exit 0 and matches async semantics across real subprocesses', async () => {
         const dir = makeTempDir();
         const makeScript = (name: string, body: string) => {
@@ -195,7 +219,7 @@ describe('4-level official CLI executor discovery & auth probe', () => {
         const pollutedEnv = { ...process.env, CODEX_HOME: '/tmp/should-be-stripped', OPENAI_API_KEY: 'sk-should-be-stripped' };
         expect(probeCodexOfficialAuth(codexStderrOk, { env: pollutedEnv })).toEqual(expectedSub);
         expect(await probeCodexOfficialAuthAsync(codexStderrOk, { env: pollutedEnv })).toEqual(expectedSub);
-        expect(isExecutorOfficiallyAuthenticated('codex', codexStderrOk, undefined, { env: {}, bypassCache: true })).toBe(true);
+        expect(await isExecutorOfficiallyAuthenticated('codex', codexStderrOk, undefined, { env: {}, bypassCache: true })).toBe(true);
 
         // Stdout success path
         const codexStdoutOk = makeScript('codex-stdout-ok.mjs', `process.stdout.write('Logged in using an API key\\n');`);
@@ -220,7 +244,7 @@ describe('4-level official CLI executor discovery & auth probe', () => {
         for (const script of [codexLoggedOutExit1, codexLoggedOutExit0]) {
             expect(probeCodexOfficialAuth(script)).toEqual(expectedLoggedOut);
             expect(await probeCodexOfficialAuthAsync(script)).toEqual(expectedLoggedOut);
-            expect(isExecutorOfficiallyAuthenticated('codex', script, undefined, { env: {}, bypassCache: true })).toBe(false);
+            expect(await isExecutorOfficiallyAuthenticated('codex', script, undefined, { env: {}, bypassCache: true })).toBe(false);
         }
 
         // Empty output, non-zero exit with positive text, and Claude stdout/stderr paths

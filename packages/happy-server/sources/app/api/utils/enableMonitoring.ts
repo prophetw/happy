@@ -13,6 +13,15 @@ export function enableMonitoring(app: Fastify) {
         request.startTime = Date.now();
     });
 
+    // Same-response duration from Fastify's monotonic clock. No request data or
+    // host timestamp crosses this boundary.
+    app.addHook('onSend', async (request, reply, payload) => {
+        if (request.headers['x-happy-client'] === 'automation-worker/1') {
+            reply.header('x-happy-processing-ms', Math.round(reply.elapsedTime));
+        }
+        return payload;
+    });
+
     app.addHook('onResponse', async (request, reply) => {
         const duration = (Date.now() - (request.startTime || Date.now())) / 1000;
         const method = request.method;

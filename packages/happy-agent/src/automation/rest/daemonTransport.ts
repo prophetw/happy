@@ -1,3 +1,4 @@
+import { relayRequest } from './workerTiming';
 import axios, { type AxiosInstance } from 'axios';
 import type { DotDispatchModelsPolicy } from '@slopus/happy-wire';
 import { decryptField, type RawSession } from '../../api';
@@ -34,7 +35,7 @@ export function createDaemonTransport(bindings: DaemonTransportBindings): Transp
     const currentRelay = () => {
         const { serverUrl, token } = bindings;
         if (!relay || relay.serverUrl !== serverUrl || relay.token !== token) {
-            const http = axios.create({ baseURL: serverUrl, timeout: 15000, maxRedirects: 0, headers: { Authorization: `Bearer ${token}` } });
+            const http = axios.create({ baseURL: serverUrl, timeout: 15000, maxRedirects: 0, headers: { Authorization: `Bearer ${token}`, 'X-Happy-Client': 'automation-worker/1' } });
             relay = { serverUrl, token, http, records: recordMessageTransport(serverUrl, token) };
         }
         return relay;
@@ -51,13 +52,13 @@ export function createDaemonTransport(bindings: DaemonTransportBindings): Transp
                 const fetch = () => currentRelay().http.get<Buffer>(path, {
                     responseType: 'arraybuffer', maxContentLength: 10 * 1024 * 1024, signal,
                 });
-                try { return (await fetch()).data; }
+                try { return (await relayRequest(fetch)).data; }
                 catch (error) {
                     if (axios.isAxiosError(error) && error.response && [400, 401, 403, 404, 410].includes(error.response.status)) {
                         throw new DotFileInvalidError(`Attachment unavailable (${error.response.status})`);
                     }
                     if (signal?.aborted || !axios.isAxiosError(error) || error.response) throw error;
-                    return (await fetch()).data;
+                    return (await relayRequest(fetch)).data;
                 }
             }, directory, sessionID),
         messages: (...args) => currentRelay().records.messages(...args),
@@ -75,7 +76,7 @@ export function createDaemonTransport(bindings: DaemonTransportBindings): Transp
             if (!/^[a-zA-Z0-9_-]{1,128}$/.test(id)) throw new ControlError('INVALID_REQUEST');
             let raw: RawSession;
             try {
-                const { data } = await currentRelay().http.get<{ session: RawSession }>(`/v1/sessions/${id}`, { signal });
+                const { data } = await relayRequest(() => currentRelay().http.get<{ session: RawSession }>(`/v1/sessions/${id}`, { signal }));
                 raw = data.session;
             } catch (error) {
                 if (axios.isAxiosError(error) && error.response?.status === 404) return undefined;
@@ -89,7 +90,7 @@ export function createDaemonTransport(bindings: DaemonTransportBindings): Transp
         },
         sessions: async (cursor, limit = 100, signal) => {
             if (cursor !== undefined && !/^cursor_v1_[A-Za-z0-9_-]+$/.test(cursor)) throw new ControlError('INVALID_CURSOR');
-            const { data } = await currentRelay().http.get<{ sessions: RawSession[]; nextCursor: string | null }>('/v2/sessions', { params: { cursor, limit }, signal });
+            const { data } = await relayRequest(() => currentRelay().http.get<{ sessions: RawSession[]; nextCursor: string | null }>('/v2/sessions', { params: { cursor, limit }, signal }));
             const known = new Map(bindings.sessions().map(s => [s.id, s]));
             const machineID = bindings.machine().id;
             return { nextCursor: data.nextCursor, sessions: data.sessions.flatMap(raw => {
