@@ -1,3 +1,4 @@
+vi.mock('./DotOutputImages', () => ({ DotOutputImages: () => null, RecentOutputs: () => null }));
 import * as React from 'react';
 // @ts-expect-error react-test-renderer has no declarations in this workspace.
 import { act, create } from 'react-test-renderer';
@@ -17,7 +18,7 @@ vi.mock('react-native', async () => {
         StyleSheet: { create: (value: unknown) => value },
         Platform: { get OS() { return mocks.platform; }, select: (values: Record<string, unknown>) => values[mocks.platform] ?? values.default } };
 });
-vi.mock('expo-router', () => ({ useRouter: () => ({ push: mocks.push }) }));
+vi.mock('expo-router', () => ({ useLocalSearchParams: () => ({}), useRouter: () => ({ push: mocks.push }) }));
 vi.mock('react-native-safe-area-context', async () => {
     const { createElement } = await import('react');
     return { SafeAreaProvider: (props: any) => createElement('SafeAreaProvider', props, props.children),

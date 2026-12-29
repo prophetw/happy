@@ -93,6 +93,25 @@ function sessionEvent(content: unknown) {
     return { body, event: obj(body.ev), turnID };
 }
 
+// Only the explicit Runner command sets both identities. Ordinary file events
+// (including transcript backfill) must never become task output.
+export const deliveredImage = z.object({
+    messageID: z.string().regex(/^[\w:.-]{1,128}$/), seq: z.number().int().positive(),
+    turnID: z.string().regex(/^[\w-]{1,128}$/), time: z.number().int().positive().safe(),
+    ref: z.string().regex(/^sessions\/[\w.-]{1,128}\/attachments\/[\da-f-]{36}\.enc$/),
+    name: z.string().min(1).max(180).regex(/^[^\\/\p{Cc}\p{Cf}]+$/u),
+    size: z.number().int().positive().max(10485760),
+    mimeType: z.enum(['image/png', 'image/jpeg', 'image/webp', 'image/gif']),
+});
+export function collectImage(row: Row, turnID: string, images: z.infer<typeof deliveredImage>[]) {
+    if (!row.localId?.startsWith('deliver:') || images.length >= 32) return;
+    const entry = sessionEvent(row.content);
+    if (entry?.turnID !== turnID || entry.event.t !== 'file' || entry.body.id !== row.localId
+        || !/^deliver:[a-f0-9]{64}$/.test(row.localId)) return;
+    const parsed = deliveredImage.safeParse({ ...entry.event, ...position(row), turnID, time: entry.body.time });
+    if (parsed.success) images.push({ ...parsed.data, name: redact(parsed.data.name) });
+}
+
 type TextMessageMeta = {
     textMode?: 'whole' | 'delta' | 'snapshot';
     textItemID?: string;
@@ -651,6 +670,7 @@ export async function readTurnResult(
     const markers: { start?: TurnMessage; end?: TurnMessage } = {};
     const items = new Map<string, TextItem>();
     const fullTexts: FullTurnText[] = [];
+    const outputImages: z.infer<typeof deliveredImage>[] = [];
     let lastToolSeq = 0;
     let sourceBudget = turnSourceBudget;
     const retain = (text: string) => {
@@ -672,6 +692,7 @@ export async function readTurnResult(
             return false;
         }
         const { body, event } = entry;
+        if (markers.end && event.t === 'file') collectImage(row, turnID, outputImages);
         if (isToolProtocolEvent(event)) {
             if (row.seq > lastToolSeq) lastToolSeq = row.seq;
             return false;
@@ -782,6 +803,7 @@ export async function readTurnResult(
             messages,
             ready: true,
             outcome: markers.end.state,
+            ...(outputImages.length ? { outputImages: outputImages.reverse() } : {}),
             nextCursor,
             hasMore: false,
             truncated: baseTruncated || anySelectedIncomplete || hasMoreChars,
@@ -857,6 +879,7 @@ export async function readTurnResult(
         messages,
         ready: true,
         outcome: markers.end.state,
+        ...(outputImages.length ? { outputImages: outputImages.reverse() } : {}),
         nextCursor,
         hasMore: false,
         truncated: truncated || hasMoreChars,

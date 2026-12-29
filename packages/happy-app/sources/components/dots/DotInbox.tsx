@@ -1,3 +1,4 @@
+import { DotOutputImages } from './DotOutputImages';
 import * as React from 'react';
 import { Pressable, Text, View } from 'react-native';
 import { useUnistyles } from 'react-native-unistyles';
@@ -66,6 +67,7 @@ function ReportActions({ inbox, event, messageId }: {
             <Text style={{ color: colors.textSecondary, fontSize: 13 }}>
                 {workLabel(card.projectID) || '当前项目'} · {new Date(card.at).toLocaleString()}
             </Text>
+            <DotOutputImages sessionId={card.sessionId} images={card.outputImages} />
             <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
                 <Pressable accessibilityRole="button" accessibilityLabel="查看原报告" onPress={() => inbox.open(card.id)}
                     style={{ minHeight: 36, justifyContent: 'center' }}>

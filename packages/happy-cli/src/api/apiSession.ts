@@ -620,12 +620,16 @@ export class ApiSessionClient extends EventEmitter {
         const headers: Record<string, string> = {
             'Content-Type': 'application/octet-stream',
         };
-        if (upload.uploadUrl.startsWith(this.serverUrl)) {
-            headers.Authorization = `Bearer ${this.token}`;
-        }
-
-        await axios.put(upload.uploadUrl, Buffer.from(encrypted), {
-            headers,
+        // Local Relay PUTs may advertise a different public gateway. As for
+        // downloads, send credentials only to our bound transport.
+        const server = relayTransportUrl(this.serverUrl, this.token);
+        const advertised = new URL(upload.uploadUrl);
+        const local = !advertised.search && upload.ref.startsWith(`sessions/${this.sessionId}/attachments/`)
+            && /^[\w.-]+\.enc$/.test(upload.ref.split('/')[3]) && upload.ref.split('/').length === 4
+            && advertised.pathname.endsWith('/v1/' + upload.ref);
+        if (local) headers.Authorization = `Bearer ${this.token}`;
+        await axios.put(local ? `${server}/v1/${upload.ref}` : upload.uploadUrl, Buffer.from(encrypted), {
+            headers, maxRedirects: 0,
             timeout: 60000,
             maxBodyLength: 10 * 1024 * 1024,
         });
@@ -1144,7 +1148,13 @@ export class ApiSessionClient extends EventEmitter {
         this.enqueueMessage(content);
     }
 
+    deliveryTurn?: string;
+
     private enqueueSessionProtocolEnvelope(envelope: SessionEnvelope, invalidate: boolean = true, localId?: string, verify = false, ordered = false) {
+        if (envelope.role === 'agent' && !envelope.subagent) {
+            if (envelope.ev.t === 'turn-start') this.deliveryTurn = envelope.turn;
+            if (envelope.ev.t === 'turn-end' && this.deliveryTurn === envelope.turn) this.deliveryTurn = undefined;
+        }
         const content = {
             role: 'session',
             content: envelope,

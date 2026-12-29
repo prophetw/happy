@@ -6,6 +6,7 @@
  */
 import * as React from 'react';
 import { Platform } from 'react-native';
+import { getServerUrl } from '@/sync/serverConfig';
 import { sync } from '@/sync/sync';
 import { downloadEncryptedAttachment } from '@/sync/apiAttachments';
 import {
@@ -20,10 +21,24 @@ const MAX_CACHE_ENTRIES = 50;
 const cache = new Map<string, string>();
 const inFlight = new Map<string, Promise<string | null>>();
 
+// Bound both the number of parallel decryptions and the size of the
+// decoded cache. A single original can occupy ~14 MB as a data URI.
+const waiting: Array<() => void> = [];
+let active = 0;
+async function limited<T>(load: () => Promise<T>) {
+    if (active >= 3) await new Promise<void>(resume => waiting.push(resume));
+    else active++;
+    try { return await load(); }
+    finally {
+        const next = waiting.shift();
+        if (next) next(); else active--;
+    }
+}
+
 function rememberInCache(ref: string, dataUri: string) {
     if (cache.has(ref)) cache.delete(ref);
     cache.set(ref, dataUri);
-    while (cache.size > MAX_CACHE_ENTRIES) {
+    while (cache.size > MAX_CACHE_ENTRIES || Array.from(cache.values()).reduce((n, uri) => n + uri.length, 0) > 48 * 1024 * 1024) {
         const oldest = cache.keys().next().value;
         if (oldest === undefined) break;
         cache.delete(oldest);
@@ -60,11 +75,34 @@ function warnAttachmentImageDiagnostic(reason: string, message?: string) {
     }));
 }
 
+// Multiple visible images often share one old session. Coalesce its lookup
+// and remember only authoritative deletions within this login.
+const hydration = new WeakMap<object, Map<string, ReturnType<typeof sync.inspectSessionById>>>();
+function hydrate(sessionId: string) {
+    const account = sync.encryption;
+    const sessions = hydration.get(account) ?? new Map<string, ReturnType<typeof sync.inspectSessionById>>();
+    hydration.set(account, sessions);
+    let lookup = sessions.get(sessionId);
+    if (!lookup) {
+        lookup = sync.inspectSessionById(sessionId).then(status => {
+            if (status !== 'missing') sessions.delete(sessionId);
+            return status;
+        }, err => { sessions.delete(sessionId); throw err; });
+        sessions.set(sessionId, lookup);
+    }
+    return lookup;
+}
+
 async function loadAttachmentDataUri(sessionId: string, ref: string): Promise<string | null> {
     const credentials = sync.getCredentials();
     if (!credentials) {
         warnAttachmentImageDiagnostic('no-credentials');
         return null;
+    }
+    if (!sync.encryption.getSessionBlobKey(sessionId)) {
+        const result = await hydrate(sessionId);
+        if (result !== 'ready') throw Error(result);
+        if (sync.getCredentials()?.token !== credentials.token) return null;
     }
     const blobKey = sync.encryption.getSessionBlobKey(sessionId);
     if (!blobKey) {
@@ -111,52 +149,32 @@ export type AttachmentImageState = {
 };
 
 export function useAttachmentImage(sessionId: string, ref: string | undefined): AttachmentImageState {
-    const [state, setState] = React.useState<AttachmentImageState>(() => {
-        if (!ref) return { uri: null, loading: false, error: null };
-        const cached = cache.get(ref);
-        return cached
-            ? { uri: cached, loading: false, error: null }
-            : { uri: null, loading: true, error: null };
-    });
-
+    const key = JSON.stringify([getServerUrl(), sync.encryption?.anonID, sessionId, ref]);
+    const [result, setResult] = React.useState<{ key: string; state: AttachmentImageState }>();
     React.useEffect(() => {
-        if (!ref) {
-            setState({ uri: null, loading: false, error: null });
-            return;
-        }
-        const cached = cache.get(ref);
-        if (cached) {
-            cache.delete(ref);
-            cache.set(ref, cached);
-            setState({ uri: cached, loading: false, error: null });
+        if (!ref) return;
+        const cached = cache.get(key);
+        if (cached && sync.encryption?.getSessionBlobKey(sessionId)) {
+            rememberInCache(key, cached);
+            setResult({ key, state: { uri: cached, loading: false, error: null } });
             return;
         }
         let cancelled = false;
-        setState({ uri: null, loading: true, error: null });
-
-        let promise = inFlight.get(ref);
+        let promise = inFlight.get(key);
         if (!promise) {
-            promise = loadAttachmentDataUri(sessionId, ref)
-                .finally(() => { inFlight.delete(ref); });
-            inFlight.set(ref, promise);
+            const account = sync.encryption;
+            promise = limited(async () => account === sync.encryption ? loadAttachmentDataUri(sessionId, ref) : null)
+                .finally(() => { inFlight.delete(key); });
+            inFlight.set(key, promise);
         }
-
-        promise.then((uri) => {
+        promise.then(uri => {
             if (cancelled) return;
-            if (uri) {
-                rememberInCache(ref, uri);
-                setState({ uri, loading: false, error: null });
-            } else {
-                setState({ uri: null, loading: false, error: 'decrypt_failed' });
-            }
-        }).catch((err) => {
-            if (cancelled) return;
-            const message = err instanceof Error ? err.message : 'unknown';
-            setState({ uri: null, loading: false, error: message });
+            if (uri) rememberInCache(key, uri);
+            setResult({ key, state: { uri, loading: false, error: uri ? null : 'decrypt_failed' } });
+        }).catch(err => {
+            if (!cancelled) setResult({ key, state: { uri: null, loading: false, error: err instanceof Error ? err.message : 'unknown' } });
         });
-
         return () => { cancelled = true; };
-    }, [sessionId, ref]);
-
-    return state;
+    }, [key, sessionId, ref]);
+    return result?.key === key ? result.state : { uri: null, loading: !!ref, error: null };
 }

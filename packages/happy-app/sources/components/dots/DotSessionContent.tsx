@@ -1,3 +1,4 @@
+import { DotOutputImages } from './DotOutputImages';
 import { DotInboxContext, disposition, workLabel, workReferenceLabel, type InboxWork } from './DotInbox';
 import type { InboxChange } from '@/sync/dotsWorkspaceCommand';
 import type { DotWorkReference } from '@slopus/happy-wire';
@@ -12,7 +13,7 @@ import { ActivityIndicator, Modal, Platform, Pressable, ScrollView, Text, TextIn
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { Modal as GlobalModal } from '@/modal';
 import { randomUUID } from 'expo-crypto';
-import { useRouter, type Href } from 'expo-router';
+import { useLocalSearchParams, useRouter, type Href } from 'expo-router';
 import { useFocusEffect } from '@react-navigation/native';
 import { useUnistyles } from 'react-native-unistyles';
 import { useNavigateToSession } from '@/hooks/useNavigateToSession';
@@ -672,6 +673,16 @@ export function DotSessionContent({ session, metadata, active, children, search,
             onAttachExisting={attachExistingFile}
             onQuoteDelivery={quoteDeliveryToChat}
             onOpenFilePreview={openTaskRoute}
+            onOpenOutput={row => {
+                if (row.dotSessionId === session.id && row.dotId === metadata.dotId) {
+                    setSearchTask({ id: row.taskId, title: row.title });
+                    openInboxTask(row.taskId);
+                } else {
+                    void sync.ensureSessionReady(row.dotSessionId).then(() => {
+                        if (memoryIsCurrent()) navigate(row.dotSessionId, { dotEntry: true, dotTaskId: row.taskId });
+                    }).catch(() => setError('无法打开原工作项，请刷新重试。'));
+                }
+            }}
             onFilesChanged={() => setFilesRefreshKey(v => v + 1)} />
         : <Text style={muted}>{data.ready ? '当前会话无法查看此 Dot 的文件。' : '正在读取文件…'}</Text>;
     const aboutSelected = panelTab === 'about';
@@ -898,6 +909,15 @@ export function DotSessionContent({ session, metadata, active, children, search,
         setTaskId(id); setShowTaskDetails(false);
         void data.selectWorkTask(id);
     };
+    const { dotTaskId } = useLocalSearchParams<{ dotTaskId?: string }>();
+    const openedTask = React.useRef<string | undefined>(undefined);
+    React.useEffect(() => {
+        if (!active || !own || !data.ready || !dotTaskId || !/^[a-f0-9-]{36}$/.test(dotTaskId)) return;
+        if (openedTask.current === dotTaskId) return;
+        openedTask.current = dotTaskId;
+        setSearchTask({ id: dotTaskId, title: '工作项' });
+        openInboxTask(dotTaskId);
+    }, [dotTaskId, active, own, data.ready]);
     const changeInbox = async (taskId: string, change: InboxChange) => {
         if (!memoryIsCurrent()) return;
         try {
@@ -1517,6 +1537,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
             {!selectedTask.inbox?.message && ['delegate', 'goal'].includes(selectedTask.kind) && <Text style={muted}>{selectedTask.businessVerification === 'mandate_verified'
                 ? 'Dot 已核对本次交付的验收依据'
                 : selectedTask.businessVerification === 'independent_agent_report' ? '已有独立执行会话提供的验收报告' : '业务验收尚未核验'}</Text>}
+            <DotOutputImages sessionId={selectedTask.executionSessionId} images={selectedTask.outputImages} turn={selectedTask.turnID} />
             {selectedTask.createRequestID || selectedTask.sendRequestID
                 ? active && !collectingWorkResult(selectedTask) && (selectedTask.executionSessionId || selectedTask.result) && <DotWorkReport key={selectedTask.id}
                     workspaceSessionId={metadata.workspaceSessionId} workspaceId={metadata.workspaceId} dotId={metadata.dotId}

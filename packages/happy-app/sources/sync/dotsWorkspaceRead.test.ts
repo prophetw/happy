@@ -136,3 +136,24 @@ it('supports both legacy and bounded paged work-report reads while validating bi
     mocks.rpc.mockResolvedValue({ ...baseReply, taskId: dotId, report: { status: 'ready', markdown: 'wrong task', truncated: false } });
     await expect(readDotWorkReport('workspace-session', requestId, binding, { paged: true })).rejects.toThrow('dots_work_report_unconfirmed');
 });
+
+it('validates the execution reference and merges time-ordered pages from available account workspaces', async () => {
+    const { accountOutputPage, readRecentOutputs } = await import('./dotsWorkspaceRead');
+    const sources = ['one','two','offline'].map((sessionId,i) => ({sessionId,workspaceId: String(i)}));
+    const taskId = '33333333-3333-4333-8333-333333333333';
+    mocks.rpc.mockImplementation(async (session: string, _: string, query: any) => {
+        if (session === 'offline') throw Error('offline');
+        return { ...query, ok: true, items: Array.from({ length: 14 }, (_,i) => ({
+            dotId: workspaceId, dotName: session, dotSessionId: 'dot', taskId, title: 'title', sessionId: session,
+            image: { name: 'output.png', size: 456, mimeType: 'image/png', seq: i + 3, sentSeq: 2, messageID: String(i),
+                turnID: 'turn', time: 200 - i * 2 + (session === 'two' ? 1 : 0),
+                ref: 'sessions/' + (session === 'wrong' ? 'other' : session) + '/attachments/' + taskId + '.enc' },
+        })) };
+    });
+    const page = await accountOutputPage(sources,requestId);
+    expect(page.items).toHaveLength(24);
+    expect(page.items.slice(0,3).map(r => r.sessionId)).toEqual(['two','one','two']);
+    expect(page.partial).toBe(true);
+    expect(page.next).toBe('0000000000000178:' + taskId + ':0000000000000014');
+    await expect(readRecentOutputs('wrong',workspaceId,requestId)).rejects.toThrow('binding_changed');
+});

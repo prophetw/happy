@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { workspaceDiscardCreateSchema, workspaceDiscardTaskSchema } from '@slopus/happy-wire';
 import { apiSocket } from './apiSocket';
-import { workInbox, dotSupplementReceipt, dotDispatchCatalog, dotDispatchDefaults, dotDispatchTarget, dotMachineProject, dotProjectSummary, dotProjectKey, dotProjectRevision, TestloopDotsSnapshotSchema, type DotDispatchTarget, type TestloopDotsSnapshot } from './testloopDots';
+import { outputImage, workInbox, dotSupplementReceipt, dotDispatchCatalog, dotDispatchDefaults, dotDispatchTarget, dotMachineProject, dotProjectSummary, dotProjectKey, dotProjectRevision, TestloopDotsSnapshotSchema, type DotDispatchTarget, type TestloopDotsSnapshot } from './testloopDots';
 
 export type DotWorkGroupPage = { offset: number; key: string };
 export type DotWorkViewQuery = {
@@ -40,9 +40,38 @@ export async function readDotsWorkspace(sessionId: string, request: ReadRequest)
     return parsed.data;
 }
 
+const recentOutput = z.object({
+    dotId: z.string().uuid(), dotName: z.string(), dotSessionId: z.string().min(1),
+    taskId: z.string().uuid(), title: z.string(), sessionId: z.string().min(1), image: outputImage,
+});
+export type OutputWorkspace = { workspaceId: string; sessionId: string };
+export type RecentOutput = z.infer<typeof recentOutput> & { workspace: OutputWorkspace };
+export async function readRecentOutputs(sessionId: string, workspaceId: string, requestId: string, dotId?: string, before?: string) {
+    const page = z.object({
+        ok: z.literal(true), requestId: z.string(), workspaceId: z.string(), dotId: z.string().optional(),
+        items: z.array(recentOutput).max(24), next: z.string().optional(),
+    }).parse(await requestWorkspaceRead(sessionId, { schemaVersion: 1, action: 'recent-outputs', workspaceId, requestId, dotId, before }));
+    if (page.workspaceId !== workspaceId || page.requestId !== requestId || page.dotId !== dotId
+        || page.items.some(row => (dotId && row.dotId !== dotId) || !row.image.ref.startsWith(`sessions/${row.sessionId}/attachments/`)))
+        throw Error('dot_output_binding_changed');
+    return { ...page, items: page.items.map(item => ({ ...item, workspace: { sessionId, workspaceId } })) };
+}
+
+// The same exclusive time/task/seq cursor is valid in every workspace.
+export async function accountOutputPage(workspaces: OutputWorkspace[], requestId: string, dotId?: string, before?: string) {
+    const pages = await Promise.allSettled(workspaces.map(w => readRecentOutputs(w.sessionId, w.workspaceId, requestId, dotId, before)));
+    const available = pages.flatMap(p => p.status === 'fulfilled' ? [p.value] : []);
+    if (!available.length) throw Error('dot_outputs_unavailable');
+    const cursor = (row: RecentOutput) => [String(row.image.time).padStart(16, '0'), row.taskId, String(row.image.seq).padStart(16, '0')].join(':');
+    const rows = available.flatMap(p => p.items).sort((a,b) => cursor(a) > cursor(b) ? -1 : cursor(a) < cursor(b) ? 1 : 0);
+    return { items: rows.slice(0,24), partial: available.length !== pages.length,
+        next: rows.length >= 24 && (rows.length > 24 || available.some(p => p.next)) ? cursor(rows[23]) : undefined };
+}
+
 const reportCards = z.object({
     ok: z.literal(true), eventId: z.string(), workspaceId: z.string(), dotId: z.string(), dotSessionId: z.string(),
     reports: z.array(z.object({ id: z.string().uuid(), title: z.string(), projectID: z.string(),
+        sessionId: z.string().optional(), outputImages: z.array(outputImage).optional(),
         at: z.string(), inbox: workInbox.optional() })).max(64),
 });
 export async function readReportCards(scope: { workspaceSessionId: string; workspaceId: string; dotId: string; dotSessionId: string },

@@ -62,6 +62,10 @@ import { hasBoundAgyFailure, installAutomationCreateExitProof } from './daemon/a
   if (!args.includes('--version') && !args.includes('-v')) {
   }
 
+  if (subcommand === 'deliver') {
+    const { deliverImage } = await import('./commands/deliver')
+    process.exit(await deliverImage(args.slice(1)))
+  }
   if (subcommand === 'doctor') {
     // Check for clean subcommand
     if (args[1] === 'clean') {
@@ -895,6 +899,7 @@ ${chalk.bold('happy')} - Claude Code On the Go
 ${chalk.bold('Usage:')}
   happy [options]         Start Claude with mobile control
   happy auth              Manage authentication
+  happy deliver <path>    Deliver a finished image from the current agent turn
   happy resume            Resume a previous Happy session by Happy session ID
   happy codex             Start Codex mode
   happy gemini            Start Gemini mode (ACP) [deprecated — use agy]

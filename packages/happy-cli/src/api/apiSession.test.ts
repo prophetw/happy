@@ -1114,7 +1114,7 @@ describe('ApiSessionClient v3 messages API migration', () => {
                 return {
                     data: {
                         ref: 'sessions/test-session-id/attachments/codex-image.enc',
-                        uploadUrl: 'https://server.test/v1/sessions/test-session-id/attachments/codex-image.enc',
+                        uploadUrl: 'https://public.test/home-relay/v1/sessions/test-session-id/attachments/codex-image.enc',
                         method: 'PUT',
                     },
                 };
@@ -1154,6 +1154,8 @@ describe('ApiSessionClient v3 messages API migration', () => {
             },
         });
 
+        expect(mockAxiosPut).toHaveBeenCalledWith('https://server.test/v1/sessions/test-session-id/attachments/codex-image.enc',
+            expect.any(Buffer), expect.objectContaining({ headers: expect.objectContaining({ Authorization: 'Bearer fake-token' }) }));
         const uploadBody = mockAxiosPut.mock.calls[0][1];
         const blobKey = await client.getBlobKey();
         expect(decryptBlob(new Uint8Array(uploadBody), blobKey)).toEqual(pngBytes);

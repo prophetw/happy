@@ -1,9 +1,11 @@
+import { RecentOutputs } from './DotOutputImages';
+import type { RecentOutput } from '@/sync/dotsWorkspaceRead';
 import * as React from 'react';
 import { ActivityIndicator, AppState, Image, Modal, Platform, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import * as DocumentPicker from 'expo-document-picker';
-import { cacheDirectory, getInfoAsync, writeAsStringAsync } from 'expo-file-system/legacy';
-import * as Sharing from 'expo-sharing';
+import { getInfoAsync } from 'expo-file-system/legacy';
+import { triggerFileDownload } from '@/utils/downloadAttachment';
 import type { Href } from 'expo-router';
 import { randomUUID } from 'expo-crypto';
 import { useUnistyles } from 'react-native-unistyles';
@@ -60,30 +62,6 @@ function isTextFile(name: string, mimeType: string): boolean {
         || /\.(txt|md|markdown|json|jsonl|csv|tsv|log|yaml|yml|toml|ini|env|xml|html?|css|js|jsx|ts|tsx|mjs|cjs|py|go|rs|java|c|cpp|h|sh|sql|diff|patch)$/i.test(name);
 }
 
-async function triggerFileDownload(name: string, bytes: Uint8Array, mimeType: string): Promise<void> {
-    const cleanName = safeFileName(name);
-    if (Platform.OS === 'web') {
-        const blob = new Blob([new Uint8Array(bytes)], { type: mimeType || 'application/octet-stream' });
-        const url = URL.createObjectURL(blob);
-        const anchor = document.createElement('a');
-        anchor.href = url;
-        anchor.download = cleanName;
-        document.body.appendChild(anchor);
-        anchor.click();
-        anchor.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 10_000);
-        return;
-    }
-    if (!cacheDirectory) throw new Error('无法写入本地缓存目录');
-    const target = `${cacheDirectory}dot_dl_${Date.now()}_${cleanName}`;
-    await writeAsStringAsync(target, encodeBase64(bytes), { encoding: 'base64' });
-    if (await Sharing.isAvailableAsync()) {
-        await Sharing.shareAsync(target, { mimeType, dialogTitle: cleanName });
-    } else {
-        GlobalModal.alert('已下载', `文件已暂存为 ${cleanName}`);
-    }
-}
-
 export function DotFilesPanel({
     scope,
     sessionId,
@@ -93,6 +71,7 @@ export function DotFilesPanel({
     onQuoteDelivery,
     onOpenFilePreview,
     onFilesChanged,
+    onOpenOutput,
 }: {
     scope: DotTodoScope;
     sessionId: string;
@@ -102,9 +81,11 @@ export function DotFilesPanel({
     onQuoteDelivery?: (delivery: DotDeliveryFile) => void;
     onOpenFilePreview?: (href: Href) => void;
     onFilesChanged?: () => void;
+    onOpenOutput: (item: RecentOutput) => void;
 }) {
     const { theme } = useUnistyles();
     const { colors } = theme, ink = dotPanelColors(theme);
+    const [outputs, setOutputs] = React.useState(false);
     const [list, setList] = React.useState<DotFileList>();
     const [query, setQuery] = React.useState('');
     const [activeQuery, setActiveQuery] = React.useState('');
@@ -415,8 +396,11 @@ export function DotFilesPanel({
     const hostIds = React.useMemo(() => new Set((list?.items ?? []).map(i => i.id)), [list?.items]);
 
     return <View testID="dot-files-panel" style={{ gap: 10 }}>
+        {outputs && visible && <RecentOutputs workspaceSessionId={scope.sessionId} workspaceId={scope.workspaceId} dotId={scope.dotId}
+            onClose={() => setOutputs(false)} onOpen={item => { setOutputs(false); onOpenOutput(item); }} />}
         <View style={rowStyle}>
             <Text style={{ color: colors.text, fontSize: 18, fontWeight: '600', flex: 1 }}>文件</Text>
+            {button('最近产出', () => setOutputs(true), '最近产出')}
             {button('刷新', () => void refresh(0, activeQuery), '刷新文件', false, uploading)}
             {button(uploading ? '上传中…' : '＋ 上传文件', handleUploadPress, '上传文件到当前 Dot', true, uploading)}
         </View>

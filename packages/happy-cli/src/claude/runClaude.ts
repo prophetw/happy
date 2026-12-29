@@ -1,3 +1,4 @@
+import { startImageDelivery } from '@/commands/deliver';
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { lstatSync, realpathSync } from 'node:fs';
@@ -348,6 +349,7 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
     const session = api.sessionSyncClient(response, { initialReceivedSeq: wakeAfterSeq ?? deliveryCursor ?? 0,
         ...(workspaceID || sleepScope ? { requireOutboxReceipts: true } : {}),
         ...(wakeAfterSeq !== undefined ? { deferMessageReception: true } : {}) });
+    startImageDelivery(() => session);
     const taskSleep = sleepScope && createTaskIdleSleep(session, response, wakeAfterSeq, {
         policy: sleepPolicy,
         ordinary: typeof sleepScope !== 'string',

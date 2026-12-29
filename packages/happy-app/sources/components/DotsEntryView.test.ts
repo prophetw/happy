@@ -23,6 +23,7 @@ const mocks = vi.hoisted(() => {
     };
 });
 
+vi.mock('@/components/dots/DotOutputImages', () => ({ RecentOutputs: () => null }));
 vi.mock('@/auth/AuthContext', () => ({ useAuth: () => mocks.auth }));
 vi.mock('react-native', async () => {
     const module = await import('react');

@@ -1,3 +1,4 @@
+import { startImageDelivery } from '@/commands/deliver';
 import { createRestrictedTaskClient, startInspectionServer } from './restrictedTask';
 import { releaseOwnProcessTree, snapshotOwnedDescendants, taskRunnerProcessesIdle, type ProcessProbe } from './taskSleepProcesses';
 import { isOrdinarySleepSession } from '@/daemon/sessionSleepPolicy';
@@ -312,6 +313,7 @@ export async function runCodex(opts: {
         }
     });
     session = initialSession;
+    startImageDelivery(() => session);
 
     const runningMetadata = (current: Metadata): Metadata => {
         const slashCommands = new Set(current.slashCommands ?? []);

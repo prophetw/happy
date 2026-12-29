@@ -1,3 +1,4 @@
+import { startImageDelivery } from '@/commands/deliver';
 import { redact } from 'happy-agent/automation';
 import { ensureSessionDeliveryCursor, readSessionDeliveryCursor } from '@/claude/sessionDeliveryCursor';
 import fs from 'node:fs';
@@ -208,6 +209,7 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
     },
   });
   session = initialSession;
+  startImageDelivery(() => session);
   if (reconnecting) {
     session.suppressNextArchiveSignal();
     // Legacy sessions have no delivery receipt. Reuse the established legacy

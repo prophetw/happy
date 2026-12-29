@@ -4,7 +4,7 @@ import { Journal, hash, type RecordEntry } from './journal';
 import { ControlError, type MessagePage, type Transport } from './relay';
 import type { DecryptedSession } from '../api';
 import { launchAgents, taskOptionsSchema } from './rest/options';
-import { extractTurnToolSeq, obj, projectMessage, manualInput, queuedManualInput, readLatestTurn, readTurnResult, type TurnWindow } from './sessionRead';
+import { collectImage, extractTurnToolSeq, obj, projectMessage, manualInput, queuedManualInput, readLatestTurn, readTurnResult, type TurnWindow } from './sessionRead';
 import { projectSessionSleep } from '@slopus/happy-wire';
 import { isAbsoluteSystemPath } from './rest/pathUtils';
 
@@ -359,8 +359,11 @@ export class AutomationControl {
             const schedulingCodexThread = forScheduling && method === 'sessions.status' && metadata.flavor === 'codex'
                 && typeof metadata.codexThreadId === 'string' ? metadata.codexThreadId : undefined;
             const includeSchedulingEvidence = forScheduling && method === 'sessions.status';
-            const project = (message: MessagePage['messages'][number]) =>
-                projectMessage(message, includeServiceErrors, schedulingCodexThread, false, includeSchedulingEvidence);
+            const outputImages: Parameters<typeof collectImage>[2] = [];
+            const project = (message: MessagePage['messages'][number]) => {
+                if (requestedTurn) collectImage(message, requestedTurn, outputImages);
+                return projectMessage(message, includeServiceErrors, schedulingCodexThread, false, includeSchedulingEvidence);
+            };
             if (publicRead) {
                 if (requestedTurn) {
                     const page = await readPublicPage((after, size) => this.transport.messages(session, after, size), cursor, limit, project, {
@@ -374,6 +377,7 @@ export class AutomationControl {
                     const atEnd = end && end.seq === this.resultWindow?.cursor;
                     return { sessionID, turnID: requestedTurn, attribution: 'session_turn_only', ready: !!end,
                         outcome: end?.kind === 'turn' ? end.state : 'unknown', messages: evidence,
+                        ...(outputImages.length ? { outputImages } : {}),
                         ...(evidence.some(m => 'truncated' in m && m.truncated) ? { truncated: true } : {}),
                         ...(page.omittedCount ? { omittedCount: page.omittedCount } : {}),
                         ...(page.lastToolSeq ? { lastToolSeq: page.lastToolSeq } : {}),
@@ -415,6 +419,7 @@ export class AutomationControl {
                 const atEnd = end && end.seq === this.resultWindow?.cursor;
                 return { sessionID, turnID: requestedTurn, attribution: 'session_turn_only', ready: !!end,
                     outcome: end?.kind === 'turn' ? end.state : 'unknown', messages: evidence,
+                    ...(outputImages.length ? { outputImages } : {}),
                     ...(evidence.some(m => 'truncated' in m && m.truncated) ? { truncated: true } : {}),
                     nextCursor: atEnd ? end.seq : page.messages.at(-1)?.seq ?? cursor, hasMore: atEnd ? false : page.hasMore };
             }

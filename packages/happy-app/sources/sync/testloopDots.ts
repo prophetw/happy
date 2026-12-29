@@ -322,7 +322,15 @@ export const workInbox = z.object({
     version: uuid, state: z.enum(['open', 'handled', 'parked', 'linked']), at: z.string(),
     nextId: uuid.optional(), message: z.object({ id: z.string(), excerpt: z.string(), createdAt: z.string() }).optional(),
 });
+export const outputImage = z.object({
+    ref: z.string().regex(/^sessions\/[\w.-]{1,128}\/attachments\/[\da-f-]{36}\.enc$/),
+    name: z.string().min(1).max(180), mimeType: z.string(), size: z.number().int().positive(),
+    turnID: z.string(), messageID: z.string(), time: z.number(), seq: z.number(), sentSeq: z.number(),
+}).refine(image => image.seq > image.sentSeq);
+export type OutputImage = z.infer<typeof outputImage>;
+
 const workDetail = workSummary.extend({
+    outputImages: z.array(outputImage).optional(),
     inbox: workInbox.optional(), previousId: uuid.optional(),
     resultPreview: z.string().max(72).optional(), originalTitle: z.string().max(200).optional(),
     mandateStatus: z.string().max(80).optional(),

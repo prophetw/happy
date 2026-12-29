@@ -21,6 +21,16 @@ export function AttachmentImagePreview({ uri, name, onClose }: {
     name: string;
     onClose: () => void;
 }) {
+    const [saveError, setSaveError] = React.useState(false);
+    const save = async () => {
+        try {
+            const { triggerFileDownload } = await import('@/utils/downloadAttachment');
+            const { decodeBase64 } = await import('@/encryption/base64');
+            const comma = uri.indexOf(',');
+            await triggerFileDownload(name, decodeBase64(uri.slice(comma + 1)), uri.slice(5, uri.indexOf(';')));
+            setSaveError(false);
+        } catch { setSaveError(true); }
+    };
     const insets = useSafeAreaInsets();
     const [viewport, setViewport] = React.useState({ width: 0, height: 0 });
     const [imageSize, setImageSize] = React.useState({ width: 0, height: 0 });
@@ -78,10 +88,14 @@ export function AttachmentImagePreview({ uri, name, onClose }: {
             <GestureHandlerRootView style={styles.container}>
                 <View style={[styles.header, { paddingTop: insets.top + 8, paddingLeft: insets.left + 16, paddingRight: insets.right + 8 }]}>
                     <Text numberOfLines={1} style={styles.filename}>{name}</Text>
+                    <Pressable onPress={save} accessibilityRole="button" accessibilityLabel="保存图片" style={styles.close}>
+                        <Ionicons name="download-outline" size={24} color="#fff" />
+                    </Pressable>
                     <Pressable onPress={onClose} accessibilityRole="button" accessibilityLabel={t('common.back')} style={styles.close}>
                         <Ionicons name="close" size={28} color="#fff" />
                     </Pressable>
                 </View>
+                {saveError && <Text accessibilityRole="alert" style={{ color: '#fff' }}>保存失败，请重试</Text>}
                 <View style={[styles.container, { marginBottom: insets.bottom }]}>
                     <GestureDetector gesture={Gesture.Simultaneous(pinch, pan, doubleTap)} touchAction="none">
                         <View

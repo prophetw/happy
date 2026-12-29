@@ -1,3 +1,4 @@
+import { startImageDelivery } from '@/commands/deliver';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { ApiClient } from '@/api/api';
@@ -653,6 +654,7 @@ export async function runAcp(opts: {
       },
     });
   session = initialSession;
+  startImageDelivery(() => session);
   const taskSleep = sleepWorkspace && response ? createTaskIdleSleep(session, response, wakeAfterSeq, {
     policy: sleepPolicy,
     ordinary: typeof sleepWorkspace !== 'string',

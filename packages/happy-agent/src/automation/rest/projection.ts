@@ -1,5 +1,6 @@
 import { dispatchModelOptionsSchema, sessionSleepStatusSchema, workspaceLocalMainSchema } from '@slopus/happy-wire';
 import { z } from 'zod';
+import { deliveredImage } from '../sessionRead';
 import { questionForm } from './question';
 import { createReceiptErrorCode, createWorkspaceFailure, redact } from '../control';
 import { ApiError, identifier } from './schema';
@@ -77,6 +78,11 @@ export function projectResponse(input: unknown, remoteRef = false): Record<strin
         if (Array.isArray(value)) { if (value.length > 500) throw new ApiError('INVALID_WORKER_RESPONSE', 502); return value.map(v => project(v, depth+1,key)); }
         if (!value || typeof value !== 'object') return undefined;
         const projected = Object.fromEntries(Object.entries(value).filter(([k]) => fields.has(k)).map(([k,v]) => [k, project(v, depth+1,k)]));
+        if (depth === 1 && key === 'data' && 'outputImages' in value && projected.attribution === 'session_turn_only') {
+            const images = z.array(deliveredImage).max(32).parse(value.outputImages);
+            projected.outputImages = images.filter(image => image.turnID === projected.turnID
+                && image.ref.startsWith(`sessions/${projected.sessionID}/attachments/`));
+        }
         if (key === 'messages' && projected.kind === 'turn' && projected.state === 'running'
             && projected.source === 'manual' && 'inputSeq' in value && typeof value.inputSeq === 'number'
             && Number.isSafeInteger(value.inputSeq) && value.inputSeq > 0 && typeof projected.seq === 'number'

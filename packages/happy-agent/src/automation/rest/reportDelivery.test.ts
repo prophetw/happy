@@ -378,3 +378,21 @@ describe('protocol-based final reply separation & bounded lossless paging', () =
         expect(direct.ready).toBe(false);
     });
 });
+
+it('preserves only explicit agent files from the bound result across Worker and Control projections', async () => {
+    const { projectResponse } = await import('./projection');
+    const id = 'deliver:' + 'a'.repeat(64);
+    const ev = { t: 'file', mimeType: 'image/png', name: '结果.png', size: 42,
+        ref: 'sessions/s1/attachments/12345678-1234-4567-8910-123456789abc.enc' };
+    const file = (seq: number, turn = 't1', extra = {}) => ({
+        ...agentRow(seq, ev, turn, { id, time: 100, ...extra }), localId: id,
+    });
+    const { control } = setupControl([turnStart(2), file(3, 't1', { role: 'user' }), file(4, 'other'),
+        file(5, 't1', { subagent: 'other' }), agentRow(6, ev), file(7), textRow(8, 'done'), turnEnd(9)]);
+    for (const opts of [{ view: 'compact' }, { cursor: 1 }]) {
+        const reply = await control.handle({ version: 1, method: 'sessions.result', sessionID: 's1', turnID: 't1', ...opts });
+        expect(projectResponse(projectResponse(reply))).toMatchObject({ data: { ready: true, outputImages: [
+            { seq: 7, turnID: 't1', messageID: 'm7', name: ev.name, ref: ev.ref },
+        ] } });
+    }
+});

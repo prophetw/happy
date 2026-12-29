@@ -159,7 +159,7 @@ describe('sent image preview', () => {
         act(() => tree.root.findByType('Pressable').props.onPress());
         const modal = tree.root.findByType('Modal');
         act(() => method === 'close button'
-            ? modal.findByType('Pressable').props.onPress()
+            ? modal.findByProps({ accessibilityLabel: 'common.back' }).props.onPress()
             : modal.props.onRequestClose());
         expect(tree.root.findAllByType('Modal')).toHaveLength(0);
         act(() => tree.root.findByType('Pressable').props.onPress());
