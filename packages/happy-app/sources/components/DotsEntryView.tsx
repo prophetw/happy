@@ -44,7 +44,7 @@ export function DotsEntryView({ topContentInset = 0 }: { topContentInset?: numbe
         for (const session of Object.values(storage.getState().sessions)) {
             const binding = readTestloopDotsMetadata(session.metadata);
             if (!binding) continue;
-            parts.push([session.id, binding.kind, binding.workspaceId, session.metadataVersion, session.updatedAt, session.active ? 1 : 0].join(':'));
+            parts.push([session.id, binding.kind, binding.workspaceId, session.metadataVersion, manageMode ? session.updatedAt : 0, session.active ? 1 : 0].join(':'));
         }
         parts.sort();
         return parts.join('|');
@@ -66,19 +66,21 @@ export function DotsEntryView({ topContentInset = 0 }: { topContentInset?: numbe
         });
     }, [scope, sameAccount]);
 
-    const refresh = React.useCallback(async () => {
+    const refresh = React.useCallback(async (localOnly = false) => {
         const operation = navigation.begin();
         if (!operation) return;
         inFlight.current?.abort();
         const controller = new AbortController(); inFlight.current = controller;
         const current = () => operation.isCurrent() && !controller.signal.aborted && sameAccount();
-        setState({ scope, phase: 'loading', workspaces: [], unresolved: 0 });
+        // A live Dot can change several times during one account directory scan.
+        // Keep the chooser actionable while reflecting already synced changes.
+        if (!localOnly) setState({ scope, phase: 'loading', workspaces: [], unresolved: 0 });
         if (!sameAccount()) {
             setState({ scope, phase: 'error', workspaces: [], unresolved: 0 }); return;
         }
         try {
             const result = await discoverDotsWorkspaces({
-                refreshSessions: signal => sync.refreshDotsSessions(signal),
+                refreshSessions: signal => localOnly ? Promise.resolve() : sync.refreshDotsSessions(signal),
                 readSessions: () => Object.values(storage.getState().sessions),
                 ensureSessionReady: id => sync.ensureSessionReady(id),
                 readSession: id => storage.getState().sessions[id],
@@ -115,7 +117,7 @@ export function DotsEntryView({ topContentInset = 0 }: { topContentInset?: numbe
         if (dotsSignature === previous) return;
         const currentView = state?.scope === scope ? state : null;
         if (!currentView || ['loading', 'opening', 'workspace'].includes(currentView.phase)) return;
-        const timer = setTimeout(() => { void refresh(); }, 150);
+        const timer = setTimeout(() => { void refresh(currentView.phase === 'choices'); }, 150);
         return () => clearTimeout(timer);
     }, [dotsSignature, state, scope, refresh]);
 

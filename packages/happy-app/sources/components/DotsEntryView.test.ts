@@ -72,6 +72,7 @@ vi.mock('@/sync/testloopDotsEntry', async (importOriginal) => {
     return { ...actual, discoverDotsWorkspaces: (...args: any[]) => mocks.discover(...args) };
 });
 
+import { sync } from '@/sync/sync';
 import { DotsEntryView } from './DotsEntryView';
 
 const workspaceSession = {
@@ -129,4 +130,32 @@ it('waits for a newly synced local workspace and does not push API Key setup whe
     });
     expect(mocks.discover.mock.calls.length).toBeGreaterThan(callsAfterEmpty);
     expect(renderer.toJSON()?.type).toBe('MockWorkspacePanel');
+});
+
+it('keeps recent outputs available when ongoing activity updates a multi-workspace directory', async () => {
+    const choices = [choice, { ...choice, sessionId: 'manager-2', workspaceId: '22222222-2222-4222-8222-222222222222' }];
+    mocks.sessions['manager-1'] = workspaceSession;
+    vi.mocked(sync.refreshDotsSessions).mockClear();
+    let finish!: () => void;
+    mocks.discover.mockImplementation(async (deps: any) => {
+        await deps.refreshSessions();
+        if (mocks.discover.mock.calls.length > 1) await new Promise<void>(resolve => { finish = resolve; });
+        return { canceled: false, workspaces: choices, unresolved: 0 };
+    });
+    let renderer: any;
+    await act(async () => { renderer = create(React.createElement(DotsEntryView)); });
+    expect(textOf(renderer.toJSON())).toContain('最近产出');
+    const update = async (metadataVersion: number) => {
+        mocks.sessions['manager-1'] = { ...workspaceSession, updatedAt: 100, metadataVersion };
+        await act(async () => { mocks.notify(); });
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 200)); });
+    };
+    await update(2);
+    expect(mocks.discover).toHaveBeenCalledTimes(1);
+    await update(3);
+    expect(mocks.discover).toHaveBeenCalledTimes(2);
+    expect(sync.refreshDotsSessions).toHaveBeenCalledTimes(1);
+    expect(textOf(renderer.toJSON())).toContain('最近产出');
+    await act(async () => { finish(); });
+    await act(async () => { renderer.unmount(); });
 });
