@@ -417,10 +417,10 @@ export const SettingsView = React.memo(function SettingsView({
                 {!simple && <Item title="Dots 连接与授权" subtitle="管理 MCP 服务和各个 Dot 可用的工具"
                     icon={<Ionicons name="key-outline" size={29} color="#6650b7" />}
                     onPress={() => router.push({ pathname: '/dots', params: { connections: '1' } })} />}
-                {!simple && auth.isAuthenticated && <Item title="全局指令" subtitle="仅给本账号所有 Dot 自己使用（不自动传给接单方）"
+                {!simple && auth.isAuthenticated && <Item title="全局偏好" subtitle="所有 Dot 都遵循的要求"
                     icon={<Ionicons name="document-text-outline" size={29} color="#6650b7" />}
                     onPress={() => router.push('/settings/global-instructions' as Href)} />}
-                {!simple && auth.isAuthenticated && <Item title="接单指令" subtitle="仅发给派发出去的接单 Agent（账号级默认，可选，留空不附）"
+                {!simple && auth.isAuthenticated && <Item title="通用执行要求" subtitle="所有 Dot 派出的任务都遵循"
                     icon={<Ionicons name="send-outline" size={29} color="#6650b7" />}
                     onPress={() => router.push('/settings/worker-instructions' as Href)} />}
                 {!simple && auth.isAuthenticated && <Item title="Dot 派发模型" subtitle="按机器设置模型、推理档位和权限，或继承账号默认值"

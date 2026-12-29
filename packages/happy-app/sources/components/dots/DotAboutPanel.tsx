@@ -3,7 +3,7 @@ import { Pressable, Text, View } from 'react-native';
 import { useUnistyles } from 'react-native-unistyles';
 import { randomUUID } from 'expo-crypto';
 import { DOT_WORKER_INSTRUCTIONS_MAX_LENGTH } from '@slopus/happy-wire';
-import { dotWorkspaceInstruction, type DotDispatchChange, type DotDispatchValue, type DotMachineProject, type TestloopDot } from '@/sync/testloopDots';
+import { dispatchModelEfforts, dispatchModelLabel, dotWorkspaceInstruction, type DotDispatchChange, type DotDispatchValue, type DotMachineProject, type TestloopDot } from '@/sync/testloopDots';
 import type { DotsWorkspaceCommandResult } from '@/sync/dotsWorkspaceCommand';
 import { stripMarkdown } from '@/utils/messageUtils';
 import { Ionicons } from '@expo/vector-icons';
@@ -172,9 +172,9 @@ export function DotAboutPanel({ simple = false, machinesOpen, setMachinesOpen, c
             setWorkerEdit(null);
         } else if (workerResult.status === 'rejected') {
             const error = workerResult.error === 'dot_worker_instruction_intervening_edit'
-                ? '接单补充已在其他位置更新。草稿已保留，请核对当前正文。'
+                ? '执行要求已在其他位置更新。草稿已保留，请核对当前正文。'
                 : workerResult.error === 'assistant_dot_binding_changed' ? '此 Dot 的会话已变化。草稿已保留。'
-                    : '接单补充未保存。草稿已保留，可以重试。';
+                    : '执行要求未保存。草稿已保留，可以重试。';
             setWorkerEdit({ ...workerDraft, requestId: undefined, error });
         }
     }, [workerDraft, workerResult]);
@@ -249,7 +249,7 @@ export function DotAboutPanel({ simple = false, machinesOpen, setMachinesOpen, c
         if (workerSaving.current !== requestId) return;
         workerSaving.current = null;
         setWorkerEdit(current => current?.requestId === requestId && current.scope === workerDraft.scope
-            ? { ...current, requestId: undefined, error: '接单补充未能提交。草稿已保留，可以重试。' } : current);
+            ? { ...current, requestId: undefined, error: '执行要求未能提交。草稿已保留，可以重试。' } : current);
     };
     const saveDispatch = async () => {
         if (!canSaveDispatch || !dispatchEditor || !dispatchDraft || dispatchSaving.current) return;
@@ -403,13 +403,14 @@ export function DotAboutPanel({ simple = false, machinesOpen, setMachinesOpen, c
         setReading(null);
         setWorkerEdit({ scope: workerEditor.scope, original: dotWorkerInstruction, text: dotWorkerInstruction });
     } : undefined;
-    const dutyScope = '仅用于本 Dot 的对话与派单判断，不会自动发给接单 Agent。';
-    const workerScope = '仅发给本 Dot 的接单 Agent。留空保存即可清空，不改变权限或派活范围。';
+    const dutyScope = '仅用于本 Dot 的对话与派单判断，不会自动附给派出的任务。';
+    const workerVersion = dot.workerInstructionVersion ?? (dotWorkerInstruction ? 1 : -1);
+    const workerScope = '当前 Dot 派出的新任务会同时收到通用执行要求和这里的补充。首次派发时确定版本，不改变权限。留空保存即可清空。';
     const entries = {
-        global: { title: '全局指令', scope: '账号下所有 Dot', source: globalInstructions, edit: global?.openEditor },
-        account: { title: '账号级接单指令', scope: '所有 Dot 的接单 Agent', source: workerAccountInstructions, edit: workerGlobal?.openEditor },
-        worker: { title: '本 Dot 接单补充', scope: '仅本 Dot 的接单 Agent',
-            source: { value: { text: dotWorkerInstruction, version: dot.workerInstructionVersion ?? (dotWorkerInstruction ? 1 : -1) }, reload: undefined },
+        global: { title: '全局偏好', scope: '所有 Dot 都遵循的要求', source: globalInstructions, edit: global?.openEditor },
+        account: { title: '通用执行要求', scope: '所有 Dot 派出的任务都遵循', source: workerAccountInstructions, edit: workerGlobal?.openEditor },
+        worker: { title: '执行要求', scope: '为当前 Dot 派出的任务补充要求',
+            source: { value: { text: dotWorkerInstruction, version: workerVersion }, reload: undefined },
             edit: startWorker },
     };
     const card = { backgroundColor: colors.surfaceHigh, paddingHorizontal: 14, borderRadius: 14 };
@@ -419,7 +420,7 @@ export function DotAboutPanel({ simple = false, machinesOpen, setMachinesOpen, c
         const { title, scope, source } = entries[key];
         const { value } = source;
         const status = value === undefined ? '读取中…' : value === null ? '读取失败，重试'
-            : [value.text.trim() ? '已设置' : '未设置', value.version >= 0 ? 'v' + value.version : ''].filter(Boolean).join(' · ');
+            : value.text.trim() ? '已设置' : '未设置';
         return <Pressable accessibilityRole="button" accessibilityLabel={'查看' + title}
             disabled={value === undefined} onPress={value === null ? source.reload : () => setReading(key)}
             style={[row, { paddingVertical: 12, borderTopWidth: divider ? 1 : 0, borderColor: colors.divider }]}>
@@ -427,7 +428,7 @@ export function DotAboutPanel({ simple = false, machinesOpen, setMachinesOpen, c
             <View style={{ flex: 1, gap: 3 }}>
                 <View style={{ ...row, flexWrap: 'wrap', justifyContent: 'space-between', rowGap: 2 }}>
                     <Text style={subheading}>{title}</Text>
-                    <Text style={muted}>{status}</Text>
+                    <Text style={[muted, { fontSize: 12, flexShrink: 0 }]}>{status}</Text>
                 </View>
                 <Text style={muted}>{scope}</Text>
             </View>
@@ -437,10 +438,22 @@ export function DotAboutPanel({ simple = false, machinesOpen, setMachinesOpen, c
     const machine = config?.machines.find(m => m.machineID === config.defaultMachineID);
     const issues = config?.machines.filter(m => m.enabled && (unavailableMachineReason(m) || m.taskBlocker || m.catalogUnavailable)) ?? [];
     const defaultIssue = machine && (unavailableMachineReason(machine) || (machine.taskBlocker ? '派活受阻' : null));
-    const fallback = defaultMachineID ? '默认 · ' + machineLabel(defaultMachineID, undefined, true) : '默认派活设置';
-    const summary = !unified ? fallback : !config ? (defaultMachineID ? fallback : configLoading ? '读取中…' : '未能读取，点击重试')
+    const fallback = defaultMachineID ? '默认 · ' + machineLabel(defaultMachineID, undefined, true) : '未指定默认机器';
+    const machineSummary = !unified ? fallback : !config ? (defaultMachineID ? fallback : configLoading ? '读取中…' : '未能读取，点击重试')
         : machine ? '默认 · ' + machineLabel(machine.machineID, machine.name, true)
         : config.defaultMachineID ? '默认机器不可用' : config.machines.length ? '未指定默认机器' : '暂无可用机器';
+    const defaults = machine?.defaultDispatch;
+    const catalog = machine?.catalog;
+    const agent = catalog?.agents.find(item => item.agent === (defaults?.agent ?? catalog.defaultAgent));
+    const model = dispatchModelLabel(agent, defaults?.model ?? agent?.defaultModel);
+    const reasoning = dispatchModelEfforts(catalog, agent, defaults?.model);
+    const effort = defaults?.effort ?? reasoning.defaultEffort;
+    const summary = machine ? [
+        machineSummary,
+        model ? model + (machine.explicitDefaultDispatch?.model ? '' : '（继承）') : '继承默认模型',
+        effort ? '强度 ' + effort + (machine.explicitDefaultDispatch?.effort ? '' : '（继承）')
+            : reasoning.known && !reasoning.values.length ? null : '强度待确认',
+    ].filter(Boolean).join(' · ') : machineSummary;
     const current = workerDraft ? entries.worker : reading && reading !== 'duty' ? entries[reading] : null;
 
     return <View testID="dot-about-panel" style={{ gap: 12, paddingBottom: 16 }}>
@@ -464,24 +477,32 @@ export function DotAboutPanel({ simple = false, machinesOpen, setMachinesOpen, c
                 {!draft && !reading && startDuty && editButton('编辑职责', startDuty, editor?.blocked, true)}
             </View>
         </View>
-        {!simple && <View testID="dot-about-worker-section" style={card}>
-            {global && entry('global', 'globe-outline')}
-            {workerGlobal && entry('account', 'people-outline', !!global)}
-            {(workerEditor || !!dotWorkerInstruction) && entry('worker', 'document-text-outline', !!workerGlobal || !!global)}
-        </View>}
-        {!simple && <Pressable accessibilityRole="button" accessibilityLabel="机器与派活" onPress={() => setMachinesOpen(true)}
-            style={[card, row, { paddingVertical: 14 }]}>
-            <Ionicons name="desktop-outline" size={19} color={colors.textLink} />
-            <View style={{ flex: 1, gap: 3 }}>
-                <Text style={subheading}>机器与派活</Text>
-                <Text numberOfLines={2} style={muted}>{summary}</Text>
-                {unified && !config && defaultMachineID && !configLoading && <Text style={errorText}>机器状态读取失败，点击重试</Text>}
-                {unified && (defaultIssue || issues.length > 0) && <Text style={{ ...muted, color: dotPanelColors(theme).attention }}>
-                    {[defaultIssue && '默认机器' + defaultIssue, issues.length > 0 && issues.length + ' 台异常'].filter(Boolean).join(' · ')}
-                </Text>}
+        {!simple && (global || workerGlobal) && <>
+            <Text accessibilityRole="header" style={subheading}>通用设置 · 所有 Dot 生效</Text>
+            <View testID="dot-about-worker-section" style={card}>
+                {global && entry('global', 'globe-outline')}
+                {workerGlobal && entry('account', 'people-outline', !!global)}
             </View>
-            {chevron}
-        </Pressable>}
+        </>}
+        {!simple && <>
+            <Text accessibilityRole="header" style={subheading}>当前 Dot 设置</Text>
+            <View style={card}>
+                {(workerEditor || !!dotWorkerInstruction) && entry('worker', 'document-text-outline')}
+                <Pressable accessibilityRole="button" accessibilityLabel="执行机器与模型" onPress={() => setMachinesOpen(true)}
+                    style={[row, { paddingVertical: 14, borderTopWidth: workerEditor || dotWorkerInstruction ? 1 : 0, borderColor: colors.divider }]}>
+                    <Ionicons name="desktop-outline" size={19} color={colors.textLink} />
+                    <View style={{ flex: 1, gap: 3 }}>
+                        <Text style={subheading}>执行机器与模型</Text>
+                        <Text style={muted}>{summary}</Text>
+                        {unified && !config && defaultMachineID && !configLoading && <Text style={errorText}>机器状态读取失败，点击重试</Text>}
+                        {unified && (defaultIssue || issues.length > 0) && <Text style={{ ...muted, color: dotPanelColors(theme).attention }}>
+                            {[defaultIssue && '默认机器' + defaultIssue, issues.length > 0 && issues.length + ' 台异常'].filter(Boolean).join(' · ')}
+                        </Text>}
+                    </View>
+                    {chevron}
+                </Pressable>
+            </View>
+        </>}
         {(reading === 'duty' || draft) && <DotInstructionDocument title="Dot 职责" scope={dutyScope} saved={instruction}
             onClose={close} onEdit={startDuty} editLabel="编辑职责" blocked={editor?.blocked}
             edit={draft ? {
@@ -494,15 +515,18 @@ export function DotAboutPanel({ simple = false, machinesOpen, setMachinesOpen, c
                 rebase: changed && !draft.requestId ? () => setEdit({ ...draft, original: instruction, error: undefined }) : undefined,
             } : undefined} />}
         {current && <DotInstructionDocument title={current.title}
-            scope={current === entries.worker ? workerScope : current.scope}
+            scope={current === entries.worker
+                ? workerScope + (workerDraft ? '\n例如，修改 Dot 功能后，同步更新 Web 和 iOS' : '')
+                    + (workerVersion >= 0 ? '\n当前版本 · v' + workerVersion : '')
+                : current.scope}
             saved={current.source.value?.text ?? ''} onClose={close}
             onEdit={current.edit && (() => { setReading(null); current.edit?.(); })}
-            editLabel={reading === 'worker' ? '编辑接单补充' : '编辑' + current.title}
+            editLabel={'编辑' + current.title}
             blocked={reading === 'worker' && workerEditor?.blocked}
             edit={workerDraft ? {
-                testID: 'dot-about-worker-instruction-editor', label: '接单补充', text: workerDraft.text,
+                testID: 'dot-about-worker-instruction-editor', label: '执行要求', text: workerDraft.text,
                 original: workerDraft.original, limit: DOT_WORKER_INSTRUCTIONS_MAX_LENGTH,
-                error: workerDraft.error || (workerTooLong ? '接单补充超过字数限制。' : workerOriginalChanged && !workerDraft.requestId ? '接单补充已在其他位置更新。' : undefined),
+                error: workerDraft.error || (workerTooLong ? '执行要求超过字数限制。' : workerOriginalChanged && !workerDraft.requestId ? '执行要求已在其他位置更新。' : undefined),
                 blocked: !!workerEditor?.blocked || workerOriginalChanged || workerTooLong || normalizedWorkerDraft === workerDraft.original,
                 onChange: text => setWorkerEdit({ ...workerDraft, text, error: undefined }),
                 onSave: () => void saveWorker(),

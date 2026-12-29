@@ -192,11 +192,11 @@ export default function RootLayout() {
             />
             <Stack.Screen
                 name="settings/global-instructions"
-                options={{ headerTitle: '全局指令' }}
+                options={{ headerTitle: '全局偏好' }}
             />
             <Stack.Screen
                 name="settings/worker-instructions"
-                options={{ headerTitle: '接单指令' }}
+                options={{ headerTitle: '通用执行要求' }}
             />
             <Stack.Screen
                 name="settings/dispatch-models"

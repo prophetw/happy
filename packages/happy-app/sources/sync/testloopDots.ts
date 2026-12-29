@@ -170,7 +170,7 @@ const projectErrors: Record<string, string> = {
     dot_project_setup_required: '此机器尚未启用项目授权。请检查该机器的项目执行器配置，再刷新项目。',
     dot_shortcut_invalid_path: '快捷目录必须是有效的绝对路径（不能含相对跳转或控制字符）。',
     DOT_MACHINE_NOT_ALLOWED: '该机器未在此 Dot 启用，无法设为默认机器或派活。',
-    DOT_PERMISSION_NOT_ALLOWED: '此 Dot 未授权该权限，请在「机器与派活」检查权限范围。',
+    DOT_PERMISSION_NOT_ALLOWED: '此 Dot 未授权该权限，请在「执行机器与模型」检查权限范围。',
     DOT_AGENT_NOT_ALLOWED: '所选默认 Agent 不在此 Dot 为该机器勾选的可用范围内。',
     DOT_EXECUTOR_NOT_ISOLATED: '该机器当前启用了目录限制或保留了目录撤销，但执行器无法隔离目录，已被拦截。',
     DOT_DIRECTORY_DENIED: '该目录不在此 Dot 在该机器的允许范围内，或已被撤销访问。',
@@ -185,7 +185,7 @@ const projectErrors: Record<string, string> = {
 };
 export const dotProjectError = (code: string) => Object.hasOwn(projectErrors, code) ? projectErrors[code] : undefined;
 const dotCloneModuleLabels: Record<DotCloneModule, string> = {
-    instructions: '指令与接单补充',
+    instructions: '职责与执行要求',
     dispatch: '派活策略',
     mcpAndProjects: 'MCP 与项目授权',
     memory: 'Dot 级长期记忆',

@@ -152,7 +152,7 @@ function blockerDescription(machine: DotDispatchMachineItem, enabled: boolean): 
         }
         return {
             label: '在线 · 派活受阻（目录隔离拦截）',
-            detail: `该机器${reasons.length ? `（${reasons.join('、')}）` : ''}处于目录限制/撤销状态，当前 Agent 不支持目录隔离，已被服务端拒绝派活。`,
+            detail: `该机器${reasons.length ? `（${reasons.join('、')}）` : ''}处于目录限制/撤销状态，当前执行器不支持目录隔离，已被服务端拒绝派活。`,
         };
     }
     if (machine.controlBlocker === 'WORKER_HOST_READ_UPGRADE_REQUIRED') {
@@ -170,13 +170,13 @@ function blockerDescription(machine: DotDispatchMachineItem, enabled: boolean): 
     if (!enabled) {
         return {
             label: '在线 · 本 Dot 已停用',
-            detail: '已从本 Dot 的 Agent 派活机器列表中隐藏并拦截派活（不影响其他 Dot，也不改动目录权限或其他机器的网络/SSH 连通性）。可随时在此重新启用。',
+            detail: '已从本 Dot 的执行机器列表中隐藏并拦截派活（不影响其他 Dot，也不改动目录权限或其他机器的网络/SSH 连通性）。可随时在此重新启用。',
         };
     }
     if (machine.taskBlocker === 'DOT_AGENT_NOT_ALLOWED') {
         return {
-            label: '在线 · 未勾选可用 Agent',
-            detail: '本 Dot 在该机器未勾选任何可用 Agent，请勾选至少一个 Agent 或恢复全部可用。',
+            label: '在线 · 未勾选可用执行器',
+            detail: '本 Dot 在该机器未勾选任何可用执行器，请勾选至少一个执行器或恢复全部可用。',
         };
     }
     return { label: '在线 · 可接单' };
@@ -278,7 +278,7 @@ export function DotMachinesAndDispatchPanel({
                 onUnsupported?.();
                 return;
             }
-            setLoadError(dotProjectError(message) ?? `暂时无法读取机器与派活配置（${message}）。`);
+            setLoadError(dotProjectError(message) ?? `暂时无法读取执行机器与模型配置（${message}）。`);
         } finally {
             if (mountedRef.current && epoch === epochRef.current) {
                 setLoading(false);
@@ -298,7 +298,7 @@ export function DotMachinesAndDispatchPanel({
             setSaveRequestId(null);
             setSaveError(null);
             if (onApplied) { onApplied(); return; }
-            setSaveNotice('已保存本 Dot 的机器与派活设置。');
+            setSaveNotice('已保存本 Dot 的执行机器与模型设置。');
             void load();
         } else if (saveResult.status === 'rejected') {
             setSaveRequestId(null);
@@ -544,11 +544,11 @@ export function DotMachinesAndDispatchPanel({
     return (
         <View testID="dot-machines-dispatch-panel" style={{ gap: 12, paddingTop: 16, borderTopWidth: 1, borderTopColor: colors.divider }}>
             <View style={styles.rowBetween}>
-                <Text accessibilityRole="header" style={heading}>机器与派活</Text>
+                <Text accessibilityRole="header" style={heading}>执行机器与模型</Text>
                 <Pressable
                     testID="dot-machines-refresh"
                     accessibilityRole="button"
-                    accessibilityLabel="刷新机器与派活"
+                    accessibilityLabel="刷新执行机器与模型"
                     disabled={loading || Boolean(probingMachine)}
                     onPress={() => void load()}
                     style={styles.linkBtn}
@@ -557,7 +557,7 @@ export function DotMachinesAndDispatchPanel({
                 </Pressable>
             </View>
             <Text style={muted}>
-                直接展示账号下可见机器；机器与 Agent 范围均为可选，不限制时沿用原权限且各 Dot 互不影响。快捷目录仅用于定位，增删不会改变目录权限。
+                直接展示账号下可见机器；机器与 执行器范围均为可选，不限制时沿用原权限且各 Dot 互不影响。快捷目录仅用于定位，增删不会改变目录权限。
             </Text>
 
             {loading && !config && (
@@ -578,7 +578,7 @@ export function DotMachinesAndDispatchPanel({
                 <>
                     <View style={[styles.summaryBox, { borderColor: colors.divider, backgroundColor: colors.surfaceHigh }]}>
                         <View style={styles.rowBetween}>
-                            <Text style={{ color: colors.text, fontSize: 14, fontWeight: '600' }}>默认派活机器（可选）</Text>
+                            <Text style={{ color: colors.text, fontSize: 14, fontWeight: '600' }}>默认执行机器（可选）</Text>
                             {draft.allowedMachines !== null && (
                                 <Pressable
                                     accessibilityRole="button"
@@ -725,7 +725,7 @@ export function DotMachinesAndDispatchPanel({
                                 </Text>
                                 <Text style={muted}>
                                     快捷目录：{machineShortcuts.length} 个
-                                    {allowedAgents !== null ? ` · 已勾选 ${allowedAgents.length} 个 Agent` : ''}
+                                    {allowedAgents !== null ? ` · 已勾选 ${allowedAgents.length} 个执行器` : ''}
                                 </Text>
 
                                 {statusInfo.detail && (
@@ -767,7 +767,7 @@ export function DotMachinesAndDispatchPanel({
                                         style={styles.linkBtn}
                                     >
                                         <Text style={{ color: colors.textLink, fontSize: 13, fontWeight: '600' }}>
-                                            {expanded ? '收起详细配置 ▲' : '展开 Agent、默认值与快捷目录 ▼'}
+                                            {expanded ? '收起详细配置 ▲' : '展开执行器、默认值与快捷目录 ▼'}
                                         </Text>
                                     </Pressable>
                                     {enabled && !isDefault && chipButton('设为默认机', () => setDefaultMachine(machine.machineID), { disabled: busy })}
@@ -779,7 +779,7 @@ export function DotMachinesAndDispatchPanel({
                                             <View style={[styles.hintBox, { backgroundColor: colors.surfaceHigh }]}>
                                                 <Text style={{ color: colors.text, fontSize: 12, fontWeight: '600' }}>主控机运维说明</Text>
                                                 <Text style={{ color: secondary, fontSize: 12, lineHeight: 18 }}>
-                                                    主控机本地 Agent 可在指定运维目录使用本机已有 SSH 授权部署私有环境（远端无需 Happy）；SSH 目标与 Happy 执行机授权互不推导。
+                                                    主控机本地执行器可在指定运维目录使用本机已有 SSH 授权部署私有环境（远端无需 Happy）；SSH 目标与 Happy 执行机授权互不推导。
                                                 </Text>
                                             </View>
                                         )}
@@ -793,7 +793,7 @@ export function DotMachinesAndDispatchPanel({
                                                 {allowedAgents !== null && (
                                                     <Pressable
                                                         accessibilityRole="button"
-                                                        accessibilityLabel={`恢复 ${displayName} 全部可用 Agent`}
+                                                        accessibilityLabel={`恢复 ${displayName} 全部可用执行器`}
                                                         disabled={busy}
                                                         onPress={() => resetMachineAgents(machine.machineID)}
                                                         style={styles.linkBtn}
@@ -829,14 +829,14 @@ export function DotMachinesAndDispatchPanel({
                                                 <View style={{ gap: 6 }}>
                                                     <Text style={muted}>
                                                         {machine.catalogUnavailable === 'offline'
-                                                            ? '机器离线，上线后可读取本机已授权 Agent 与模型列表。'
+                                                            ? '机器离线，上线后可读取本机已授权执行器与模型列表。'
                                                             : machine.catalogUnavailable === 'blocked'
-                                                                ? '机器当前受目录隔离阻塞，解除后可读取 Agent 与模型列表。'
-                                                                : '尚未读取到此机的可用 Agent 列表。'}
+                                                                ? '机器当前受目录隔离阻塞，解除后可读取执行器与模型列表。'
+                                                                : '尚未读取到此机的可用执行器列表。'}
                                                     </Text>
                                                     <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
                                                         {machine.online && !machine.controlBlocker && chipButton(
-                                                            probingMachine === machine.machineID ? '探测中…' : '探测本机 Agent 目录',
+                                                            probingMachine === machine.machineID ? '探测中…' : '探测本机执行器目录',
                                                             () => void load(machine.machineID),
                                                             { disabled: busy || probingMachine === machine.machineID },
                                                         )}
@@ -994,7 +994,7 @@ export function DotMachinesAndDispatchPanel({
                                                                     style={{ color: colors.textDestructive, fontSize: 12, lineHeight: 18 }}>
                                                                     {!permissionKnown
                                                                         ? `暂无法核对已保存的默认权限「${savedPermissionLabel}」，生效值待机器刷新确认；不会静默改用其他权限。`
-                                                                        : `已保存的默认权限「${savedPermissionLabel}」当前不在该 Agent 的生效授权范围内（可能已不支持或已撤销）。派活会停止并提示修改，不会静默改用其他权限；请重新选择或恢复机器默认设置。`}
+                                                                        : `已保存的默认权限「${savedPermissionLabel}」当前不在该执行器的生效授权范围内（可能已不支持或已撤销）。派活会停止并提示修改，不会静默改用其他权限；请重新选择或恢复机器默认设置。`}
                                                                 </Text>
                                                             )}
                                                             {!savedPermission && permissionInfo.defaultMode && (
@@ -1007,7 +1007,7 @@ export function DotMachinesAndDispatchPanel({
                                                 <Text style={muted}>
                                                     {machine.rawCatalog?.fixedAgent
                                                         ? `此机器锁定固定默认值：${executorLabel(machine.rawCatalog.defaultAgent)}。`
-                                                        : `当前默认：${summary}（需机器在线且有可用 Agent 后调整默认配置）。`}
+                                                        : `当前默认：${summary}（需机器在线且有可用执行器后调整默认配置）。`}
                                                 </Text>
                                             )}
                                         </View>
@@ -1107,13 +1107,13 @@ export function DotMachinesAndDispatchPanel({
                     {accessNotice && <Text accessibilityLiveRegion="polite" style={muted}>{accessNotice}</Text>}
                     {saveNotice && !isDirty && <Text accessibilityLiveRegion="polite" style={{ color: colors.textLink, fontSize: 13 }}>{saveNotice}</Text>}
                     {saveError && <Text accessibilityRole="alert" style={{ color: colors.textDestructive, fontSize: 13, lineHeight: 20 }}>{saveError}</Text>}
-                    {saveRequestId && <Text accessibilityLiveRegion="polite" style={muted}>正在保存本 Dot 的机器与派活设置…</Text>}
+                    {saveRequestId && <Text accessibilityLiveRegion="polite" style={muted}>正在保存本 Dot 的执行机器与模型设置…</Text>}
 
                     {(isDirty || saveRequestId) && (
                         <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, paddingTop: 4 }}>
                             {saveRequestId
                                 ? chipButton('核对保存结果', () => void editor.checkReceipt(saveRequestId))
-                                : chipButton('保存机器与派活设置', () => void handleSave(), { primary: true, disabled: busy, testID: 'dot-machines-save' })}
+                                : chipButton('保存执行机器与模型设置', () => void handleSave(), { primary: true, disabled: busy, testID: 'dot-machines-save' })}
                             {!saveRequestId && chipButton('放弃未保存修改', () => {
                                 if (baseline) setDraft(baseline);
                                 setSaveError(null);

@@ -143,7 +143,7 @@ try {
         return page;
     };
     const go = (page, path) => page.goto(fixture.webUrl + path, { waitUntil: 'domcontentloaded' });
-    const editor = page => page.getByRole('textbox', { name: '全局指令原文', exact: true });
+    const editor = page => page.getByRole('textbox', { name: '全局偏好原文', exact: true });
     const click = async (page, name, role = 'button') => {
         const control = page.getByRole(role, { name, exact: true });
         await control.waitFor();
@@ -161,7 +161,7 @@ try {
     };
     const saveText = async (page, text) => {
         await editor(page).fill(text);
-        await click(page, '保存全局指令');
+        await click(page, '保存全局偏好');
         await page.getByText('已保存，从各 Dot 的下一轮开始生效。', { exact: true }).waitFor();
         assert.equal(await editor(page).inputValue(), text);
     };
@@ -181,13 +181,13 @@ try {
     const mobile = await pageFor(fixture, { width: 390, height: 844 });
     await enter(desktop, a, '初次读取空值', -1, '');
     await go(desktop, '/settings');
-    await desktop.getByText('全局指令', { exact: true }).click();
+    await desktop.getByText('全局偏好', { exact: true }).click();
     await go(mobile, '/settings/global-instructions');
     await editor(mobile).waitFor();
     await editor(mobile).fill(staleText);
     await saveText(desktop, versionOne);
-    await click(mobile, '保存全局指令');
-    await mobile.getByText('全局指令已在别处修改，你的草稿已保留。').waitFor();
+    await click(mobile, '保存全局偏好');
+    await mobile.getByText('全局偏好已在别处修改，你的草稿已保留。').waitFor();
     assert.equal(await editor(mobile).inputValue(), staleText);
     await mobile.screenshot({ path: join(artifacts, 'mobile-conflict.png') });
     assert.ok(report.expectedHttp.some(entry => entry.status === 409 && entry.keys?.includes('dots:global-instructions')));
@@ -203,9 +203,9 @@ try {
     assert.equal(await desktop.getByTestId('dot-about-instruction-editor').inputValue(), duties[0]);
     await click(desktop, '取消');
     await desktop.screenshot({ path: join(artifacts, 'desktop-dot-profile.png') });
-    await click(desktop, '查看全局指令');
+    await click(desktop, '查看全局偏好');
     await desktop.getByTestId('dot-instruction-markdown').getByText(/隔离全局甲/).waitFor();
-    await click(desktop, '编辑全局指令');
+    await click(desktop, '编辑全局偏好');
     await editor(desktop).waitFor();
     assert.equal(await editor(desktop).inputValue(), versionOne);
     await enter(desktop, b, '乙读取版本一', 0, versionOne);
@@ -233,9 +233,9 @@ try {
     await saveText(mobile, versionTwo);
     await go(mobile, '/session/' + b.sessionId);
     await click(mobile, '本 Dot', 'tab');
-    await click(mobile, '查看全局指令');
+    await click(mobile, '查看全局偏好');
     await mobile.getByTestId('dot-instruction-markdown').getByText(/隔离全局乙/).waitFor();
-    await click(mobile, '编辑全局指令');
+    await click(mobile, '编辑全局偏好');
     releaseTurn();
     await desktop.getByText('核对完成 甲在途版本一', { exact: true }).first().waitFor();
     await enter(desktop, a, '甲下一轮读版本二', 1, versionTwo);

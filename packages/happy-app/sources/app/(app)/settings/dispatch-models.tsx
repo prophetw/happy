@@ -258,7 +258,7 @@ function Editor({ server, token, machineID, account, api, machine, editing, targ
             <DotChoicePicker title="配置执行器" value={agent.agent} label={executorLabel(agent)}
                 disabled={catalog.length === 1} choices={catalog.map(item => ({ key: item.agent, label: executorLabel(item) }))}
                 onSelect={setExecutor} />
-            {!preferred && <Text style={caption}>默认执行器未获共同授权。可在「本 Dot → 机器与派活」指定执行器。</Text>}
+            {!preferred && <Text style={caption}>默认执行器未获共同授权。可在「本 Dot → 执行机器与模型」指定执行器。</Text>}
             {agentRow?.disabled && <Text style={caption}>此执行器已停用，可在下方恢复派发。</Text>}
             <Text style={caption}>默认模型</Text>
             <DotChoicePicker title={`${agent.label} 默认模型`} value={savedModel?.model ?? FOLLOW_SYSTEM}

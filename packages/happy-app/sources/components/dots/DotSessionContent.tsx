@@ -1474,14 +1474,14 @@ export function DotSessionContent({ session, metadata, active, children, search,
                 </Text>)}
             </View>}
             {selectedTask.workerInstructions && <View testID="dot-work-worker-instructions" style={{ gap: 8, padding: 12, borderRadius: 10, backgroundColor: colors.surfaceHigh }}>
-                <Text accessibilityRole="header" style={heading}>本单传递的接单指令</Text>
-                <Text style={muted}>系统在首次派发时冻结并附入接单正文；仅为执行指导，不改变原生配置、权限、项目或机器边界。</Text>
+                <Text accessibilityRole="header" style={heading}>本次任务的执行要求</Text>
+                <Text style={muted}>以下内容在任务首次派发时确定，不改变权限或执行范围。</Text>
                 {selectedTask.workerInstructions.account && <View style={{ gap: 4 }}>
-                    <Text style={muted}>账号级接单指令 · v{selectedTask.workerInstructions.account.version}</Text>
+                    <Text style={muted}>通用执行要求 · v{selectedTask.workerInstructions.account.version}</Text>
                     <Text testID="dot-work-worker-instructions-account" selectable style={body}>{selectedTask.workerInstructions.account.text}</Text>
                 </View>}
                 {selectedTask.workerInstructions.dot && <View style={{ gap: 4 }}>
-                    <Text style={muted}>本 Dot 接单补充 · v{selectedTask.workerInstructions.dot.version}</Text>
+                    <Text style={muted}>本 Dot 执行要求 · v{selectedTask.workerInstructions.dot.version}</Text>
                     <Text testID="dot-work-worker-instructions-dot" selectable style={body}>{selectedTask.workerInstructions.dot.text}</Text>
                 </View>}
             </View>}

@@ -648,8 +648,8 @@ it('separates Dot duty from workerInstruction on create/edit/clear when host adv
     await act(async () => renderer.update(React.createElement(DotsWorkspacePanel, props)));
 
     await press(button(renderer, '新建 Dot'));
-    expect(texts(renderer)).toContain('长期职责（仅给本 Dot，不自动传给接单 Agent）');
-    expect(texts(renderer)).toContain('本 Dot 接单补充（可选 · 仅发给接单 Agent，留空即不附）');
+    expect(texts(renderer)).toContain('长期职责（仅用于本 Dot 的对话与任务安排）');
+    expect(texts(renderer)).toContain('执行要求（可选，仅用于当前 Dot 派出的任务）');
     await act(async () => {
         renderer.root.findAllByType('TextInput').find((n: any) => n.props.accessibilityLabel === 'Dot 名称')!.props.onChangeText('新助理');
         renderer.root.findAllByType('TextInput').find((n: any) => n.props.accessibilityLabel === 'Dot 长期职责')!.props.onChangeText('仅Dot职责');
@@ -1087,7 +1087,7 @@ it('gates clone entries behind cloneDotEditor=1, supports dual entries, switches
     const summaryText = texts(renderer).join(' ');
     expect(summaryText).toContain('基于「');
     expect(summaryText).toContain('原 Dot 保持不动');
-    expect(summaryText).toContain('指令与接单补充');
+    expect(summaryText).toContain('职责与执行要求');
     expect(summaryText).toContain('派活策略');
     expect(summaryText).toContain('MCP 与项目授权');
     expect(summaryText).toContain('Dot 级长期记忆');

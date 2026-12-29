@@ -49,7 +49,7 @@ function DotsWarningBanner({ messages }: { messages: readonly string[] }) {
 }
 
 const DOT_CLONE_COPIED_ITEMS = [
-    '指令与接单补充',
+    '职责与执行要求',
     '派活策略',
     'MCP 与项目授权',
     'Dot 级长期记忆',
@@ -645,11 +645,11 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                                 {' · '}可用机器：{snapshot.allowedMachines?.[editing.id] ? `已选 ${snapshot.allowedMachines[editing.id].length} 台` : '全部可见机器'}
                                 {' · '}快捷目录：{(snapshot.projectBindings?.[editing.id] ?? []).length} 个
                             </Text>
-                            <Text style={s.muted}>常用机器启用、Agent 范围、按机默认模型与快捷目录已集中到该 Dot 的「本 Dot → 机器与派活」，避免重复配置。</Text>
+                            <Text style={s.muted}>常用机器启用、执行器范围、按机默认模型与快捷目录已集中到该 Dot 的「本 Dot → 执行机器与模型」，避免重复配置。</Text>
                             <Pressable
                                 testID="dots-form-open-dot-machines"
                                 accessibilityRole="button"
-                                accessibilityLabel="前往本 Dot 配置机器与派活"
+                                accessibilityLabel="前往本 Dot 配置执行机器与模型"
                                 onPress={() => {
                                     const targetDot = editing;
                                     closeEdit();
@@ -657,7 +657,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                                 }}
                                 style={[s.button, { alignSelf: 'flex-start' }]}
                             >
-                                <Text style={{ color: theme.colors.textLink, fontWeight: '600' }}>打开「{editing.name}」配置机器与派活</Text>
+                                <Text style={{ color: theme.colors.textLink, fontWeight: '600' }}>打开「{editing.name}」配置执行机器与模型</Text>
                             </Pressable>
                         </View>
                     ) : <>
@@ -672,17 +672,17 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                         discardChange={id => setDispatchChanges(rows => rows.filter(row => row.machineID !== id))}
                         options={dispatchOptions} disabled={!data.ready || Boolean(formPending)} />}
                     </>}
-                     <Text style={s.muted}>长期职责（仅给本 Dot，不自动传给接单 Agent）</Text><TextInput accessibilityLabel="Dot 长期职责" value={editing ? editInstruction : instruction}
+                     <Text style={s.muted}>长期职责（仅用于本 Dot 的对话与任务安排）</Text><TextInput accessibilityLabel="Dot 长期职责" value={editing ? editInstruction : instruction}
                         onChangeText={editing ? setEditInstruction : setInstruction} maxLength={2000} multiline editable={!formPending}
                         style={[s.input, { minHeight: 110, textAlignVertical: 'top' }]} />
                     {!simple && supportsWorkerInstruction && <>
-                        <Text style={s.muted}>本 Dot 接单补充（可选 · 仅发给接单 Agent，留空即不附）</Text>
-                        <TextInput testID="dots-form-worker-instruction" accessibilityLabel="本 Dot 接单补充"
+                        <Text style={s.muted}>执行要求（可选，仅用于当前 Dot 派出的任务）</Text>
+                        <TextInput testID="dots-form-worker-instruction" accessibilityLabel="执行要求"
                             value={workerInstructionInput}
                             onChangeText={editing ? setEditWorkerInstruction : setWorkerInstruction}
                             maxLength={2000} multiline editable={!formPending}
                             style={[s.input, { minHeight: 96, textAlignVertical: 'top' }]} />
-                        <Text style={s.muted}>仅作执行指导在首次派发时附入接单正文；不改变原生配置、权限、项目或机器边界。编辑已有 Dot 时留空保存可清空补充。</Text>
+                        <Text style={s.muted}>任务首次派发时附上，不改变权限或执行范围。留空保存即可清空。</Text>
                     </>}
                     {editing && !editVersion && <Text style={s.muted}>此宿主没有提供编辑版本。保存会同时提交名称和职责，请勿在多台设备同时修改。</Text>}
                     {editing ? <Text style={s.muted}>保存后从宿主同步完成的下一轮起使用新职责和模型设置。旧宿主调整长期职责时需停机维护。</Text>

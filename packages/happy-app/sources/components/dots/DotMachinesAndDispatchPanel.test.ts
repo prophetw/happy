@@ -296,11 +296,11 @@ describe('DotMachinesAndDispatchPanel', () => {
             }));
         });
         const text = allText(renderer.root);
-        expect(text).toContain('恢复全部 Agent');
+        expect(text).toContain('恢复全部执行器');
         expect(text).not.toContain('恢复全部执行器和权限');
         expect(text).not.toContain('保存或恢复执行器不会清除现有权限限制');
         await act(async () => {
-            renderer.root.findByProps({ accessibilityLabel: '恢复 4090Wsl2 · machine-a 全部可用 Agent' }).props.onPress();
+            renderer.root.findByProps({ accessibilityLabel: '恢复 4090Wsl2 · machine-a 全部可用执行器' }).props.onPress();
         });
         await act(async () => { await renderer.root.findByProps({ testID: 'dot-machines-save' }).props.onPress(); });
         expect(save).toHaveBeenCalledWith(expect.any(String), config.editVersion, {
@@ -352,7 +352,7 @@ describe('DotMachinesAndDispatchPanel', () => {
                 editor: { ...editor, loadConfig: vi.fn().mockResolvedValue(config), save: save2 },
             }));
         });
-        const agentPicker = () => renderer2.root.findAllByProps({ title: '默认 Agent' })[0]!;
+        const agentPicker = () => renderer2.root.findAllByProps({ title: '默认执行器' })[0]!;
         await act(async () => { agentPicker().props.onSelect('claude'); });
         expect(allText(renderer2.root)).toContain('当前默认：claude-sonnet');
         expect(allText(renderer2.root)).not.toContain('当前默认：gpt-5');
@@ -382,7 +382,7 @@ describe('DotMachinesAndDispatchPanel', () => {
                 editor: { ...editor, loadConfig: vi.fn().mockResolvedValue(revoked) },
             }));
         });
-        expect(allText(renderer3.root)).toContain('已保存的默认权限「YOLO（跳过权限询问）」当前不在该 Agent 的生效授权范围内');
+        expect(allText(renderer3.root)).toContain('已保存的默认权限「YOLO（跳过权限询问）」当前不在该执行器的生效授权范围内');
         const revokedPicker = renderer3.root.findAllByProps({ title: '默认权限' })[0]!;
         expect(revokedPicker.props.invalid).toBe(true);
         expect(revokedPicker.props.label).toContain('已失效');
