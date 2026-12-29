@@ -448,10 +448,15 @@ class Switch:
             if invocation is not None:
                 if observed not in [invocation, '']: raise RuntimeError('UNOWNED_WORKER_INVOCATION')
                 if pid:
-                    p = process(pid)
+                    if self.owner['pid'] and pid != self.owner['pid']: raise RuntimeError('UNOWNED_WORKER_INVOCATION')
+                    self.owner['pid'] = pid
+                    # /proc/PID/exe can be unreadable across the systemd user change
+                    # before exec. Only retry this pinned invocation within the startup deadline.
+                    try: p = process(pid)
+                    except PermissionError: p = None
                     if p:
-                        if self.owner['startTicks'] is not None and (pid != self.owner['pid'] or p['startTicks'] != self.owner['startTicks']): raise RuntimeError('UNOWNED_WORKER_INVOCATION')
-                        self.owner.update({'pid': pid, 'startTicks': p['startTicks']})
+                        if self.owner['startTicks'] is not None and p['startTicks'] != self.owner['startTicks']: raise RuntimeError('UNOWNED_WORKER_INVOCATION')
+                        self.owner['startTicks'] = p['startTicks']
                         if p['uid'] == expected_uid and entry.encode() in p['args'] and p['exe'] == self.plan['nodeExecutable']: return
                 elif u['ActiveState'] == 'failed' or u['SubState'] == 'auto-restart': raise RuntimeError('STARTED_WORKER_EXITED')
             time.sleep(0.1)

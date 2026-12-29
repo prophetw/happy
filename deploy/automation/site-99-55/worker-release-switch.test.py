@@ -102,9 +102,20 @@ class SwitchSafety(unittest.TestCase):
   with tempfile.TemporaryDirectory() as root:
    s=self.fixture(root);u={'MainPID':'124','ExecMainPID':'124','InvocationID':'b'*32,'ExecMainStartTimestampMonotonic':'501','ActiveState':'active','SubState':'running'}
    bootstrap={'pid':124,'startTicks':'8','uid':0,'exe':'/bootstrap','args':[]};ready={**bootstrap,'uid':1000,'exe':'/node','args':[b'/new/worker']}
-   with patch.object(s,'verify_base',return_value=u),patch.object(m,'process',side_effect=[bootstrap,ready]),patch.object(m.time,'sleep'):
+   with patch.object(s,'verify_base',return_value=u),patch.object(m,'process',side_effect=[PermissionError(13,'exe'),bootstrap,ready]),patch.object(m.time,'sleep'):
     s.capture_started('/new/worker',500)
    self.assertEqual(s.owner['invocationID'],'b'*32);self.assertEqual(s.owner['startTicks'],'8')
+ def test_unreadable_exec_cannot_adopt_another_worker_or_bypass_deadline(self):
+  with tempfile.TemporaryDirectory() as root:
+   u={'MainPID':'124','ExecMainPID':'124','InvocationID':'b'*32,'ExecMainStartTimestampMonotonic':'501'}
+   for changed in [{'MainPID':'125'},{'InvocationID':'c'*32}]:
+    s=self.fixture(root)
+    with patch.object(s,'verify_base',side_effect=[u,{**u,**changed}]),patch.object(m,'process',side_effect=PermissionError),patch.object(m.time,'sleep'):
+     with self.assertRaisesRegex(RuntimeError,'UNOWNED_WORKER_INVOCATION'):s.capture_started('/new/worker',500)
+   s=self.fixture(root)
+   with patch.object(s,'verify_base',return_value=u),patch.object(m,'process',side_effect=PermissionError),patch.object(m.time,'sleep'),patch.object(m.time,'monotonic',side_effect=[0,1,9]):
+    with self.assertRaisesRegex(RuntimeError,'STARTED_WORKER_NOT_IDENTIFIED'):s.capture_started('/new/worker',500)
+    self.assertIsNone(s.owner['startTicks'])
  def test_fast_failure_pins_new_invocation_for_recovery_without_adopting_later_restart(self):
   with tempfile.TemporaryDirectory() as root:
    s=self.fixture(root);failed={'MainPID':'0','ExecMainPID':'124','InvocationID':'b'*32,'ExecMainStartTimestampMonotonic':'501','ActiveState':'activating','SubState':'auto-restart'}
