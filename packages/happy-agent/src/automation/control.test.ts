@@ -246,6 +246,31 @@ describe('scoped JSONL automation contract', () => {
         s.transport.sessions.mockResolvedValueOnce({ sessions: [{ ...session, id: 'private' }], nextCursor: 'cursor_v1_next' });
         expect(await call(s, req('sessions.list'))).toMatchObject({ data: { sessions: [], nextCursor: 'cursor_v1_next' } });
     });
+    it('rereads a scoped create receipt on each authorization and falls back safely when it changes', async () => {
+        const p = { ...structuredClone(policy), sessionIDs: [] };
+        const s = setup(p);
+        const entry = { requestID: 'r', method: 'tasks.create', sessionID: 's1', machineID: 'm1',
+            directory: '/fixture', fingerprint: 'fingerprint', state: 'confirmed' };
+        s.journal.claim(entry); // existing journal, no hint
+        const all = vi.spyOn(s.journal, 'entries');
+        const status = req('sessions.status', { sessionID: 's1' });
+        expect(await call(s, status)).toMatchObject({ ok: true });
+        expect(all).toHaveBeenCalledTimes(1);
+        const reopened = new Journal(s.dir);
+        const scan = vi.spyOn(reopened, 'entries');
+        s.control = new AutomationControl(s.transport as Transport, p, reopened);
+        expect(await call(s, status)).toMatchObject({ ok: true });
+        expect(scan).not.toHaveBeenCalled();
+        const other = setup(p);
+        expect(await call(other, status)).toMatchObject({ error: { code: 'FORBIDDEN' } });
+        p.machines[0].directories.push('/different');
+        s.journal.save({ ...entry, directory: '/different' });
+        expect(await call(s, status)).toMatchObject({ error: { code: 'FORBIDDEN' } });
+        s.journal.claim({ ...entry, requestID: 'second' });
+        expect(await call(s, status)).toMatchObject({ ok: true });
+        p.machines[0].directories = [];
+        expect(await call(s, status)).toMatchObject({ error: { code: 'FORBIDDEN' } });
+    });
     it('denies prefixes, unauthorized targets, arbitrary options and revoked policy', async () => {
         const s = setup();
         for (const input of [

@@ -150,8 +150,9 @@ export class AutomationControl {
         if (entry.directory && !machine.directories.includes(entry.directory)) throw new ControlError('FORBIDDEN');
         if (entry.method !== 'tasks.create' && entry.sessionID && !this.sessionAllowed(entry.sessionID)) throw new ControlError('FORBIDDEN');
     }
-    private sessionAllowed(sessionID: string) {
-        return this.policy.sessionIDs.includes(sessionID) || this.journal.entries().some(e => e.method === 'tasks.create' && e.sessionID === sessionID
+    private sessionAllowed(sessionID: string, session?: DecryptedSession) {
+        return this.policy.sessionIDs.includes(sessionID) || this.journal.hasCreation(sessionID, e =>
+            (!session || (e.machineID === obj(session.metadata).machineId && e.directory === obj(session.metadata).path))
             && this.policy.machines.some(m => m.id === e.machineID && m.directories.includes(e.directory!)));
     }
     private async machine(machineID: string) {
@@ -169,9 +170,7 @@ export class AutomationControl {
             const session = page.sessions.find(s => s.id === sessionID);
             if (session) {
                 this.allowedMachine(id(obj(session.metadata).machineId));
-                if (!this.policy.sessionIDs.includes(sessionID) && !this.journal.entries().some(e => e.method === 'tasks.create' && e.sessionID === sessionID
-                    && e.machineID === obj(session.metadata).machineId && e.directory === obj(session.metadata).path
-                    && this.policy.machines.some(m => m.id === e.machineID && m.directories.includes(e.directory!)))) throw new ControlError('FORBIDDEN');
+                if (!this.sessionAllowed(sessionID, session)) throw new ControlError('FORBIDDEN');
                 if (!launchAgents.some(agent => agent === obj(session.metadata).flavor)) throw new ControlError('UNSUPPORTED_AGENT');
                 return session;
             }

@@ -15,6 +15,9 @@ export type RecordEntry = {
     options?: { agent?: string; model?: string; permissionMode?: string; effort?: string; speed?: 'standard' | 'fast' };
 };
 export const hash = (s: string) => createHash('sha256').update(s).digest('hex');
+// A worker opens a new Journal for every RPC. Remember only the location,
+// never a receipt or an authorization decision.
+const creationRequests = new Map<string, string>();
 /** Single-writer claim across processes; no prompt, credential or plaintext log persistence. */
 export class Journal<Entry extends RecordEntry = RecordEntry> {
     constructor(private directory: string) {}
@@ -33,11 +36,27 @@ export class Journal<Entry extends RecordEntry = RecordEntry> {
             throw new ControlError('JOURNAL_UNAVAILABLE');
         }
     }
+    private rememberCreation(entry: Entry) {
+        if (entry.method !== 'tasks.create' || !entry.sessionID || !entry.requestID) return;
+        creationRequests.set(this.directory + '\0' + entry.sessionID, entry.requestID);
+        if (creationRequests.size > 1024) creationRequests.delete(creationRequests.keys().next().value!);
+    }
+    hasCreation(sessionID: string, allowed: (entry: Entry) => boolean): boolean {
+        const matches = (e: Entry) => e.method === 'tasks.create' && e.sessionID === sessionID && allowed(e);
+        const request = creationRequests.get(this.directory + '\0' + sessionID);
+        const current = request && this.get(request);
+        if (current && current.requestID === request && matches(current)) return true;
+        // Covers restart, replacement and multiple creation receipts for one session.
+        const entry = this.entries().find(matches);
+        if (!entry) return false;
+        this.rememberCreation(entry);
+        return true;
+    }
     claim(entry: Entry): boolean {
         try { this.write(entry, true); return true; }
         catch (error) { if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false; throw error; }
     }
-    save(entry: Entry) { this.write(entry, false); }
+    save(entry: Entry) { this.write(entry, false); this.rememberCreation(entry); }
     private write(entry: Entry, exclusive: boolean) {
         mkdirSync(this.directory, { recursive: true, mode: 0o700 });
         const target = exclusive ? this.path(entry.requestID) : `${this.path(entry.requestID)}.${randomUUID()}.tmp`;
