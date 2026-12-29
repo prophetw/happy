@@ -37,6 +37,8 @@ import type { AgentMessage } from '@/agent/core';
 import type { Session as ApiSession, PermissionMode } from '@/api/types';
 import type { SessionNotificationKind } from '@/api/pushNotifications';
 import { normalizeRemotePermissionMode } from '@/claude/utils/permissionMode';
+import { markAgyStartupFailure } from '../daemon/automationCreate';
+import { AgyCompatibilityError } from './engine';
 import { AgyAcpBackend } from './AgyAcpBackend';
 import { bypassesAgyApprovals, unsupportedAgyPermission } from './permissionModes';
 import { mergeAcpSessionConfigIntoMetadata } from '@/agent/acp/sessionConfigMetadata';
@@ -699,7 +701,12 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
   let cancelActiveTitleSync: (() => void) | null = null;
 
   try {
-    await backend.startSession();
+    try {
+      await backend.startSession();
+    } catch (error) {
+      if (error instanceof AgyCompatibilityError) markAgyStartupFailure(error.code);
+      throw error;
+    }
     await publishAcpConfig();
     await reportSessionStarted();
     if (taskSleep && wakeAfterSeq !== undefined) {

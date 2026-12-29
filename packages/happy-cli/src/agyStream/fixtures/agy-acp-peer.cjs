@@ -51,8 +51,8 @@ frames.on('line', line => {
   switch (method) {
     case 'initialize':
       record(bypass ? { args } : { method });
-      reply(id, { protocolVersion: 1, agentInfo: { name: 'AGY fixture', version },
-        agentCapabilities: { loadSession: true, promptCapabilities: { image: true } } });
+      reply(id, { protocolVersion: Number(process.env.AGY_TEST_PROTOCOL || 1), agentInfo: { name: 'AGY fixture', version },
+        agentCapabilities: { loadSession: !process.env.AGY_TEST_NO_LOAD, promptCapabilities: { image: true } } });
       break;
     case 'session/new':
       record({ method });

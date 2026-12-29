@@ -38,18 +38,29 @@ describe.runIf(process.platform !== 'win32')('AGY ACP over stdio', () => {
     rmSync(cwd, { recursive: true, force: true });
   });
 
-  it.each([['1.5.27', false], ['1.6.4', true]] as const)('uses ACP on %s and checks prompt handoff separately', async (version, handoff) => {
+  it.each([['1.5.27', false], ['1.6.4', true], ['1.6.5', true], ['9.8.7', false]] as const)('uses ACP on %s and checks prompt handoff separately', async (version, handoff) => {
     vi.stubEnv('AGY_TEST_VERSION', version);
     const { backend } = create();
     await backend.startSession();
     expect(backend.supportsSteering).toBe(handoff);
   });
 
-  it('rejects incompatible AGY before creating a native session', async () => {
-    vi.stubEnv('AGY_TEST_VERSION', '1.6.5');
+  it.each([
+    ['AGY_TEST_PROTOCOL', 'AGY_ACP_PROTOCOL_UNSUPPORTED'],
+    ['AGY_TEST_NO_LOAD', 'AGY_ACP_LOAD_REQUIRED'],
+  ])('rejects %s before creating a native session', async (key, code) => {
+    vi.stubEnv(key, '2');
     const { backend } = create();
-    await expect(backend.startSession()).rejects.toThrow(/Unsupported AGY ACP server.*1.6.5/);
+    await expect(backend.startSession()).rejects.toMatchObject({ code });
     expect(journal()).toEqual([{ method: 'initialize' }]);
+  });
+
+  it('reports an unavailable selector without including the requested value', async () => {
+    const { backend } = create();
+    backend.setModelSelection('private-unavailable-model', null);
+    await expect(backend.startSession()).rejects.toMatchObject({
+      code: 'AGY_ACP_MODEL_UNAVAILABLE', message: 'AGY ACP does not offer the requested model.',
+    });
   });
 
   it('confirms text-phase AGY 1.6.4 steer when post-handoff tool starts and allows sequential supplement', async () => {

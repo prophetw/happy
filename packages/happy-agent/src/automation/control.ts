@@ -20,7 +20,9 @@ const processState = (v: unknown) => ['running', 'stopping', 'stopped'].includes
 const receiptState = (v: unknown) => ['pending', 'confirmed', 'cancel_requested', 'failed', 'unavailable'].includes(String(v)) ? String(v) : 'unknown';
 export function createReceiptErrorCode(state: unknown, code: unknown): string | undefined {
     if (typeof code !== 'string') return undefined;
-    if (state === 'failed' && ['SPAWN_NOT_STARTED', 'SPAWN_EXITED_BEFORE_SESSION_REQUEST'].includes(code)
+    if (state === 'failed' && ['SPAWN_NOT_STARTED', 'SPAWN_EXITED_BEFORE_SESSION_REQUEST',
+        'AGY_ACP_PROTOCOL_UNSUPPORTED', 'AGY_ACP_LOAD_REQUIRED', 'AGY_ACP_UNAVAILABLE', 'AGY_ACP_BYPASS_UNAVAILABLE',
+        'AGY_ACP_MODEL_UNAVAILABLE', 'AGY_ACP_EFFORT_UNAVAILABLE', 'AGY_ACP_MODE_UNAVAILABLE'].includes(code)
         || state === 'unknown' && ['SPAWN_NOT_CONFIRMED', 'SPAWN_REGISTRATION_PENDING', 'SPAWN_EXITED_UNVERIFIED', 'SPAWN_EVIDENCE_UNAVAILABLE'].includes(code)) return code;
     return undefined;
 }

@@ -393,7 +393,7 @@ Worker 检查原授权、机器、会话、工作区和原队列项，按原消�
 
 本次隔离验证覆盖 Codex CLI 0.177.1 的 app-server `turn/steer` 和 Claude 远程模式的 Agent SDK 0.3.295（内置 CLI 2.1.295）。Claude 在主线程 `PostToolBatch` 或 `Stop` 注入补充，等后续模型响应开始才确认。Claude 本地模式和 CodeBuddy 2.191.0 在本项目接入的模式中走排队。
 
-新建 AGY 执行任务在 1.6.4 且 ACP 握手确认支持恢复时声明版本 1。追加沿用原生会话、Happy 轮次和原工具。工具运行期间可以连续追加。生成中的旧文字可能继续输出，回执也可能暂时为 `pending`。`delivered` 只确认执行器收到了补充，是否采纳要检查最终结果。休眠续办重新核验原会话能力。AGY 1.5.27 使用 ACP 并排队。未验证的版本或缺少会话加载能力时启动失败。显式排队始终另起轮次。托管 Dot 主聊天不参与该路由。
+新建 AGY 执行任务在 1.6.4、1.6.5 且 ACP 握手确认支持恢复时声明版本 1。追加沿用原生会话、Happy 轮次和原工具。工具运行期间可以连续追加。生成中的旧文字可能继续输出，回执也可能暂时为 `pending`。`delivered` 只确认执行器收到了补充，是否采纳要检查最终结果。休眠续办重新核验原会话能力。其他版本通过 ACP 1 和 session/load 检查后可以启动，追加默认排队。确定不兼容时返回失败回执及固定的 AGY_ACP_* 原因码，修复后再新建任务。显式排队始终另起轮次。托管 Dot 主聊天不参与该路由。
 
 在 Happy 根目录运行 `HAPPY_TEST_DOT_STEER=1 pnpm exec vitest run --config vitest.hosted-authority.config.ts dotSteer` 可用真实 CLI 和本地模拟模型复测。需要已安装的 Codex CLI、Claude SDK 平台包及本机回环端口。
 

@@ -2,9 +2,13 @@
 
 `happy agy`, daemon launches, Dot execution tasks and wakes use
 `agy acp --disable-telemetry` with the local Antigravity CLI sign-in.
-Happy checks ACP protocol 1, AGY 1.6.4 or 1.5.27, and support for
-`session/load` before creating or loading a native session. An unsupported
-version or missing capability fails startup. There is no fallback engine.
+Happy checks ACP protocol 1 and explicit support for `session/load` before
+creating or loading a native session. The AGY release number is optional.
+A confirmed protocol or capability mismatch ends the launch with a fixed
+`AGY_ACP_*` receipt. The CLI supplies the reason through its private exit
+pipe. A Relay record may already exist. Dot blocks first-message delivery
+and automatic recreation. A missing proof or signal keeps the ordinary
+unconfirmed launch checks in place. There is no fallback engine.
 `--engine acp` is optional. Other explicit engines are rejected. Old
 `HAPPY_AGY_ENGINE` and `agyEngine` settings no longer select a backend.
 
@@ -31,8 +35,9 @@ runner without resubmitting it. There is no fixed one-hour turn deadline.
 
 ### Dot execution tasks
 
-New execution sessions advertise `dotSteerVersion: 1` when the ACP handshake
-confirms AGY 1.6.4 and session loading. A wake retains the original opt-in and
+ACP v1 has no concurrent prompt handoff flag. New execution sessions
+advertise `dotSteerVersion: 1` for AGY 1.6.4 and 1.6.5, verified with
+overlapping prompts. Other builds use queued follow-ups. A wake retains the original opt-in and
 checks the new process again. Hosted Dot chat and historical sessions keep
 their existing behavior.
 

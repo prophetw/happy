@@ -35,7 +35,7 @@ import { handleResumeCommand } from '@/resume/handleResumeCommand'
 import { ensureDaemonRunning } from './daemon/ensureDaemonRunning'
 import { handleCodexCommand } from './commands/codexCommand'
 import { sanitizeSessionEnvironment } from './daemon/sessionEnvironment'
-import { installAutomationCreateExitProof } from './daemon/automationCreate'
+import { hasBoundAgyFailure, installAutomationCreateExitProof } from './daemon/automationCreate'
 
 
 (async () => {
@@ -507,7 +507,7 @@ Conversation history is preserved on the server, but in-flight tool calls are in
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Unknown error';
       const startedByArg = args.indexOf('--started-by');
-      if (startedByArg >= 0 && args[startedByArg + 1] === 'daemon') {
+      if (startedByArg >= 0 && args[startedByArg + 1] === 'daemon' && !hasBoundAgyFailure()) {
         await notifyDaemonSessionStartupFailed(process.pid, message);
       }
       console.error(chalk.red('Error:'), message);

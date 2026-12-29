@@ -161,6 +161,18 @@ describe('scoped JSONL automation contract', () => {
         expect(await call(s, create)).toMatchObject({ data: { state: 'confirmed' } });
         expect(s.transport.rpc.mock.calls.map(c => c[1].operation)).toEqual(['create', 'request', 'request']);
     });
+    it.each(['AGY_ACP_PROTOCOL_UNSUPPORTED', 'AGY_ACP_LOAD_REQUIRED', 'AGY_ACP_UNAVAILABLE', 'AGY_ACP_BYPASS_UNAVAILABLE',
+        'AGY_ACP_MODEL_UNAVAILABLE', 'AGY_ACP_EFFORT_UNAVAILABLE', 'AGY_ACP_MODE_UNAVAILABLE'])(
+        'preserves bound AGY incompatibility %s without arbitrary diagnostic data', async errorCode => {
+            const s = setup();
+            s.transport.rpc.mockResolvedValue({ version:1, operation:'create', state:'failed', errorCode, stderr:'private' });
+            for (const input of [create, req('requests.get',{requestID:'r1'}), create]) {
+                const reply = await call(s,input);
+                expect(reply).toMatchObject({ ok:true, data:{ state:'failed', errorCode, safeToRetrySameRequestID:false } });
+                expect(JSON.stringify(reply)).not.toContain('private');
+            }
+            expect(s.transport.rpc.mock.calls.map(c => c[1].operation)).toEqual(['create', 'request', 'request']);
+        });
     it('does not withdraw or replace a known launch after the endpoint loses its receipt', async () => {
         const s = setup();
         const attempt = {id:'first',digest:'a'.repeat(64),previous:null};

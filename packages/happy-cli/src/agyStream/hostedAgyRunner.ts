@@ -146,8 +146,7 @@ class AgySession {
         const c = this.connection;
         const info = await rpc(c.initialize({ protocolVersion: 1, clientInfo: { name: 'happy-hosted-dot', version: '1' },
             clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } }), c.signal, 15_000);
-        if (info.protocolVersion !== 1) throw Error('agy_hosted_acp_unverified');
-        requireAgyAcp(info.agentInfo?.version, info.agentCapabilities?.loadSession === true);
+        requireAgyAcp(info.protocolVersion, info.agentCapabilities?.loadSession === true);
         this.images = info.agentCapabilities?.promptCapabilities?.image === true;
         const params = { cwd: '/project', mcpServers: this.transport.mcpServers };
         if (!prior) beforeNew?.();

@@ -75,7 +75,7 @@ import {
   resolveProviderStateDir,
 } from './providerRuntimeEnv';
 import { hasPersistedProcessConflict, isPersistedSessionStopped, isPidAlive, machineBootTimeMs } from './sessionLiveness';
-import { AUTOMATION_CREATE_ENV, AUTOMATION_CREATE_PROOF_FD, NO_SESSION_REQUEST, type AutomationCreateBinding, type AutomationCreateCode, type AutomationCreateLaunch } from './automationCreate';
+import { AUTOMATION_CREATE_ENV, AUTOMATION_CREATE_PROOF_FD, NO_SESSION_REQUEST, MAX_CREATE_PROOF, readAgyStartupFailure, type AutomationCreateBinding, type AutomationCreateCode, type AutomationCreateLaunch } from './automationCreate';
 import { taskBackendExited, taskRunnerStartTicks } from '@/codex/taskSleepProcesses';
 import { defaultIdleSleepMinutes, readIdleSleepMinutesSync } from './sessionSleepPolicy';
 import { matchesSleepOwner, sessionSleepOwner, nativeSleepSessionId, readCodexSleepPage, readOrdinarySleepProcess, readPreviousCodexTaskProcess, readyTaskSleep, sameSessionKey } from './codexSleep';
@@ -983,14 +983,15 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         let proof = '';
         const proofStream = happyProcess.stdio?.[AUTOMATION_CREATE_PROOF_FD];
         proofStream?.on('data', (chunk: Buffer) => {
-          proof = proof.length + chunk.length <= NO_SESSION_REQUEST.length ? proof + chunk.toString('utf8') : '\0';
+          proof = proof.length + chunk.length <= MAX_CREATE_PROOF ? proof + chunk.toString('utf8') : '\0';
         });
         proofStream?.on('error', () => { proof = '\0'; });
         // close follows exit and the proof pipe has drained. A missed webhook
         // alone cannot exclude a Relay session create, even after OS exit.
         happyProcess.on('close', (code, signal) => {
           const noRequest = typeof code === 'number' && signal === null && proof === NO_SESSION_REQUEST;
-          report(noRequest ? 'SPAWN_EXITED_BEFORE_SESSION_REQUEST' : 'SPAWN_EXITED_UNVERIFIED');
+          const failure = args[0] === 'agy' && code === 1 && signal === null ? readAgyStartupFailure(proof) : undefined;
+          report(failure ?? (noRequest ? 'SPAWN_EXITED_BEFORE_SESSION_REQUEST' : 'SPAWN_EXITED_UNVERIFIED'));
           if (pidToTrackedSession.get(trackedSession.pid) === trackedSession) onChildExited(trackedSession.pid);
         });
       }

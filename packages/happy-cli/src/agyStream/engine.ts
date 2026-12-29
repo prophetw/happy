@@ -1,12 +1,19 @@
 import type { Metadata } from '@/api/types';
+import type { AgyStartupFailure } from '../daemon/automationCreate';
 
-// Only enable native prompt handoff on versions verified with overlapping requests.
-export const steeringVersion = '1.6.4';
+// ACP v1 does not advertise concurrent prompt handoff. Keep unverified
+// implementations on queued supplements without blocking normal sessions.
+export function supportsAgyHandoff(version?: string): boolean {
+  return version === '1.6.4' || version === '1.6.5';
+}
 
-export function requireAgyAcp(version: string | undefined, supportsResume: boolean): void {
-  if ((version !== steeringVersion && version !== '1.5.27') || !supportsResume) {
-    throw new Error(`Unsupported AGY ACP server (${version ?? 'unknown'}). Happy requires AGY 1.6.4 or 1.5.27 with session/load.`);
-  }
+export class AgyCompatibilityError extends Error {
+  constructor(readonly code: AgyStartupFailure, message: string) { super(message); }
+}
+
+export function requireAgyAcp(protocolVersion: number, supportsResume: boolean): void {
+  if (protocolVersion !== 1) throw new AgyCompatibilityError('AGY_ACP_PROTOCOL_UNSUPPORTED', 'AGY requires ACP protocol 1.');
+  if (!supportsResume) throw new AgyCompatibilityError('AGY_ACP_LOAD_REQUIRED', 'AGY ACP must support session/load.');
 }
 
 export function isRetiredAgySession(metadata: Metadata): boolean {

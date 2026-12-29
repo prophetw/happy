@@ -179,7 +179,7 @@ describe('AGY session push notifications', () => {
     const peer = join(dir, 'agy');
     fs.writeFileSync(peer, '#!' + process.execPath + '\n' + fs.readFileSync(new URL('./fixtures/agy-acp-peer.cjs', import.meta.url), 'utf8'), { mode: 0o700 });
     vi.stubEnv('HAPPY_AGY_PATH', peer);
-    vi.stubEnv('AGY_TEST_VERSION', '1.6.4');
+    vi.stubEnv('AGY_TEST_VERSION', '1.6.5');
     vi.stubEnv('AGY_TEST_JOURNAL', join(dir, 'peer.jsonl'));
     mocks.metadata.automationTask = true;
     try {

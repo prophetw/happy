@@ -459,26 +459,32 @@ describe('daemon resume fallback', () => {
     }
   });
 
-  it.each(['pre-request-exit', 'unverified-exit', 'late-registration'])(
+  it.each(['pre-request-exit', 'unverified-exit', 'late-registration', 'agy-incompatible'])(
     'reconciles a claimed REST create with a real child and %s', async (scenario) => {
       const fixturePath = new URL('../../../happy-agent/examples/rest-fixture.ts', import.meta.url).pathname;
       const { fixtureRig } = await import(fixturePath);
+      const agy = scenario === 'agy-incompatible';
       const rig = await fixtureRig({ timeoutMs: 3000, workerIntervalMs: 10 });
       mocks.happyHomeDir = rig.dir;
       mocks.useRealControl = true;
       mocks.createTimeout = 180;
       const children: ChildProcess[] = [];
       try {
+        if (agy) {
+          // Make AGY the daemon's ambient executor for this isolated child.
+          Object.assign(codexMachine, { cliAvailability: { agy: true }, agyModels: { options: [{ code: 'gemini-helium-xhigh', value: 'Helium' }] } });
+        }
         await boot();
         rig.transport.rpc = async (_machine: unknown, input: unknown) => await mocks.handlers.automationControl(input);
         const fixture = new URL('./automationCreate.ts', import.meta.url).href;
         const childScript = `
-          import { installAutomationCreateExitProof, markRelaySessionRequest, readAutomationCreateBinding } from ${JSON.stringify(fixture)};
+          import { installAutomationCreateExitProof, markAgyStartupFailure, markRelaySessionRequest, readAutomationCreateBinding } from ${JSON.stringify(fixture)};
           installAutomationCreateExitProof();
           if (process.env.HAPPY_AUTOMATION_CREATE !== undefined) process.exit(4);
           const [scenario, port, project, key] = process.argv.slice(1);
           if (scenario !== 'pre-request-exit') markRelaySessionRequest();
           process.stdin.once('data', async () => {
+            if (scenario === 'agy-incompatible') markAgyStartupFailure('AGY_ACP_LOAD_REQUIRED');
             if (scenario !== 'late-registration') process.exit(1);
             const bind = readAutomationCreateBinding();
             const report = (automationCreate, hostPid = process.pid) => fetch('http://127.0.0.1:' + port + '/session-started', {
@@ -518,13 +524,18 @@ describe('daemon resume fallback', () => {
         const settled = scenario === 'late-registration' ? { state: 'confirmed', sessionID: 'late-session' }
           : { requestID, taskID: requestID, safeToRetrySameRequestID: false,
               ...(scenario === 'pre-request-exit' ? { state: 'failed', errorCode: 'SPAWN_EXITED_BEFORE_SESSION_REQUEST' }
-                : { state: 'unknown', errorCode: 'SPAWN_EXITED_UNVERIFIED' }) };
+                : agy ? { state: 'failed', errorCode: 'AGY_ACP_LOAD_REQUIRED' }
+                  : { state: 'unknown', errorCode: 'SPAWN_EXITED_UNVERIFIED' }) };
         for (const response of await Promise.all([lookup(), lookup(), create()])) {
           expect(response).toMatchObject({ ok: true, data: settled });
           if (scenario !== 'late-registration') expect(response.data.sessionID).toBeUndefined();
         }
         expect(children).toHaveLength(1);
       } finally {
+        if (agy) {
+          codexMachine.cliAvailability = { codex: true };
+          Reflect.deleteProperty(codexMachine, 'agyModels');
+        }
         await Promise.all(children.map(async child => {
           if (child.exitCode !== null || child.signalCode !== null) return;
           const closed = once(child, 'close');

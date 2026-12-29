@@ -11,7 +11,7 @@ import type { PermissionMode } from '@/api/types';
 import type { DotSteerRequest, SteerOutcome } from '@/api/dotSteer';
 import { sanitizeSessionEnvironment } from '@/daemon/sessionEnvironment';
 import type { PendingAttachment } from '@/utils/MessageQueue2';
-import { requireAgyAcp, steeringVersion } from './engine';
+import { AgyCompatibilityError, requireAgyAcp, supportsAgyHandoff } from './engine';
 import { resolveAgyBin } from './constants';
 import { detectSupportedImageType } from './imageInput';
 import { bypassesAgyApprovals, nativeAgyPermissionMode } from './permissionModes';
@@ -159,7 +159,11 @@ export class AgyAcpBackend {
       option.code.toLowerCase() === value || option.value.toLowerCase() === value);
     const alias = category === 'thought_level' && (normalized === 'xhigh' ? 'extra' : normalized === 'extra' ? 'xhigh' : undefined);
     const selection = matches(normalized) ?? (alias ? matches(alias) : undefined);
-    if (!selection || selector?.type !== 'select') throw new Error(`AGY ACP does not offer ${category} "${requested}".`);
+    if (!selection || selector?.type !== 'select') {
+      const code = category === 'mode' ? 'AGY_ACP_MODE_UNAVAILABLE'
+        : category === 'model' ? 'AGY_ACP_MODEL_UNAVAILABLE' : 'AGY_ACP_EFFORT_UNAVAILABLE';
+      throw new AgyCompatibilityError(code, `AGY ACP does not offer the requested ${category}.`);
+    }
     if (selector.currentValue === selection.code) return;
     const accepted = await withDeadline(
       this.backend!.setSessionConfigOption(selector.id, selection.code, true), 10_000,
@@ -201,10 +205,10 @@ export class AgyAcpBackend {
       });
       const help = stdout + '\n' + stderr;
       if (!/^Usage:\s+agy acp\b/m.test(help)) {
-        throw new Error('The installed AGY CLI does not advertise the ACP subcommand.');
+        throw new AgyCompatibilityError('AGY_ACP_UNAVAILABLE', 'The installed AGY CLI does not advertise the ACP subcommand.');
       }
       if (bypass && !/^\s+--dangerously-skip-permissions\b/m.test(help)) {
-        throw new Error(`The installed AGY ACP does not advertise ${bypassFlag}.`);
+        throw new AgyCompatibilityError('AGY_ACP_BYPASS_UNAVAILABLE', `The installed AGY ACP does not advertise ${bypassFlag}.`);
       }
       const args = ['acp', '--disable-telemetry'];
       if (bypass) args.push(bypassFlag);
@@ -239,7 +243,7 @@ export class AgyAcpBackend {
       });
       try {
         const started = await backend.startSession();
-        this.supportsHandoff = started.agentVersion === steeringVersion && started.supportsResume;
+        this.supportsHandoff = supportsAgyHandoff(started.agentVersion) && started.supportsResume;
         this.id = started.providerSessionId;
         const effort = this.selector('thought_level');
         this.defaultEffort = effort?.type === 'select' ? effort.currentValue : undefined;

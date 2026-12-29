@@ -163,7 +163,8 @@ export function createAutomationControl(deps: Dependencies) {
         else awaitingRegistration.delete(binding.requestID);
         return updateCreate(binding, receipt => {
             if (receipt.errorCode === code) return false;
-            receipt.state = code === 'SPAWN_NOT_STARTED' || code === 'SPAWN_EXITED_BEFORE_SESSION_REQUEST' ? 'failed' : 'unknown';
+            receipt.state = code === 'SPAWN_NOT_STARTED' || code === 'SPAWN_EXITED_BEFORE_SESSION_REQUEST'
+                || code.startsWith('AGY_ACP_') ? 'failed' : 'unknown';
             receipt.errorCode = code;
             Object.assign(receipt, createWorkspaceFailure(code, reason));
             return true;

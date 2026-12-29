@@ -12,7 +12,7 @@ const config = AgyHostedDotConfig.parse({ runner: 'agy', version: 1, dotId: '000
     directory: '/tmp/fixture-dot', sessionId: 'happy-session', happyHome: '/tmp/fixture-happy', agyHome: '/tmp/private-agy',
     executable: '/fixture/isolated-launcher', serverUrl: 'http://127.0.0.1:8123', instruction: 'Test role', model, effort: 'high' });
 
-function setup() {
+function setup(protocolVersion = 1, loadSession = true) {
     const prompts: any[] = [], loads: string[] = [], events: any[] = [], saved: Array<{ status: string; input?: string }> = [];
     let send!: (value: object) => void, cut!: () => void, promptId: number;
     let terminal = 'end_turn', echoLoad = true, respond = true, modelVisible = true;
@@ -44,8 +44,8 @@ function setup() {
         } });
         const writable = new WritableStream({ write(msg) {
             const reply = (result: object) => emit({ id: msg.id, result });
-            if (msg.method === 'initialize') reply({ protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server', version: '1.6.4' },
-                agentCapabilities: { loadSession: true, promptCapabilities: { image: true } } });
+            if (msg.method === 'initialize') reply({ protocolVersion, agentInfo: { name: 'Antigravity ACP Server', version: '9.8.7' },
+                agentCapabilities: { loadSession, promptCapabilities: { image: true } } });
             if (msg.method === 'session/new') reply({ sessionId: originalId, configOptions: options() });
             if (msg.method === 'session/load') {
                 loads.push(msg.params.sessionId);
@@ -89,6 +89,13 @@ function setup() {
         update: (update: object) => send({ method: 'session/update', params: { sessionId: originalId, update } }) };
 }
 beforeEach(() => { mocks.open.mockReset(); });
+
+it.each([[2, true, 'AGY_ACP_PROTOCOL_UNSUPPORTED'], [1, false, 'AGY_ACP_LOAD_REQUIRED']] as const)(
+    'rejects incompatible hosted ACP (%s, load %s) before prompting', async (protocol, load, code) => {
+        const f = setup(protocol, load);
+        await expect(f.backend.connect({})).rejects.toMatchObject({ code });
+        expect(f.prompts).toEqual([]);
+    });
 
 it('holds a live prompt, unloads after completion and loads the original AGY session without replay', async () => {
     const f = setup();
