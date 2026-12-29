@@ -972,7 +972,8 @@ export function reducer(state: ReducerState, messages: NormalizedMessage[], agen
                                 text: '', tool: null, event: null, turn: msg.turn, codexItemId: msg.codexItemId, streamChunks: {} };
                             state.messages.set(mid, existing);
                         }
-                        if (msg.textStreamSnapshot) { existing.streamChunks = { 0: c.text }; existing.streamSnapshotLength = c.text.length; }
+                        if (msg.meta?.dotReport) existing.meta = msg.meta;
+                        if (msg.textStreamSnapshot) { existing.realID = msg.id; existing.streamChunks = { 0: c.text }; existing.streamSnapshotLength = c.text.length; }
                         else if (msg.textStreamOffset >= (existing.streamSnapshotLength ?? 0)) existing.streamChunks![msg.textStreamOffset] ??= c.text;
                         let offset = 0, text = '';
                         while (existing.streamChunks![offset] !== undefined && existing.streamChunks![offset].length > 0) {
@@ -1589,6 +1590,7 @@ function convertReducerMessageToMessage(reducerMsg: ReducerMessage, state: Reduc
             ...(reducerMsg.seq !== undefined && { seq: reducerMsg.seq }),
             createdAt: reducerMsg.createdAt,
             kind: 'agent-text',
+            ...(reducerMsg.realID && (!reducerMsg.streamChunks || reducerMsg.streamSnapshotLength !== undefined) && { serverId: reducerMsg.realID }),
             text: reducerMsg.text,
             ...(reducerMsg.isThinking && { isThinking: true }),
             ...(reducerMsg.tokensPerSecond !== undefined && { tokensPerSecond: reducerMsg.tokensPerSecond }),

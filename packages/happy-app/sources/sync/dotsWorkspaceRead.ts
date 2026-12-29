@@ -1,12 +1,12 @@
 import { z } from 'zod';
 import { workspaceDiscardCreateSchema, workspaceDiscardTaskSchema } from '@slopus/happy-wire';
 import { apiSocket } from './apiSocket';
-import { dotSupplementReceipt, dotDispatchCatalog, dotDispatchDefaults, dotDispatchTarget, dotMachineProject, dotProjectSummary, dotProjectKey, dotProjectRevision, TestloopDotsSnapshotSchema, type DotDispatchTarget, type TestloopDotsSnapshot } from './testloopDots';
+import { workInbox, dotSupplementReceipt, dotDispatchCatalog, dotDispatchDefaults, dotDispatchTarget, dotMachineProject, dotProjectSummary, dotProjectKey, dotProjectRevision, TestloopDotsSnapshotSchema, type DotDispatchTarget, type TestloopDotsSnapshot } from './testloopDots';
 
 export type DotWorkGroupPage = { offset: number; key: string };
 export type DotWorkViewQuery = {
     history?: { offset: number; key?: string };
-    filter?: { section: 'current' | 'attention'; query: string; page?: DotWorkGroupPage };
+    filter?: { section: 'current' | 'attention' | 'follow'; query: string; page?: DotWorkGroupPage };
     taskId?: string;
 };
 type ReadRequest = { schemaVersion: 1; workspaceId: string; requestId: string; archiveSessionIds?: string[] } & (
@@ -23,7 +23,7 @@ async function requestWorkspaceRead<T>(sessionId: string, request: T, timeout = 
 /** Read-only session RPC. Transport success alone never supplies a directory. */
 export async function readDotsWorkspace(sessionId: string, request: ReadRequest): Promise<TestloopDotsSnapshot> {
     const { workView, workPage, ...binding } = request.action === 'inspect' ? request : { ...request, workView: undefined, workPage: undefined };
-    let reply = await requestWorkspaceRead(sessionId, workView ? { ...binding, workView } : request);
+    let reply = await requestWorkspaceRead(sessionId, workView ? { ...binding, workView: { ...workView, inbox: true } } : request);
     // Older hosts reject the new inspect field. Keep the previous bounded view during a host rollback.
     if (workView && (reply as { error?: string } | null)?.error === 'workspace_invalid_request') {
         reply = await requestWorkspaceRead(sessionId, { ...binding, workPage });
@@ -38,6 +38,22 @@ export async function readDotsWorkspace(sessionId: string, request: ReadRequest)
         || detail?.selectedTask && detail.selectedTask.id !== workView?.taskId)
         throw new Error('dots_read_unconfirmed');
     return parsed.data;
+}
+
+const reportCards = z.object({
+    ok: z.literal(true), eventId: z.string(), workspaceId: z.string(), dotId: z.string(), dotSessionId: z.string(),
+    reports: z.array(z.object({ id: z.string().uuid(), title: z.string(), projectID: z.string(),
+        at: z.string(), inbox: workInbox.optional() })).max(64),
+});
+export async function readReportCards(scope: { workspaceSessionId: string; workspaceId: string; dotId: string; dotSessionId: string },
+    event: { eventId: string; taskIds: string[] }) {
+    const { workspaceSessionId, ...binding } = scope;
+    const reply = reportCards.parse(await requestWorkspaceRead(workspaceSessionId,
+        { schemaVersion: 1, action: 'work-reports', ...binding, ...event }));
+    if (reply.eventId !== event.eventId || reply.workspaceId !== binding.workspaceId || reply.dotId !== binding.dotId
+        || reply.dotSessionId !== binding.dotSessionId || reply.reports.some(r => !event.taskIds.includes(r.id)))
+        throw new Error('dot_report_binding_changed');
+    return reply.reports;
 }
 
 const executionWork = z.object({

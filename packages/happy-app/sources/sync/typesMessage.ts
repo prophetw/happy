@@ -97,6 +97,7 @@ export type ModeSwitchMessage = {
 }
 
 export type AgentTextMessage = {
+    serverId?: string;
     kind: 'agent-text';
     id: string;
     localId: string | null;

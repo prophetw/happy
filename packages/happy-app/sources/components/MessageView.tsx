@@ -25,6 +25,7 @@ import { OutputTokenSpeed } from './usage/OutputTokenSpeed';
 import { toolPreview, type PreviewState, isToolConfirmationCommand, confirmationEchoLabel } from './toolConfirmation';
 import { ToolPreview } from './ToolPreview';
 import { getHostedInputMessageStatus } from '@/sync/hostedInputStatus';
+import { MessageInbox } from './dots/DotInbox';
 import { DotNoteSaveContext } from './dots/DotNoteSaveContext';
 
 
@@ -310,6 +311,7 @@ function UserTextBlock(props: {
           <MarkdownView externalCopyHandler markdown={parsed.text} onOptionPress={handleOptionPress} sessionId={props.sessionId} />
         </View>
       </LongPressCopyable>
+      <MessageInbox message={props.message} />
       {saveToNote && parsed.text.trim().length > 0 ? (
         <View style={{ alignSelf: 'flex-end', marginTop: 2 }}>
           <MessageSaveNoteButton text={parsed.text} onSave={saveToNote} />
@@ -349,6 +351,7 @@ function AgentTextBlock(props: {
       {preview ? <ToolPreview key={props.sessionId + ':' + props.message.id} message={props.message}
         sessionId={props.sessionId} metadata={props.metadata} state={props.previewState} />
         : <MarkdownView markdown={props.message.text} onOptionPress={handleOptionPress} sessionId={props.sessionId} />}
+      {!preview && <MessageInbox message={props.message} />}
       <View style={styles.agentFooterRow}>
         <MessageCopyButton text={preview ? (preview.detail ? preview.title + '\n' + preview.detail : preview.title) : props.message.text} />
         {saveToNote && !preview && props.message.text.trim().length > 0 ? (

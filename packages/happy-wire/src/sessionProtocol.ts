@@ -20,12 +20,22 @@ import { executorFailureFields } from './executorFailure';
 export const sessionRoleSchema = z.enum(['user', 'agent']);
 export type SessionRole = z.infer<typeof sessionRoleSchema>;
 
+export const DotWorkReferenceSchema = z.object({
+    id: z.string().uuid(), version: z.string().uuid(), label: z.string().min(1).max(240),
+});
+export type DotWorkReference = z.infer<typeof DotWorkReferenceSchema>;
+export const DotReportSchema = z.object({
+    eventId: z.string().regex(/^task-[a-f0-9]{64}$/),
+    taskIds: z.array(z.string().uuid()).min(1).max(64),
+});
+
 export const sessionTextEventSchema = z.object({
   t: z.literal('text'),
   text: z.string(),
   /** Offset within the scoped codexItemId; absent for ordinary complete messages. */
   textOffset: z.number().int().nonnegative().optional(),
-    textSnapshot: z.boolean().optional(),
+  textSnapshot: z.boolean().optional(),
+  dotReport: DotReportSchema.optional(),
   thinking: z.boolean().optional(),
 });
 

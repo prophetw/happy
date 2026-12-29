@@ -2,7 +2,7 @@ import { hostedOpenReadFlags } from './hostedPlatform';
 import { closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { z } from 'zod';
-import { DotConfirmationActionSchema, DotDispatchOverrideSchema } from '@slopus/happy-wire';
+import { DotWorkReferenceSchema, DotConfirmationActionSchema, DotDispatchOverrideSchema } from '@slopus/happy-wire';
 import { hash, HOSTED_STATE_MAX_BYTES, HostedAuthorityMetadata, parseHostedDotConfig } from './hostedDotState';
 import { readHostedStorage, type HostedArchivedInput, type HostedInputKey } from './hostedDotStorage';
 
@@ -10,7 +10,7 @@ export const HOSTED_INPUT_AUTHORITY_VERSION = 1 as const;
 const integer = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const Input = z.object({ origin: z.enum(['user', 'task-result']).optional(), seq: integer.positive().optional(),
     id: z.string(), text: z.string(), permissionMode: z.string().optional(), dispatchOverride: DotDispatchOverrideSchema.optional(),
-    confirmationAction: DotConfirmationActionSchema.optional(), forwarded: z.literal(true).optional(), displayTextMismatch: z.literal(true).optional(),
+    workReference: DotWorkReferenceSchema.optional(), confirmationAction: DotConfirmationActionSchema.optional(), forwarded: z.literal(true).optional(), displayTextMismatch: z.literal(true).optional(),
     epoch: integer.optional(),
     delivery: z.enum(['queue', 'steer']).optional(),
     status: z.enum(['queued', 'dispatching', 'accepted', 'completed', 'interrupted', 'failed', 'unknown', 'rejected'])

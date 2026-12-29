@@ -337,9 +337,12 @@ export async function requestDotSupplement(sessionId: string, action: DotSupplem
     return dotSupplementReceipt.parse(reply);
 }
 
+export type InboxChange = { operation: 'pin'; message: { id: string; excerpt: string; createdAt: string } }
+    | { operation: 'dispose'; version: string; state: 'open' | 'handled' | 'parked' };
 export type DotWorkAction = { dotId: string; dotSessionId: string; taskId: string } & (
     { operation: 'dismiss'; releasedTask?: WorkspaceDiscardTask }
     | { operation:'restore' }
+    | { operation: 'inbox'; change: InboxChange }
     | { operation:'refresh-closeout'; sendRequestID:string }
     | { operation:'retry-create'; createRequestID:string }
     | { operation:'stop-launch-watch'; createRequestID:string }
@@ -357,7 +360,7 @@ const continuationReply = z.object({ continuationTaskId: z.string().uuid(), cont
 const workActionReply = z.object({ schemaVersion: z.literal(1), action: z.literal('work-action'), workspaceId: z.string(),
     dotId: z.string(), dotSessionId: z.string(), taskId: z.string(), sendRequestID: z.string().optional(), createRequestID:z.string().optional(), releasedTask:workspaceDiscardTaskSchema.optional(),
     decision: z.string().optional(), token: z.string().optional(), executionSessionId: z.string().optional(), turnID: z.string().optional(),
-    operation: z.enum(['queue-review', 'cancel', 'dismiss', 'restore','retry-create','stop-launch-watch','continue-launch','refresh-closeout','continue-archived','ignore-manual-turn','auto-continue']),
+    operation: z.enum(['inbox', 'queue-review', 'cancel', 'dismiss', 'restore','retry-create','stop-launch-watch','continue-launch','refresh-closeout','continue-archived','ignore-manual-turn','auto-continue']),
     status: z.enum(['checked','dismissed', 'restored', 'canceled', 'finished', 'pending', 'recovered', 'ignored']),
     autoContinueEnabled: z.boolean().optional(), autoContinueNextAt: z.string().optional() })
     .merge(continuationReply.partial());
@@ -395,7 +398,8 @@ export async function requestDotWorkAction(sessionId: string, workspaceId: strin
             || reply.releasedTask.grantID!==action.releasedTask.grantID || reply.releasedTask.state!==action.releasedTask.state || reply.releasedTask.sessionID!==action.releasedTask.sessionID : action.operation==='dismiss'&&!!action.releasedTask)
         || reply.createRequestID !== expectedCreateID
         || !validArchivedContinuation || !validLaunchContinuation
-        || (action.operation==='refresh-closeout' ? reply.status!=='checked' || reply.sendRequestID!==action.sendRequestID
+        || (action.operation === 'inbox' ? reply.status !== 'checked'
+            : action.operation==='refresh-closeout' ? reply.status!=='checked' || reply.sendRequestID!==action.sendRequestID
             : action.operation==='retry-create' ? !['pending','finished'].includes(reply.status) || reply.sendRequestID!==undefined
             : action.operation==='stop-launch-watch' ? !['canceled','recovered','finished','pending'].includes(reply.status) || reply.sendRequestID!==undefined
             : action.operation==='continue-archived' || action.operation==='continue-launch' ? false

@@ -108,3 +108,24 @@ it('keeps completed legacy history linear without changing unknown recovery evid
         expect(state.inputs[1399].beforeTurns).toEqual([]);
     } finally { rmSync(dir, { recursive: true }); }
 });
+
+it('links interleaved and late report blocks by native turn, preserves batches and ignores missing metadata', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dot-report-'));
+    try {
+        const state = loadHostedState(join(dir, 'state.json'), { ...config(), directory: dir });
+        const a = randomUUID(), b = randomUUID(), c = randomUUID();
+        const one = 'task-' + '1'.repeat(64), two = 'task-' + '2'.repeat(64);
+        const base = { origin: 'task-result', epoch: state.epoch, delivery: 'queue', status: 'completed', text: '同名调查' } as const;
+        state.inputs.push({ ...base, id: one, turnId: 'first', eventMeta: { eventKind: 'result', taskIds: [a,b,a] } },
+            { ...base, id: two, turnId: 'second', eventMeta: { eventKind: 'result', taskId: c } },
+            { ...base, id: 'legacy', turnId: 'old' });
+        for (const turn of ['second','first','old','chat']) {
+            const envelope = createEnvelope('agent', { t: 'text', text: '同名调查' }, { id: turn, turn });
+            expect(addOutput(state, envelope)).toBe(true);
+            expect(addOutput(state, envelope)).toBe(false);
+        }
+        expect(state.outputs.map(row => (row.envelope as any).ev.dotReport)).toEqual([
+            { eventId: two, taskIds: [c] }, { eventId: one, taskIds: [a,b] }, undefined, undefined,
+        ]);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+});

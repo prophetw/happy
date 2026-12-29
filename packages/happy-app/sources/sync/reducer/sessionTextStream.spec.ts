@@ -14,6 +14,19 @@ describe('Happy session item text streaming', () => {
         const messages = [...state.messages.values()].filter(m => m.role === 'agent');
         expect(messages).toHaveLength(1); expect(messages[0].text).toBe('z'.repeat(5000));
     });
+    it('pins the durable snapshot and keeps its report through replay and late deltas', () => {
+        const state = createReducer();
+        reducer(state, [chunk(0, 'hello')]);
+        const final = chunk(0, 'final snapshot');
+        final.id = 'final-snapshot';
+        final.textStreamSnapshot = true;
+        const dotReport = { eventId: 'task-' + 'a'.repeat(64), taskIds: ['30000000-0000-4000-8000-000000000000'] };
+        final.meta = { dotReport };
+        reducer(state, [final]);
+        const expected = { serverId: final.id, meta: { dotReport }, text: 'final snapshot' };
+        expect(reducer(state, [chunk(2, 'late')]).messages[0]).toMatchObject(expected);
+        expect(reducer(createReducer(), [final]).messages[0]).toMatchObject(expected);
+    });
     it('replaces earlier deltas when the final snapshot arrives', () => {
         const state = createReducer();
         reducer(state, [chunk(0, 'hello'), chunk(5, ' world')]);

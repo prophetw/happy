@@ -1898,7 +1898,8 @@ export function useMessage(sessionId: string, messageId: string): Message | null
     return storage(useShallow((state) => {
         const session = state.sessionMessages[sessionId];
         return session?.messagesMap[messageId]
-            ?? session?.messages.find(message => message.kind === 'tool-call' && message.realID === messageId)
+            ?? session?.messages.find(message => message.kind === 'tool-call' ? message.realID === messageId
+                : (message.kind === 'agent-text' || message.kind === 'user-text') && message.serverId === messageId)
             ?? null;
     }));
 }

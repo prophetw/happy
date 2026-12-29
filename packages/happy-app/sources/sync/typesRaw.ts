@@ -1,6 +1,6 @@
 import * as z from 'zod';
 import { isCuid } from '@paralleldrive/cuid2';
-import { stripLeadingTaskNotificationWrappers } from '@slopus/happy-wire';
+import { DotReportSchema, stripLeadingTaskNotificationWrappers } from '@slopus/happy-wire';
 import { MessageMetaSchema, MessageMeta } from './typesMessageMeta';
 
 //
@@ -64,6 +64,7 @@ const sessionTextEventSchema = z.object({
     text: z.string(),
     textOffset: z.number().int().nonnegative().optional(),
     textSnapshot: z.boolean().optional(),
+    dotReport: DotReportSchema.optional(),
     thinking: z.boolean().optional(),
 });
 
@@ -839,7 +840,7 @@ function normalizeSessionEnvelope(
                     parentUUID
                 }
             ],
-            meta,
+            meta: envelope.ev.dotReport ? { ...meta, dotReport: envelope.ev.dotReport } : meta,
             claudeUuid: envelope.claudeUuid,
             codexItemId: envelope.codexItemId,
             textStreamOffset: envelope.ev.textOffset,

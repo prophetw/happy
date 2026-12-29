@@ -141,6 +141,7 @@ type SendMessageOptions = {
     dispatchOverride?: DotDispatchOverride;
     speed?: DotDispatchOverride['speed'];
     oncePermission?: string;
+    workReference?: import('@slopus/happy-wire').DotWorkReference;
     dotConfirmationAction?: DotConfirmationAction;
     confirmationSeq?: number;
     /** Optional image attachments to send before the text message. */
@@ -1466,6 +1467,7 @@ class Sync {
                 sentFrom,
                 ...(options?.deliveryMode ? { deliveryMode: options.deliveryMode } : {}),
                 ...(!isDot && options?.speed ? { speed: options.speed } : {}),
+                ...(isDot && options?.workReference ? { workReference: options.workReference } : {}),
                 ...(isDot && options?.dispatchOverride ? { dispatchOverride: options.dispatchOverride } : {}),
                 ...(isDot && options?.dotConfirmationAction ? { dotConfirmationAction: options.dotConfirmationAction } : {}),
                 ...resolveMessageDeliveryMeta(sendingSession, source === 'new_session', hasPendingUserMessage),
@@ -3428,7 +3430,8 @@ class Sync {
         for (let page = 0; page < 10000; page++) {
             const session = storage.getState().sessionMessages[sessionId];
             if (session?.messagesMap[messageId]
-                || session?.messages.some(message => message.kind === 'tool-call' && message.realID === messageId)) return true;
+                || session?.messages.some(message => message.kind === 'tool-call' ? message.realID === messageId
+                : (message.kind === 'agent-text' || message.kind === 'user-text') && message.serverId === messageId)) return true;
             if (!session?.isLoaded || !session.hasMoreOlder) return false;
             if (session.isLoadingOlder) {
                 await this.getSessionMessageLock(sessionId).inLock(async () => {});

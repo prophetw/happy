@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { DotConfirmationActionSchema, DotConfirmationCardSchema, DotDispatchOverrideSchema } from '@slopus/happy-wire';
+import { DotReportSchema, DotWorkReferenceSchema, DotConfirmationActionSchema, DotConfirmationCardSchema, DotDispatchOverrideSchema } from '@slopus/happy-wire';
 
 // Shared message metadata schema
 export const MessageMetaSchema = z.object({
@@ -11,6 +11,8 @@ export const MessageMetaSchema = z.object({
     dispatchOverride: DotDispatchOverrideSchema.optional(),
     speed: z.enum(['standard', 'fast']).optional(),
     dotConfirmation: DotConfirmationCardSchema.optional(),
+    dotReport: DotReportSchema.optional(),
+    workReference: DotWorkReferenceSchema.optional(),
     dotConfirmationAction: DotConfirmationActionSchema.optional(),
     // Capability at send time, inside the encrypted payload. New history can
     // resume waiting after reconnect without holding pre-receipt-era messages.

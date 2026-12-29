@@ -1,3 +1,6 @@
+import { DotInboxContext, disposition, workLabel, type InboxWork } from './DotInbox';
+import type { InboxChange } from '@/sync/dotsWorkspaceCommand';
+import type { DotWorkReference } from '@slopus/happy-wire';
 import { DotSearch } from './DotSearch';
 import { speedLabel } from './CodexSpeedPicker';
 import { DotTaskTiming } from './DotTaskTiming';
@@ -115,6 +118,9 @@ export type DotComposerDispatchBridge = {
 };
 
 export type DotComposerFilesBridge = {
+    reference?: DotWorkReference;
+    referenceBar?: React.ReactNode;
+    clearReference: () => void;
     onPickCredential: () => void;
     sendCredential: (message: string) => Promise<boolean>;
     attachFileRequest: { id: string; file: { ref: string; name: string; size: number; mimeType: string } } | null;
@@ -144,6 +150,8 @@ export function DotSessionContent({ session, metadata, active, children, search,
     const [showTools, setShowTools] = React.useState(false);
     const [showHistory, setShowHistory] = React.useState(false);
     const [workFilter, setWorkFilter] = React.useState('');
+    const [reference, setReference] = React.useState<DotWorkReference>();
+    const [inboxRevision, setInboxRevision] = React.useState(0);
     const [showDeliveries, setShowDeliveries] = React.useState(false);
     const [showTaskDetails, setShowTaskDetails] = React.useState(false);
     const reviewLabels = { ack: '确认已人工完成', remove: '取消未派发任务', resume: '继续执行' };
@@ -207,6 +215,30 @@ export function DotSessionContent({ session, metadata, active, children, search,
     const pending = data.pendingFor(metadata.dotId);
     const currentDots = React.useRef(data);
     currentDots.current = data;
+    // Use the existing projection. A report can land while no running task is being polled.
+    const wasVisible = React.useRef(workVisible);
+    React.useEffect(() => {
+        if (!wasVisible.current && workVisible && !taskId && active && data.ready) void currentDots.current.refresh();
+        wasVisible.current = workVisible;
+    }, [workVisible, active, data.ready, taskId]);
+    React.useEffect(() => {
+        if (!active || retired || !data.ready || !storage.subscribe) return;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const unsubscribe = storage.subscribe((state, before) => {
+            const latest = state.sessionMessages[session.id]?.messages;
+            const previous = before.sessionMessages[session.id]?.messages;
+            if (!latest || latest === previous || !previous?.length) return;
+            const message = latest[0];
+            if (message?.kind !== 'agent-text' || message.isThinking || message.id === previous[0].id) return;
+            if (!message.meta?.dotReport && !latest.find(m => m.kind === 'user-text')?.meta?.workReference) return;
+            clearTimeout(timer);
+            timer = setTimeout(() => {
+                setInboxRevision(n => n + 1);
+                void currentDots.current.refresh();
+            }, 350);
+        });
+        return () => { clearTimeout(timer); unsubscribe(); };
+    }, [active, retired, data.ready, session.id]);
     const dispatchConfigEpoch = React.useRef(0);
     React.useEffect(() => {
         dispatchConfigEpoch.current++;
@@ -326,7 +358,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
     React.useEffect(() => {
         memoryAttempt.current = null; setMemoryEdit(null); setMemoryOpen(false); setMemoryBusy(false); setMemoryUnknown(false); setMemoryError(null);
         memoryConflictDrafts.current.clear();
-        setNotice(null); setDiagnosticMode(null); setMemoryTarget(null);
+        setReference(undefined); setNotice(null); setDiagnosticMode(null); setMemoryTarget(null);
         setSearchTask(undefined); setTaskId(null); setShowTools(false); setShowHistory(false); setWorkFilter(''); setShowDeliveries(false);
         setShowTaskDetails(false); setManagingConnections(false);
         setWorkBusy(null); setWorkFeedback(null);
@@ -821,7 +853,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
     const cancelInFlight = (task: Work) => workBusy?.binding === memoryBinding && workBusy.taskId === task.id && workBusy.operation === 'cancel';
     const canCancelWork = (task: Work) => task.canCancelQueued && Boolean(task.sendRequestID) && !task.cancelPending && !cancelInFlight(task);
     const canStopLaunchWatch = (task: Work) => task.canCloseUnverifiedCreate === true && Boolean(task.createRequestID) && !task.executionSessionId && !task.sendRequestID;
-    const canDismissWork = (task: Work) => task.canDismiss && !task.dismissedAt;
+    const canDismissWork = (task: Work) => !task.inbox && task.canDismiss && !task.dismissedAt;
     const canRestoreWork = (task: Work) => task.canRestore && !!task.dismissedAt;
     const continueInFlight = (task: Work) => workBusy?.binding === memoryBinding && workBusy.taskId === task.id
         && (workBusy.operation === 'continue-archived' || workBusy.operation === 'continue-launch');
@@ -850,7 +882,47 @@ export function DotSessionContent({ session, metadata, active, children, search,
             && <Text accessibilityRole={workFeedback.error ? 'alert' : undefined}
                 accessibilityLiveRegion="polite" style={muted}>{workFeedback.text}</Text>}
     </>;
-    const sections = { attention: [] as Work[], current: [] as Work[], history: [] as Work[] };
+    const scope = React.useMemo(() => ({
+        workspaceSessionId: metadata.workspaceSessionId, workspaceId: metadata.workspaceId, dotId: metadata.dotId, dotSessionId: session.id,
+    }), [metadata.workspaceSessionId, metadata.workspaceId, metadata.dotId, session.id]);
+    const openInboxTask = (id: string) => {
+        setTaskId(id); setShowTaskDetails(false);
+        void data.selectWorkTask(id);
+    };
+    const changeInbox = async (taskId: string, change: InboxChange) => {
+        if (!memoryIsCurrent()) return;
+        try {
+            await data.actOnWork({ operation: 'inbox', taskId, dotId: metadata.dotId, dotSessionId: session.id, change });
+            if (!memoryIsCurrent()) return;
+            setInboxRevision(n => n + 1);
+            setNotice(change.operation === 'pin' ? '已保存跟进' : null);
+            if (change.operation === 'dispose' && selectedWorkId.current === taskId) closeWorkTask();
+        } catch {
+            if (memoryIsCurrent()) {
+                setInboxRevision(n => n + 1);
+                setNotice('未确认收件箱变更，请刷新核对。');
+            }
+        }
+    };
+    const inboxActions = (task: InboxWork, compact = false) => {
+        const entry = task.inbox;
+        if (!own || !entry || retired) return null;
+        const change = (state: 'handled' | 'parked' | 'open') =>
+            void changeInbox(task.id, { operation: 'dispose', version: entry.version, state });
+        return entry.state === 'open' ? <>
+            {action('以此继续', () => {
+                closeWorkTask(); returnToDot?.(); selectTab('chat');
+                setReference({ id: task.id, version: entry.version,
+                    label: workLabel([task.title, task.projectID].filter(Boolean).join(' · ')).slice(0, 240) || '工作回报' });
+            }, false, true)}
+            {action('已处理', () => change('handled'), !data.ready, true)}
+            {!compact && action('搁置', () => change('parked'), !data.ready, true)}
+        </> : <>
+            <Text style={muted}>{disposition[entry.state]}</Text>
+            {action('恢复到待继续', () => change('open'), !data.ready, true)}
+        </>;
+    };
+    const sections = { follow: [] as Work[], attention: [] as Work[], current: [] as Work[], history: [] as Work[] };
     for (const task of detail?.tasks ?? []) {
         const execution = task.execution;
         const workspaceAttention = execution?.mode === 'worktree' && execution.workspaceState !== 'retired' && execution.reclaimState !== 'released'
@@ -878,14 +950,14 @@ export function DotSessionContent({ session, metadata, active, children, search,
         </View>;
     };
     const workRow = (task: Work, section?: keyof typeof sections, preview = false) => {
-        const foreground = section === 'attention' || section === 'current';
+        const foreground = section === 'follow' || section === 'attention' || section === 'current';
         const accent = !section ? undefined : task.status === 'failed' ? panelColors.failure
             : section === 'attention' ? panelColors.attention
             : section === 'current' && (workInProgress.has(task.status) || task.goalPhase === 'reviewing' || task.goalPhase === 'repairing')
                 ? panelColors.progress : undefined;
         const titleStyle = section === 'history' ? { color: panelColors.secondary } : foreground ? { fontWeight: '600' as const } : undefined;
         const workspace = taskWorkspaceSummary(task.execution);
-        const status = cancelInFlight(task) ? '取消中' : testloopWorkStatus(task);
+        const status = task.inbox?.message ? '聊天摘录' : task.inbox ? '已回报' : cancelInFlight(task) ? '取消中' : testloopWorkStatus(task);
         const timestamp = formatWorkItemTimestamp(task);
         const reason = task.queueReason || task.reason;
         const explanation = reason && testloopWorkQueueReason(reason);
@@ -894,7 +966,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
             : foreground ? (workspace && workspace !== '工作区可自动回收' && workspace !== '工作区已回收' ? workspace
                 : task.recovery || readableReason) : null;
         const detailLabel = canCancelWork(task) ? '详情 · 可取消' : canStopLaunchWatch(task) ? '详情 · 可核对终止' : canDismissWork(task) ? '详情 · 可移出待办' : '详情';
-        const title = <Text style={[body, titleStyle, narrowIos && { flex: 1 }]} numberOfLines={compactPanel ? 2 : undefined}>{task.title}</Text>;
+        const title = <Text style={[body, titleStyle, narrowIos && { flex: 1 }]} numberOfLines={compactPanel ? 2 : undefined}>{workLabel(task.title) || '工作项'}</Text>;
         return <View key={task.id} style={[{ gap: 6, paddingVertical: compactPanel ? 9 : 14, borderBottomWidth: 1, borderBottomColor: colors.divider },
             section && dotPanelRowAccent(accent)]}>
             <Pressable testID={`dot-work-task-${task.id}`} accessibilityRole="button" accessibilityLabel={`查看工作项：${task.title}`}
@@ -910,18 +982,19 @@ export function DotSessionContent({ session, metadata, active, children, search,
             </View> : title}
             <View style={{ flexDirection: 'row', alignItems: 'baseline', flexWrap: 'wrap', columnGap: 8 }}>
                 <Text style={[muted, { maxWidth: '100%' }, section && { color: accent ?? panelColors.secondary, fontWeight: accent ? '600' : '400' }]}>
-                    {status}{!compactPanel && task.projectID ? ` · ${task.projectID}` : ''}
+                    {status}{task.projectID && workLabel(task.projectID) ? ` · ${workLabel(task.projectID)}` : ''}
                 </Text>
                 {!!timestamp && <Text style={muted}>{timestamp}</Text>}
             </View>
             {hint && hint !== status && <Text numberOfLines={2} style={[muted, compactPanel && { color: panelColors.secondary }]}>{hint}</Text>}
             {task.dismissedAt && <Text style={[muted, { color: panelColors.secondary }]}>已移出待办</Text>}
             {task.execution?.deliveryOperationID && <Text style={muted}>{task.execution.mergedTarget && ['merged','released'].includes(task.execution.deliveryPhase??'')
-                ? '交付已合入 '+task.execution.deliveryTarget+' '+task.execution.mergedTarget.slice(0,10)
+                ? '交付已合入 '+task.execution.deliveryTarget
                 : '交付待处理 · '+(task.execution.deliveryBlocker ?? task.execution.deliveryPhase)}</Text>}
             {(task.execution?.localMain || task.execution?.mergedTarget) && <Text style={muted}>本地主干 · {localMainStatus(task.execution.localMain)}</Text>}
             {workspace && workspace !== hint && <Text style={muted}>{workspace}</Text>}
             </Pressable>
+            {task.inbox && <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>{inboxActions(task)}</View>}
             {own && !preview && <View style={{ alignItems: 'flex-start' }}>
                 {section === 'attention' && canDismissWork(task) && action('移出待办', () => void runWorkAction(task, 'dismiss'),
                     !data.ready || Boolean(workBusy), false, `移出待办：${task.title}`)}
@@ -933,11 +1006,10 @@ export function DotSessionContent({ session, metadata, active, children, search,
     const deliveries = detail?.pendingIntegration && <>
         <Text accessibilityRole="header" style={heading}>交付候选 · {detail.pendingIntegration.total}</Text>
         {[...pendingByProject].map(([project, items]) => <View key={project} style={{ gap: 8 }}>
-            <Text style={heading}>{project}</Text>{action(t('workspaces.title'), () => openProjectWorkspaces(project))}
+            {action(workLabel(project) || '查看工作区', () => openProjectWorkspaces(project))}
             {items.map(delivery => <View key={delivery.id} style={{ gap: 4, paddingVertical: 8 }}>
-                <Text style={body}>{delivery.title}</Text>
-                <Text selectable style={muted}>{delivery.commit}</Text>
-                <Text selectable style={muted}>{delivery.test ? `${delivery.test.command} · ${delivery.test.exitCode === 0 ? '通过' : '失败'}（退出码 ${delivery.test.exitCode}）` : '未测'}</Text>
+                <Text style={body}>{workLabel(delivery.title)}</Text>
+                {delivery.test && <Text selectable style={muted}>{delivery.test.command} · {delivery.test.exitCode === 0 ? '通过' : '失败'}</Text>}
                 {delivery.sessionId && action('查看执行会话', () => void openExecution(delivery.sessionId!))}
             </View>)}
         </View>)}
@@ -949,11 +1021,11 @@ export function DotSessionContent({ session, metadata, active, children, search,
         工作状态可能已过期{Number.isFinite(Date.parse(view.asOf)) ? `，上次快照 ${new Date(view.asOf).toLocaleString()}` : ''}
     </Text>;
     const deliveryToggle = detail?.pendingIntegration && detail.pendingIntegration.total > 0 && <>
-        {action(showDeliveries ? '收起交付候选' : `查看交付候选 · ${detail.pendingIntegration.total}`, () => setShowDeliveries(value => !value), false, true)}
+        {action(showDeliveries ? '收起工作区管理' : '工作区管理', () => setShowDeliveries(value => !value), false, true)}
         {showDeliveries && deliveries}
     </>;
-    const groups = ['current', 'attention'] as const;
-    const workGroupLabel = { current: '推进中', attention: '待处理' };
+    const groups = ['follow', 'current', 'attention'] as const;
+    const workGroupLabel = { follow: '待继续', current: '推进中', attention: '待处理' };
     const filter = workView?.filter, historyPage = workView?.history;
     const setWorkView = (query: Parameters<typeof data.loadWorkView>[0]) => {
         setWorkFilter(query.filter?.query ?? '');
@@ -993,18 +1065,19 @@ export function DotSessionContent({ session, metadata, active, children, search,
             {filter.page?.nextOffset != null && action('加载更多工作项', () => void data.loadMoreWork(), data.refreshing, true)}
         </> : <>
             {groups.map(section => {
-                const total = section === 'current' ? workView.currentTotal : workView.attentionTotal;
+                const total = section === 'follow' ? workView.followTotal ?? 0 : section === 'current' ? workView.currentTotal : workView.attentionTotal;
+                if (!total) return null;
                 return <View key={section} style={{ gap: 2 }}>
                     <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                         <Text accessibilityRole="header" style={heading}>{workGroupLabel[section]} · {total}</Text>
                         {total > sections[section].length && action('查看全部', () => setWorkView({ filter: { section, query: '' } }),
                             data.refreshing, true, `查看全部${workGroupLabel[section]}`)}
                     </View>
-                    {total === 0 ? <Text style={muted}>{section === 'current' ? '暂无推进中的工作。' : '暂无待处理的工作。'}</Text>
-                        : sections[section].map(task => workRow(task, section, true))}
+                    {sections[section].map(task => workRow(task, section, true))}
                     {total > sections[section].length && <Text style={muted}>已显示 {sections[section].length} / 共 {total}</Text>}
                 </View>;
             })}
+            {!workView.followTotal && !workView.currentTotal && !workView.attentionTotal && <Text style={muted}>暂无当前工作</Text>}
             {deliveryToggle}
         </>}
     </>;
@@ -1149,6 +1222,9 @@ export function DotSessionContent({ session, metadata, active, children, search,
             <View testID="dot-conversation" style={{ flex: 1, display: wide || tab === 'chat' ? 'flex' : 'none', minWidth: 0 }}>
                 <DotRecoveryNotice key={session.id} workspaceId={metadata.workspaceId} dotId={metadata.dotId} sessionId={session.id} online={session.presence === 'online'} />
                 <ChatContentWidthContext.Provider value={contentWidth}>
+                    <DotInboxContext.Provider value={own && !retired ? { scope, revision: [inboxRevision, workView?.followTotal, workView?.historyTotal].join('/'), open: openInboxTask, actions: inboxActions,
+                        pin: (id, text, at) => void changeInbox(randomUUID(), { operation: 'pin', message: {
+                            id, excerpt: text.trim().slice(0, 200), createdAt: new Date(at).toISOString() } }) } : null}>
                     <DotNoteSaveContext.Provider value={own && !retired && dotRecordScope ? saveMessageToNote : null}>
                     <ToolCallRendererContext.Provider value={renderDotMemoryTool}>
                         {children(composeRequest, !retired && loadDispatchConfig && !dispatchConfigUnsupported ? {
@@ -1172,6 +1248,13 @@ export function DotSessionContent({ session, metadata, active, children, search,
                             oncePermission,
                             onClearDispatchOverride: () => { setDispatchOverride(null); setOncePermission(undefined); },
                         } : undefined, !retired && own && dotRecordScope ? {
+                            reference,
+                            clearReference: () => setReference(current => current === reference ? undefined : current),
+                            referenceBar: reference && <View style={{ marginHorizontal: 12, paddingHorizontal: 10, borderRadius: 10,
+                                backgroundColor: colors.surfaceHigh, flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                                <Text style={[body, { flex: 1 }]} numberOfLines={2}>引用 · {reference.label}</Text>
+                                {action('取消引用', () => setReference(undefined), false, true)}
+                            </View>,
                             onPickCredential: () => setCredentialMode('pick'),
                             sendCredential,
                             attachFileRequest,
@@ -1180,6 +1263,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
                         } : undefined)}
                     </ToolCallRendererContext.Provider>
                     </DotNoteSaveContext.Provider>
+                    </DotInboxContext.Provider>
                 </ChatContentWidthContext.Provider>
                 {toolOpen && desktopTools.overlay}
             </View>
@@ -1243,9 +1327,17 @@ export function DotSessionContent({ session, metadata, active, children, search,
             </View>}
             {observationPanel(diagnosticMode)}
         </>)}
-        {workSheetRow && (selectedTask ? active || taskRouteAfterDismiss : active) && sheet(selectedTask?.title ?? workSheetRow.title, () => { closeWorkTask(); setTaskRouteAfterDismiss(null); }, selectedTask ? <>
-            <Text accessibilityLiveRegion="polite" style={body}>{selectedTask.workspaceCreation && !selectedTask.review ? '执行结果 · ' : ''}{cancelInFlight(selectedTask) ? '取消中' : testloopWorkStatus(selectedTask)}</Text>
+        {workSheetRow && (selectedTask ? active || taskRouteAfterDismiss : active) && sheet(workLabel(selectedTask?.title ?? workSheetRow.title) || '工作项', () => { closeWorkTask(); setTaskRouteAfterDismiss(null); }, selectedTask ? <>
+            <Text accessibilityLiveRegion="polite" style={body}>{selectedTask.workspaceCreation && !selectedTask.review ? '执行结果 · ' : ''}{selectedTask.inbox?.message ? '聊天摘录' : selectedTask.inbox ? '已回报' : cancelInFlight(selectedTask) ? '取消中' : testloopWorkStatus(selectedTask)}</Text>
             {staleWorkNotice}
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+                {inboxActions(selectedTask)}
+                {selectedTask.inbox?.message && action('查看原文', () => openTaskRoute({
+                    pathname: '/session/[id]/message/[messageId]', params: { id: session.id, messageId: selectedTask.inbox!.message!.id },
+                }))}
+                {selectedTask.inbox?.nextId && action('查看后续工作', () => openInboxTask(selectedTask.inbox!.nextId!))}
+                {selectedTask.previousId && action('查看前项', () => openInboxTask(selectedTask.previousId!))}
+            </View>
             {!!selectedTask.manualFollowups?.length && <View testID="dot-work-manual-followups" style={{ gap: 10, padding: 12, borderRadius: 10, backgroundColor: colors.surfaceHigh }}>
                 <Text accessibilityRole="header" style={heading}>执行会话内手动续办</Text>
                 {selectedTask.manualFollowups.slice().reverse().map(turn => <View key={turn.turnID} style={{ gap: 4 }}>
@@ -1370,7 +1462,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
                     ? Date.parse(selectedTask.nextWakeAt) < Date.now() ? '计划核对时间已过' : '下次核对回执'
                     : '最早执行时间'}：{new Date(selectedTask.nextWakeAt).toLocaleString()}</Text>}
             {selectedTask.steps.map(step => <Text key={step.id} style={body}>{step.title} · {step.status}</Text>)}
-            {['delegate', 'goal'].includes(selectedTask.kind) && <Text style={muted}>{selectedTask.businessVerification === 'mandate_verified'
+            {!selectedTask.inbox?.message && ['delegate', 'goal'].includes(selectedTask.kind) && <Text style={muted}>{selectedTask.businessVerification === 'mandate_verified'
                 ? 'Dot 已核对本次交付的验收依据'
                 : selectedTask.businessVerification === 'independent_agent_report' ? '已有独立执行会话提供的验收报告' : '业务验收尚未核验'}</Text>}
             {selectedTask.createRequestID || selectedTask.sendRequestID
@@ -1384,7 +1476,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
                 dotSendRequestId: selectedTask.sendRequestID,
                 ...(canSupplement(selectedTask) && ['running', 'awaiting_user'].includes(selectedTask.status) ? { dotSessionId: session.id, dotTurnId: selectedTask.turnID } : {}),
             }))}
-            {action('在对话中跟进此工作', () => toConversation(`请跟进当前 Dot 的工作项 ${selectedTask.id}（${selectedTask.title}），说明最新进展和仍需处理的事项。`))}
+            {!selectedTask.inbox && action('在对话中跟进此工作', () => toConversation(`请跟进当前 Dot 的工作项 ${selectedTask.id}（${selectedTask.title}），说明最新进展和仍需处理的事项。`))}
             {compactPanel && taskDetails}
         </> : <>
             <Text accessibilityLiveRegion="polite" style={muted}>{data.refreshing ? '正在读取工作详情…' : workError || (searchTask ? '工作详情暂不可用，请重新读取。' : '正在读取工作详情…')}</Text>

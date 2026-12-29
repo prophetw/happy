@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import { codeBuddyOptionsDetailsSchema } from 'happy-agent/automation'
-import { DotConfirmationActionSchema, DotDispatchOverrideSchema, type Update, type UpdateMachineBody } from '@slopus/happy-wire';
+import { DotWorkReferenceSchema, DotConfirmationActionSchema, DotDispatchOverrideSchema, type Update, type UpdateMachineBody } from '@slopus/happy-wire';
 import { UsageSchema } from '@/claude/types'
 import type { SandboxConfig } from '@/persistence'
 import type { HumanIntervention, HumanInterventionReply } from '@slopus/happy-wire';
@@ -259,7 +259,7 @@ export const MessageMetaSchema = z.object({
   dotTaskId: z.string().min(1).max(128).optional(),
   dotSendRequestId: z.string().min(1).max(128).optional(),
   dispatchOverride: DotDispatchOverrideSchema.optional(),
-  dotConfirmationAction: DotConfirmationActionSchema.optional(),
+  workReference: DotWorkReferenceSchema.optional(), dotConfirmationAction: DotConfirmationActionSchema.optional(),
   displayText: z.string().optional(),
   forwarded: z.boolean().optional(),
   forwardedFrom: z.unknown().optional(),

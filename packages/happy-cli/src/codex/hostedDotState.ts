@@ -2,7 +2,7 @@ import { existsSync, lstatSync, openSync, closeSync, fsyncSync, readFileSync, wr
 import { join } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { z } from 'zod';
-import { DotConfirmationActionSchema, DotDispatchOverrideSchema, type SessionEnvelope } from '@slopus/happy-wire';
+import { DotWorkReferenceSchema, DotConfirmationActionSchema, DotDispatchOverrideSchema, type SessionEnvelope } from '@slopus/happy-wire';
 import { hostedAbsolutePathSchema, isHostedPrivateFileStat, readHostedProcessIdentity } from './hostedPlatform';
 import { readHostedStorage, hostedHistoryOutput, hostedStorageReadDirectory, assertHostedStorageReadyForStart, HOSTED_INPUT_MAX_ROWS, HOSTED_OUTPUT_MAX_ROWS } from './hostedDotStorage';
 
@@ -140,7 +140,7 @@ const HostedTaskEventMeta = z.strictObject({
 export type HostedTaskEventMeta = z.infer<typeof HostedTaskEventMeta>;
 const Input = z.object({ epoch: z.number().int().nonnegative().default(0), delivery: z.enum(['queue', 'steer']).default('queue'), origin: z.enum(['user','task-result']).optional(), seq: z.number().int().positive().optional(), id: z.string(), text: z.string(), permissionMode: z.string().optional(),
     dispatchOverride: DotDispatchOverrideSchema.optional(),
-    confirmationAction: DotConfirmationActionSchema.optional(),
+    workReference: DotWorkReferenceSchema.optional(), confirmationAction: DotConfirmationActionSchema.optional(),
     forwarded: z.literal(true).optional(),
     displayTextMismatch: z.literal(true).optional(),
     eventMeta: HostedTaskEventMeta.optional(),
@@ -402,6 +402,17 @@ export function addOutput(state: HostedState, envelope: SessionEnvelope): boolea
     const directory = receiptDirectories.get(state) ?? hostedStorageReadDirectory(state);
     if (existing || outputReceiptSet(state).has(localId) || coveredByFinalSnapshot(state, envelope)
         || state.historyVersion === 1 && directory && hostedHistoryOutput(directory, localId)) return false;
+    // Match the native turn, never the most recent input. This also covers replay after restart.
+    const ev = envelope.ev;
+    if (envelope.role === 'agent' && envelope.turn && !envelope.subagent && ev.t === 'text' && !ev.thinking) {
+        const rows = state.inputs.filter(row => row.epoch === state.epoch && row.turnId === envelope.turn && row.origin === 'task-result');
+        const row = rows.length === 1 ? rows[0] : undefined;
+        const meta = row?.eventMeta;
+        const ids = meta?.taskIds ?? (meta?.taskId ? [meta.taskId] : []);
+        if (row && meta?.eventKind === 'result' && ids.length && (!meta.taskId || ids.includes(meta.taskId))) {
+            envelope = { ...envelope, ev: { ...ev, dotReport: { eventId: row.id, taskIds: [...new Set(ids)] } } };
+        }
+    }
     state.outputs.push({ localId, envelope, sent: false });
     return true;
 }

@@ -1345,6 +1345,7 @@ export function SessionViewLoaded({
                         deliveryMode,
                         source: 'chat',
                         dotExecution,
+                        workReference: dotFiles?.reference,
                         dispatchOverride: activeDotDispatchOverride,
                         oncePermission,
                         attachments,
@@ -1352,6 +1353,7 @@ export function SessionViewLoaded({
                         awaitDelivery: communicationsToDismiss.length > 0,
                         onAccepted: () => {
                             delivered?.();
+                            if (dotFiles?.reference) dotFiles.clearReference();
                             if (currentSessionIdRef.current === sessionId) {
                                 const latest = storage.getState().sessions[sessionId];
                                 const unchanged = !isRigMetadataV1(latest?.metadata)
@@ -1586,6 +1588,7 @@ export function SessionViewLoaded({
                     <Text style={{ color: theme.colors.textSecondary, fontSize: 13 }}>{supplement ? '切换到普通消息' : mode === 'checking' ? '核对原任务' : mode === 'continue' ? '切换到继续原任务' : '切换到原任务补充'}</Text>
                 </Pressable>}
             </CenteredInputWidth>}
+            {!supplement && dotFiles?.referenceBar}
             {!supplement && dotDispatchBar && (
                 <CenteredInputWidth horizontalPadding={sessionInputHorizontalPadding}>
                     {dotDispatchBar}

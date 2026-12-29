@@ -987,6 +987,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                 epoch: state.epoch, seq: message.seq, id: message.id, text: body.content.text,
                 ...(body.meta?.permissionMode === undefined ? {} : { permissionMode: body.meta.permissionMode }),
                 ...(body.meta?.dispatchOverride === undefined ? {} : { dispatchOverride: body.meta.dispatchOverride }),
+                ...(!forwarded && body.meta?.workReference ? { workReference: body.meta.workReference } : {}),
                 ...(body.meta?.dotConfirmationAction === undefined ? {} : { confirmationAction: body.meta.dotConfirmationAction }),
                 ...(forwarded ? { forwarded: true as const } : {}),
                 ...(displayTextMismatch ? { displayTextMismatch: true as const } : {}),
@@ -1076,7 +1077,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
             ));
         }
         return {
-            promptText: hostedPromptText(row.text, prepared.inputItems.length > 0, row.dispatchOverride),
+            promptText: hostedPromptText(row.text, prepared.inputItems.length > 0, row.dispatchOverride, row.workReference),
             inputItems: prepared.inputItems,
         };
     };

@@ -318,7 +318,12 @@ export const dotSupplementReceipt = z.object({
     requestID: dispatchTargetID, turnID: z.string().min(1).max(200).optional(),
     status: z.enum(['delivered', 'pending', 'queued', 'failed']), reason: z.string().max(500).optional(),
 });
+export const workInbox = z.object({
+    version: uuid, state: z.enum(['open', 'handled', 'parked', 'linked']), at: z.string(),
+    nextId: uuid.optional(), message: z.object({ id: z.string(), excerpt: z.string(), createdAt: z.string() }).optional(),
+});
 const workDetail = workSummary.extend({
+    inbox: workInbox.optional(), previousId: uuid.optional(),
     mandateStatus: z.string().max(80).optional(),
     workspaceCreation: workspaceCreationScopeSchema.optional(), workspaceCardTarget:workspaceCardTargetSchema.optional(),
     requestedCloseout:workspaceCloseoutChoice.optional(), createRequestID: z.string().max(200).optional(), sendRequestID:z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).optional(), timing: workTiming.optional(), waitingSince: z.number().optional(), execution: executionLocation.optional(), queueID: z.string().optional(), queueReason: z.string().max(200).optional(), canCancel: z.boolean().optional(), canCancelQueued: z.boolean().optional(), canCloseUnverifiedCreate: z.boolean().optional(), canDismiss: z.boolean().optional(), cancelUnavailable: z.boolean().optional(), recovery: z.string().nullable().optional(), instruction: z.string().max(600), workerInstructions: hostedWorkerInstructions.optional(), runId: uuid.nullable(), reason: z.string().max(200).nullable(),
@@ -361,7 +366,7 @@ const workDetail = workSummary.extend({
     })).max(16).optional(),
     canContinueInNewSession: z.boolean().optional(), continuationOfTaskId: uuid.optional(), continuation: continuation.optional(),
     createdAt: z.string().optional(), updatedAt: z.string().optional(),
-    canRestore: z.boolean().optional(), workSection: z.enum(['attention', 'current', 'history']).optional(),
+    canRestore: z.boolean().optional(), workSection: z.enum(['attention', 'current', 'history', 'follow']).optional(),
     dispatchOptions: dispatchOptions.optional(),
     dispatchSource: z.enum(['override', 'directive', 'spoken', 'pending', 'defaults', 'worker', 'tool', 'ambient']).optional(),
     executionMachineID: dispatchTargetID.optional(),
@@ -382,11 +387,11 @@ const workDetail = workSummary.extend({
 });
 const dotDetail = z.object({ dotId: uuid, taskTotal: z.number().int().nonnegative(), tasks: z.array(workDetail).max(10),
     workView: z.object({
-        currentTotal: z.number().int().nonnegative(), attentionTotal: z.number().int().nonnegative(), historyTotal: z.number().int().nonnegative(),
+        followTotal: z.number().int().nonnegative().optional(), currentTotal: z.number().int().nonnegative(), attentionTotal: z.number().int().nonnegative(), historyTotal: z.number().int().nonnegative(),
         history: z.object({ key: z.string().regex(/^sha256:[a-f0-9]{64}$/), offset: z.number().int().nonnegative(),
             previousOffset: z.number().int().nonnegative().nullable(), nextOffset: z.number().int().nonnegative().nullable() }).optional(),
         filter: z.object({
-            section: z.enum(['current', 'attention']), query: z.string().max(200), total: z.number().int().nonnegative(),
+            section: z.enum(['current', 'attention', 'follow']), query: z.string().max(200), total: z.number().int().nonnegative(),
             page: z.object({ key: z.string().regex(/^sha256:[a-f0-9]{64}$/), offset: z.number().int().nonnegative(),
                 nextOffset: z.number().int().nonnegative().nullable() }).optional(),
         }).optional(),
