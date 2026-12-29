@@ -20,7 +20,7 @@ const { taskModel } = await import(join(testloop, 'test/fixtures/hosted-task-mod
 const { dotsWorkspaceCommandRPC, initializeDotsWorkspace } = await import(join(testloopDist, 'assistant-dots.js'));
 const { configureDotRuntimeDefaults, dotRuntimeStatus, stopHostedDots } = await import(join(testloopDist, 'assistant-dot-runtime.js'));
 const { readAssistantStore } = await import(join(testloopDist, 'assistant-store.js'));
-const { startAssistantDaemon, stopAssistantDaemon } = await import(join(testloopDist, 'assistant-daemon.js'));
+const { assistantDaemonStatus, startAssistantDaemon, stopAssistantDaemon } = await import(join(testloopDist, 'assistant-daemon.js'));
 const nacl = createRequire(join(happy, 'package.json'))('tweetnacl');
 const lifecycle = join(cli, 'dist/codex/hostedDotLifecycle.cjs');
 const report = { status: 'running', testloopDist, checks: [], modelInput: [], errors: [], expectedHttp: [] };
@@ -35,6 +35,14 @@ const kvPath = '/v1/kv/dots%3Aglobal-instructions';
 const api = (token, path = kvPath, options = {}) => fetch(fixture.relayUrl + path, {
     ...options, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json', ...options.headers },
 });
+async function stopFixtureDaemon(root) {
+    try { await stopAssistantDaemon(root); }
+    catch (error) {
+        if (error.message !== 'assistant_daemon_stop_unconfirmed') throw error;
+        await until(() => !assistantDaemonStatus(root).running, 'confirm slow scanner shutdown', 20000);
+    }
+}
+
 let fixture, root, model, browser, desktop, releaseTurn;
 const contexts = [];
 
@@ -108,6 +116,7 @@ try {
         await context.addInitScript(({ relayUrl, token, secret }) => {
             const config = { serverUrl: relayUrl, disableAnalytics: true };
             Object.defineProperty(window, '__HAPPY_CONFIG__', { get: () => config, set: () => {} });
+            localStorage.setItem('mmkv.default' + String.fromCharCode(92) + 'local-settings', JSON.stringify({ menuMode: 'developer' }));
             localStorage.setItem('auth_credentials', JSON.stringify({ token, secret }));
         }, { relayUrl: fixture.relayUrl, token: account.token, secret: Buffer.from(account.secret).toString('base64url') });
         const page = await context.newPage();
@@ -190,11 +199,12 @@ try {
     await enter(desktop, a, '甲读取版本一', 0, versionOne);
     await click(desktop, '本 Dot', 'tab');
     assert.equal(await desktop.getByTestId('dot-about-instruction').innerText(), duties[0]);
-    await until(async () => await desktop.getByTestId('dot-about-global-instructions').textContent() === versionOne, 'visible global instruction');
     await click(desktop, '编辑职责');
     assert.equal(await desktop.getByTestId('dot-about-instruction-editor').inputValue(), duties[0]);
     await click(desktop, '取消');
     await desktop.screenshot({ path: join(artifacts, 'desktop-dot-profile.png') });
+    await click(desktop, '查看全局指令');
+    await desktop.getByTestId('dot-instruction-markdown').getByText(/隔离全局甲/).waitFor();
     await click(desktop, '编辑全局指令');
     await editor(desktop).waitFor();
     assert.equal(await editor(desktop).inputValue(), versionOne);
@@ -223,7 +233,8 @@ try {
     await saveText(mobile, versionTwo);
     await go(mobile, '/session/' + b.sessionId);
     await click(mobile, '本 Dot', 'tab');
-    await until(async () => await mobile.getByTestId('dot-about-global-instructions').textContent() === versionTwo, 'visible version two on mobile');
+    await click(mobile, '查看全局指令');
+    await mobile.getByTestId('dot-instruction-markdown').getByText(/隔离全局乙/).waitFor();
     await click(mobile, '编辑全局指令');
     releaseTurn();
     await desktop.getByText('核对完成 甲在途版本一', { exact: true }).first().waitFor();
@@ -259,9 +270,9 @@ try {
     assert.equal((await api('invalid')).status, 401);
     check('第二个已认证账号看不到第一份原文，伪造账号字段只影响自己的记录');
 
-    await stopAssistantDaemon(root);
+    await stopFixtureDaemon(root);
     await stopHostedDots(root);
-    await startAssistantDaemon(root, 0.3);
+    assert.equal((await startAssistantDaemon(root, 0.3)).reused, false);
     assert.equal((await ready(a)).threadId, versionTwoA.threadId);
     await enter(desktop, a, '甲重启读版本二', 1, versionTwo);
     await go(mobile, '/settings/global-instructions');
@@ -284,7 +295,7 @@ try {
 } finally {
     releaseTurn?.();
     for (const cleanup of [...contexts.map(context => () => context.close()), () => browser?.close(),
-        () => root && stopAssistantDaemon(root), () => root && stopHostedDots(root),
+        () => root && stopFixtureDaemon(root), () => root && stopHostedDots(root),
         () => model?.close(), () => fixture?.close()]) {
         try { await cleanup(); } catch (error) { report.errors.push({ cleanup: error.message }); }
     }

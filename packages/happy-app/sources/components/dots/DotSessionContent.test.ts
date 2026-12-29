@@ -12,8 +12,8 @@ vi.mock('react-native', async () => {
         module.useEffect(() => { mocks.modalMounts++; return () => { mocks.modalUnmounts++; }; }, []);
         return module.createElement('Modal', props, props.children);
     };
-    return { ...Object.fromEntries(['View', 'Text', 'Pressable', 'ActivityIndicator', 'ScrollView', 'TextInput'].map(name => [name, host(name)])),
-        Modal, Alert: { alert: mocks.nativeAlert },
+    return { ...Object.fromEntries(['View', 'Text', 'Pressable', 'ActivityIndicator', 'ScrollView', 'TextInput', 'KeyboardAvoidingView'].map(name => [name, host(name)])),
+        Modal, useWindowDimensions: () => ({ width: 375, height: 812 }), Alert: { alert: mocks.nativeAlert },
         StyleSheet: { create: (value: unknown) => value },
         Platform: { get OS() { return mocks.platform; }, select: (values: Record<string, unknown>) => values[mocks.platform] ?? values.default } };
 });
@@ -29,7 +29,7 @@ vi.mock('react-native-unistyles', async () => {
         StyleSheet: { create: (styles: any) => typeof styles === 'function' ? styles(lightTheme) : styles } };
 });
 vi.mock('@react-navigation/native', async () => {
-    const module = await import('react'); return { useFocusEffect: (callback: () => void) => module.useEffect(callback, [callback]) };
+    const module = await import('react'); return { usePreventRemove: vi.fn(), useFocusEffect: (callback: () => void) => module.useEffect(callback, [callback]) };
 });
 vi.mock('@/hooks/useNavigateToSession', () => ({ useNavigateToSession: () => mocks.navigate }));
 vi.mock('@/hooks/useSessionVisibility', () => ({ useSessionVisibility: mocks.visibility }));
@@ -245,19 +245,30 @@ it.each(['web', 'ios'])('reads only the bound Dot in the shared detail tab on %s
     expect(panelControl(renderer, '方案')).toBeUndefined();
     await pressControl(renderer, '本 Dot');
     expect(text()).toContain('交付助理');
-    expect(text()).toContain('账号默认\n  保留缩进');
-    expect(text()).toContain('configured-model');
+    expect(text()).not.toContain('账号默认\n  保留缩进');
+    expect(text()).not.toContain('configured-model');
     expect(text()).not.toContain('chat-only-model');
-    expect(text()).not.toContain(instruction);
-    await pressControl(renderer, '展开完整职责');
-    expect(text()).toContain(instruction);
+    expect(renderer.root.findByProps({ testID: 'dot-about-instruction' }).props.numberOfLines).toBe(3);
+    await pressControl(renderer, '机器与派活');
+    expect(text()).toContain('configured-model');
+    await pressControl(renderer, '返回本 Dot 总览');
+    await pressControl(renderer, '查看完整职责');
+    expect(renderer.root.findByType('ReportMarkdown').props.markdown).toBe(instruction);
     await pressControl(renderer, '编辑职责');
     const textbox = () => renderer.root.findAllByType('TextInput').find((node: any) => node.props.accessibilityLabel === 'Dot 职责')?.props;
     expect(textbox()).toMatchObject({ value: instruction, multiline: true });
     expect(mocks.push).not.toHaveBeenCalled();
     await act(async () => { textbox().onChangeText('修改后取消\n第二行'); });
+    await pressControl(renderer, 'Markdown 预览');
+    expect(renderer.root.findByType('ReportMarkdown').props.markdown).toBe('修改后取消\n第二行');
+    await pressControl(renderer, '编辑原文');
     await pressControl(renderer, '取消');
-    expect(text()).toContain(instruction);
+    await pressControl(renderer, '继续编辑');
+    expect(textbox().value).toBe('修改后取消\n第二行');
+    await act(async () => renderer.root.findByType('Modal').props.onRequestClose());
+    await pressControl(renderer, '放弃修改');
+    expect(text()).not.toContain(instruction);
+    expect(text().some((value: unknown) => String(value).startsWith('第一段说明 持续核对'))).toBe(true);
     await pressControl(renderer, '编辑职责');
     await act(async () => { textbox().onChangeText('保留草稿\n第二行'); });
     mocks.submit.mockResolvedValueOnce(false);
@@ -266,12 +277,17 @@ it.each(['web', 'ios'])('reads only the bound Dot in the shared detail tab on %s
     expect(text()).toContain('职责未能提交。草稿已保留，可以重试。');
     expect(mocks.submit.mock.calls[0][0]).toEqual({ schemaVersion: 1, requestId: expect.any(String), action: 'update',
         dotId, dotSessionId: first.sessionId, expectedInstruction: instruction, instruction: '保留草稿\n第二行' });
+    await pressControl(renderer, '取消');
+    await pressControl(renderer, '放弃修改');
+    await pressControl(renderer, '查看全局指令');
+    expect(renderer.root.findByType('ReportMarkdown').props.markdown).toBe('账号默认\n  保留缩进');
     await pressControl(renderer, '编辑全局指令');
     expect(mocks.push).toHaveBeenCalledWith('/settings/global-instructions');
     await act(async () => renderer.update(React.createElement(DotSessionContent, { ...props,
         session: { ...props.session, id: second.sessionId }, metadata: { ...props.metadata, dotId: otherId } })));
     expect(text()).toContain('回归助理');
     expect(text()).toContain('尚未设置职责。');
+    await pressControl(renderer, '机器与派活');
     expect(text()).toContain('未单独配置，派活时使用执行端默认值。');
     expect(text()).not.toContain(instruction);
     expect(text()).not.toContain('configured-model');
@@ -1379,7 +1395,7 @@ it('puts actionable and ongoing work first and preserves history and the origina
     await act(async () => renderer.unmount());
 });
 
-it('separates Dot instructions from receiving-agent instructions in DotAboutPanel and edits/clears inline supplement', async () => {
+it('separates Dot instructions from receiving-agent instructions in DotAboutPanel and edits/clears supplement in a document', async () => {
     const workspaceId = '11111111-1111-4111-8111-111111111111', dotId = '22222222-2222-4222-8222-222222222222';
     const first = { id: dotId, sessionId: 'dot-session', name: '交付助理', instruction: '仅给本 Dot 的长期职责',
         workerInstruction: '原接单补充\n  保留空格', workerInstructionVersion: 1 };
@@ -1394,20 +1410,24 @@ it('separates Dot instructions from receiving-agent instructions in DotAboutPane
     const byId = (testID: string) => renderer.root.findAll((node: any) => node.props?.testID === testID)[0];
     const allTexts = () => renderer.root.findAllByType('Text').flatMap((n: any) => Array.isArray(n.props.children) ? n.props.children : [n.props.children]).join(' ');
 
-    expect(allTexts()).toContain('给本 Dot 自己');
-    expect(allTexts()).toContain('接单指令（发给接单 Agent）');
+    expect(allTexts()).toContain('账号下所有 Dot');
+    expect(allTexts()).toContain('仅本 Dot 的接单 Agent');
+    expect(allTexts()).toContain('已设置 · v2');
     expect(byId('dot-about-instruction').props.children).toBe('仅给本 Dot 的长期职责');
-    expect(byId('dot-about-global-instructions').props.children).toBe('账号默认\n  保留缩进');
-    expect(byId('dot-about-account-worker-instructions').props.children).toBe('账号接单默认\n  保留接单缩进');
-    expect(byId('dot-about-dot-worker-instructions').props.children).toBe('原接单补充\n  保留空格');
-
+    expect(allTexts()).not.toContain('原接单补充');
+    await pressControl(renderer, '查看账号级接单指令');
+    expect(renderer.root.findByType('ReportMarkdown').props.markdown).toBe('账号接单默认\n  保留接单缩进');
     await pressControl(renderer, '编辑账号级接单指令');
     expect(mocks.push).toHaveBeenCalledWith('/settings/worker-instructions');
 
-    // Edit & submit inline supplement update, verify conflict draft preservation on rejection
+    // Edit & submit supplement in a document update, verify conflict draft preservation on rejection
+    await pressControl(renderer, '查看本 Dot 接单补充');
+    expect(renderer.root.findByType('ReportMarkdown').props.markdown).toBe(first.workerInstruction);
     await pressControl(renderer, '编辑接单补充');
     const workerBox = () => renderer.root.findAllByType('TextInput').find((node: any) => node.props.testID === 'dot-about-worker-instruction-editor')!.props;
     expect(workerBox().value).toBe('原接单补充\n  保留空格');
+    await act(async () => { workerBox().onChangeText('补'.repeat(2001)); });
+    expect(panelControl(renderer, '保存接单补充').props.disabled).toBe(true);
     await act(async () => { workerBox().onChangeText('更新后接单补充'); });
     mocks.submit.mockResolvedValueOnce(true);
     await pressControl(renderer, '保存接单补充');
@@ -1435,10 +1455,16 @@ it('separates Dot instructions from receiving-agent instructions in DotAboutPane
         expectedWorkerInstruction: '原接单补充\n  保留空格', workerInstruction: '',
     });
 
-    // Older host without workerInstructionEditor capability hides inline edit button while preserving read-only display
+    // Older hosts can expose an existing supplement without allowing changes.
+    mocks.data = { projection: { snapshot: { ok: true, workspaceId, instructionEditor: true, dots: [first] }, details: {} } };
+    await act(async () => renderer.update(React.createElement(DotSessionContent, props)));
+    await pressControl(renderer, '查看本 Dot 接单补充');
+    expect(renderer.root.findByType('ReportMarkdown').props.markdown).toBe(first.workerInstruction);
+    expect(panelControl(renderer, '编辑接单补充')).toBeUndefined();
+    await pressControl(renderer, '关闭全文');
     mocks.data = { projection: { snapshot: { ok: true, workspaceId, instructionEditor: true, dots: [{ ...first, workerInstruction: undefined }] }, details: {} } };
     await act(async () => renderer.update(React.createElement(DotSessionContent, props)));
-    expect(panelControl(renderer, '编辑接单补充')).toBeUndefined();
+    expect(panelControl(renderer, '查看本 Dot 接单补充')).toBeUndefined();
     await act(async () => renderer.unmount());
 });
 
@@ -1552,7 +1578,7 @@ it('shows understandable wait reason, stop-launch-watch and continue-launch cont
     await act(async () => renderer.unmount());
 });
 
-it('edits, saves, cancels, restores and isolates per-Dot default dispatch settings inline in DotAboutPanel', async () => {
+it('edits, saves, cancels, restores and isolates per-Dot default dispatch settings in DotAboutPanel', async () => {
     const workspaceId = '11111111-1111-4111-8111-111111111111';
     const dotAId = '22222222-2222-4222-8222-222222222222';
     const dotBId = '44444444-4444-4444-8444-444444444444';
@@ -1609,8 +1635,9 @@ it('edits, saves, cancels, restores and isolates per-Dot default dispatch settin
     const allTexts = () => renderer.root.findAllByType('Text').flatMap((n: any) => Array.isArray(n.props.children) ? n.props.children : [n.props.children]).join(' ');
     const aboutPanel = renderer.root.find((n: any) => n.props?.testID === 'dot-about-panel');
     const childTestIds = aboutPanel.props.children.filter(Boolean).map((child: any) => child?.props?.testID);
-    expect(childTestIds.indexOf('dot-about-dispatch-section')).toBeGreaterThan(-1);
-    expect(childTestIds.indexOf('dot-about-worker-section')).toBeGreaterThan(childTestIds.indexOf('dot-about-dispatch-section'));
+    expect(childTestIds).not.toContain('dot-about-dispatch-section');
+    expect(childTestIds).toContain('dot-about-worker-section');
+    await pressControl(renderer, '机器与派活');
 
     // Read-only unset state clearly shows fallback and distinguishes from Dot's own chat model
     expect(allTexts()).toContain('默认派活设置');
@@ -1681,6 +1708,8 @@ it('edits, saves, cancels, restores and isolates per-Dot default dispatch settin
         resultFor: (id: string) => id === req2.requestId ? { status: 'applied', snapshot: savedSnapshot } : undefined,
     };
     await act(async () => renderer.update(React.createElement(DotSessionContent, propsA)));
+    expect(panelControl(renderer, '机器与派活')).toBeTruthy();
+    await pressControl(renderer, '机器与派活');
     expect(allTexts()).toContain('目标机器 · MiniNeo');
     expect(allTexts()).toContain('Claude Code');
     expect(allTexts()).toContain('claude-sonnet-4-6');
@@ -1694,6 +1723,7 @@ it('edits, saves, cancels, restores and isolates per-Dot default dispatch settin
     };
     await act(async () => renderer.update(React.createElement(DotSessionContent, propsB)));
     expect(allTexts()).not.toContain('claude-sonnet-4-6');
+    await pressControl(renderer, '机器与派活');
     expect(allTexts()).toContain('未单独配置，派活时使用执行端默认值。');
     await pressControl(renderer, '编辑默认派活设置');
     expect(allTexts()).toContain('此机器只允许使用固定默认值。');
@@ -1701,6 +1731,7 @@ it('edits, saves, cancels, restores and isolates per-Dot default dispatch settin
 
     // Switch back to Dot A, restore to inherit default, and save defaults: null
     await act(async () => renderer.update(React.createElement(DotSessionContent, propsA)));
+    await pressControl(renderer, '机器与派活');
     await pressControl(renderer, '编辑默认派活设置');
     await pressControl(renderer, '恢复派活默认值');
     expect(panelControl(renderer, '保存默认派活设置')!.props.disabled).toBe(false);
@@ -1746,6 +1777,7 @@ it('handles dispatch options read failure and retry plus concurrent editVersion 
     let renderer!: ReturnType<typeof create>;
     await act(async () => { renderer = create(React.createElement(DotSessionContent, props)); });
     await pressControl(renderer, '本 Dot');
+    await pressControl(renderer, '机器与派活');
     await pressControl(renderer, '编辑默认派活设置');
 
     const allTexts = () => renderer.root.findAllByType('Text').flatMap((n: any) => Array.isArray(n.props.children) ? n.props.children : [n.props.children]).join(' ');

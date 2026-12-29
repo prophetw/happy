@@ -8,6 +8,7 @@ import { MarkdownView } from '@/components/markdown/MarkdownView';
 import { listDotPlans, noteDisplayTitle, readDotPlan, writeDotPlan, type DotPlan, type DotPlanRow, type PlanList, type NoteScope } from '@/sync/dotPlans';
 import { pendingNoteSave, sendNoteSave, type NoteSave } from '@/sync/dotPlanSave';
 import type { DotTodoScope } from '@/sync/dotTodos';
+import { DotDocumentInput } from './DotDocumentInput';
 import { dotPanelColors } from './dotPanelColors';
 
 type Draft = {
@@ -486,18 +487,14 @@ export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onQuoteT
                                     value={draft.title}
                                     onChangeText={v => setDraft(prev => prev && { ...prev, title: v, requestId: randomUUID() })}
                                 />
-                                <TextInput
+                                <DotDocumentInput
                                     testID="dot-note-body-input"
                                     accessibilityLabel="随记正文"
                                     placeholder="自由记想法、草稿或链接，支持 Markdown（不自动派活）"
-                                    placeholderTextColor={ink.secondary}
                                     value={draft.body}
                                     editable={!busy}
-                                    multiline
-                                    scrollEnabled
                                     maxLength={40000}
                                     onChangeText={body => setDraft(prev => prev && { ...prev, body, requestId: randomUUID() })}
-                                    style={{ flex: 1, minHeight: 0, textAlignVertical: 'top', color: colors.text, fontSize: 15, lineHeight: 25 }}
                                 />
                             </> : item && <ScrollView contentContainerStyle={{ gap: 12, paddingBottom: 20 }}>
                                 {item.title.trim().length > 0 && (

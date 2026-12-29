@@ -365,6 +365,7 @@ try {
         await context.addInitScript(({ relayUrl, token, secret }) => {
             const config = { serverUrl: relayUrl, disableAnalytics: true };
             Object.defineProperty(window, '__HAPPY_CONFIG__', { get: () => config, set: () => {} });
+            localStorage.setItem('mmkv.default' + String.fromCharCode(92) + 'local-settings', JSON.stringify({ menuMode: 'developer' }));
             localStorage.setItem('auth_credentials', JSON.stringify({ token, secret }));
         }, { relayUrl: fixture.relayUrl, token: account.token, secret: Buffer.from(account.secret).toString('base64url') });
         const page = await context.newPage();
@@ -499,24 +500,27 @@ try {
         return journal.inputs.some(i => i.text === '触发隔离派单检查' && i.status === 'accepted');
     }, 'active accepted user turn in journal');
 
-    // Also inspect DotAboutPanel before editing supplement -> clear account briefly to dispatch empty baseline Task 0!
-    // Wait: let's clear account KV via UI or API for Task 0 OR first verify DotAboutPanel shows accountV0, edit dotV1, dispatch Task 1, etc.
-    // Let's test in exact clean order:
-    // First inspect DotAboutPanel & save dotV1 inline -> Task 1 (v0+v1) -> update to accountV1 & dotV2 -> replay Task 1 (unchanged) -> Task 2 (v1+v2) -> cross-account reject -> clear both layers -> Task 3 (empty).
     await ensureSidePanelOpen(desktop);
     await click(desktop, '本 Dot', 'tab');
-    await until(async () => await desktop.getByTestId('dot-about-account-worker-instructions').textContent() === accountV0, 'visible account worker instructions in DotAboutPanel');
+    const readInstruction = async (label, content) => {
+        await click(desktop, '查看' + label);
+        await desktop.getByTestId('dot-instruction-markdown').getByText(content).first().waitFor();
+        await click(desktop, '关闭全文');
+    };
+    await readInstruction('账号级接单指令', /隔离账号接单甲/);
     assert.equal(await desktop.getByTestId('dot-about-instruction').innerText(), dotDuty);
-    assert.equal(await desktop.getByTestId('dot-about-global-instructions').innerText(), globalDutyText);
+    await readInstruction('全局指令', globalDutyText);
 
+    await click(desktop, '查看本 Dot 接单补充');
     await click(desktop, '编辑接单补充');
     await desktop.getByTestId('dot-about-worker-instruction-editor').fill(dotV1);
     await click(desktop, '保存接单补充');
-    await until(async () => await desktop.getByTestId('dot-about-dot-worker-instructions').textContent() === dotV1, 'saved dotV1 visible in DotAboutPanel');
+    await desktop.getByTestId('dot-instruction-document').waitFor({state: 'hidden'});
+    await readInstruction('本 Dot 接单补充', dotV1);
     const desktopDotAboutPng = join(artifacts, 'desktop-dot-about.png');
     await desktop.screenshot({ path: desktopDotAboutPng, fullPage: true });
     report.screenshots.desktopDotAbout = desktopDotAboutPng;
-    check('DotAboutPanel 区分“给本 Dot 自己”与“接单指令”，并完成行内编辑保存');
+    check('DotAboutPanel 区分“给本 Dot 自己”与“接单指令”，并完成独立编辑保存');
 
     // Helper: dispatch via TestLoop -> remote Happy Control HTTP MCP -> signed HTTPWorkerRunner -> real codex exec
     const createRes = await callHostedHappyTool(root, dot.id, connectionID, 'happy_create_task', {
@@ -567,10 +571,12 @@ try {
     await until(async () => await settingsPage2.getByTestId('worker-instructions-version').innerText() === '当前已保存 · v1', 'v1 badge');
     await settingsPage2.context().close();
 
+    await click(desktop, '查看本 Dot 接单补充');
     await click(desktop, '编辑接单补充');
     await desktop.getByTestId('dot-about-worker-instruction-editor').fill(dotV2);
     await click(desktop, '保存接单补充');
-    await until(async () => await desktop.getByTestId('dot-about-dot-worker-instructions').textContent() === dotV2, 'saved dotV2');
+    await desktop.getByTestId('dot-instruction-document').waitFor({state: 'hidden'});
+    await readInstruction('本 Dot 接单补充', dotV2);
 
     const replay1Res = await callHostedHappyTool(root, dot.id, connectionID, 'happy_send', {
         requestID: 'e2e-send-1',
@@ -634,10 +640,12 @@ try {
     await until(async () => await settingsPage3.getByTestId('worker-instructions-version').innerText() === '当前已清空（v2）', 'v2 cleared badge');
     await settingsPage3.context().close();
 
+    await click(desktop, '查看本 Dot 接单补充');
     await click(desktop, '编辑接单补充');
     await desktop.getByTestId('dot-about-worker-instruction-editor').fill('');
     await click(desktop, '保存接单补充');
-    await until(async () => await desktop.getByTestId('dot-about-dot-worker-instructions').textContent() === '尚未设置（留空即不附）。', 'cleared dot supplement');
+    await desktop.getByTestId('dot-instruction-document').waitFor({state: 'hidden'});
+    await readInstruction('本 Dot 接单补充', '暂无内容');
 
     const send3Res = await callHostedHappyTool(root, dot.id, connectionID, 'happy_send', {
         requestID: 'e2e-send-3',

@@ -180,6 +180,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
     const [filePickerError, setFilePickerError] = React.useState('');
     const [oncePermission, setOncePermission] = React.useState<string>();
     const [dispatchOverride, setDispatchOverride] = React.useState<DotDispatchOverride | null>(null);
+    const [showMachines, setShowMachines] = React.useState(false);
     const [dispatchConfig, setDispatchConfig] = React.useState<DotDispatchConfig | null>(null);
     const [dispatchConfigLoading, setDispatchConfigLoading] = React.useState(false);
     const [dispatchConfigUnsupported, setDispatchConfigUnsupported] = React.useState(false);
@@ -212,6 +213,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
         setOncePermission(undefined);
         setDispatchConfigLoading(false);
         setDispatchOverride(null);
+        setShowMachines(false);
         setDispatchConfig(null);
         setDispatchConfigUnsupported(false);
     }, [session.id, metadata.dotId]);
@@ -513,6 +515,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
     const panelTab = wide ? sideTab : tab;
     const sideTabs: SideTab[] = ['work', 'note', 'files', 'memory', 'about'];
     const selectTab = (item: Tab) => {
+        setShowMachines(false);
         if (wide && item !== 'chat') setSideTab(item);
         else setTab(item);
         setShowTools(false);
@@ -643,6 +646,10 @@ export function DotSessionContent({ session, metadata, active, children, search,
     const editVersion = profileDot ? snapshot?.editVersions?.[profileDot.id] : undefined;
     const aboutPanel = profileDot
         ? <DotAboutPanel key={`${metadata.workspaceId}:${profileDot.id}:${session.id}`} dot={profileDot} simple={simple}
+            machinesOpen={showMachines} setMachinesOpen={setShowMachines}
+            config={dispatchConfig?.dotId === profileDot.id ? dispatchConfig : null}
+            configLoading={dispatchConfigLoading} defaultMachineID={snapshot?.defaultMachines?.[profileDot.id]}
+            onMachinesSaved={() => { setShowMachines(false); void refreshDispatchConfig(); }}
             machineDefaults={snapshot?.dispatchByMachine?.[profileDot.id]}
             projects={snapshot?.projectBindings?.[profileDot.id]}
             global={isAuthenticated && credentials?.token ? { server, token: credentials.token,
@@ -1154,9 +1161,10 @@ export function DotSessionContent({ session, metadata, active, children, search,
                                 oncePermission={oncePermission}
                                 onOncePermissionChange={setOncePermission}
                                 onRefreshConfig={() => void refreshDispatchConfig()}
-                                onOpenSettings={() => {
+                                onOpenSettings={simple ? undefined : () => {
                                     returnToDot?.();
                                     selectTab('about');
+                                    setShowMachines(true);
                                     if (wide) setExpanded(true);
                                 }}
                             />,

@@ -205,10 +205,12 @@ export function DotMachinesAndDispatchPanel({
     dotId,
     editor,
     onUnsupported,
+    onApplied,
 }: {
     dotId: string;
     editor: DotMachinesDispatchEditor;
     onUnsupported?: () => void;
+    onApplied?: () => void;
 }) {
     const { theme } = useUnistyles();
     const { colors } = theme;
@@ -295,13 +297,14 @@ export function DotMachinesAndDispatchPanel({
         if (saveResult.status === 'applied') {
             setSaveRequestId(null);
             setSaveError(null);
+            if (onApplied) { onApplied(); return; }
             setSaveNotice('已保存本 Dot 的机器与派活设置。');
             void load();
         } else if (saveResult.status === 'rejected') {
             setSaveRequestId(null);
             setSaveError(dotProjectError(saveResult.error ?? '') ?? `配置未保存（${saveResult.error ?? 'unknown'}），草稿已保留。`);
         }
-    }, [saveRequestId, saveResult, load]);
+    }, [saveRequestId, saveResult, load, onApplied]);
 
     const baseline = React.useMemo(() => (config ? initialDraftFromConfig(config) : null), [config]);
 

@@ -1,11 +1,15 @@
 import * as React from 'react';
-import { Pressable, Text, TextInput, View } from 'react-native';
+import { Pressable, Text, View } from 'react-native';
 import { useUnistyles } from 'react-native-unistyles';
 import { randomUUID } from 'expo-crypto';
 import { DOT_WORKER_INSTRUCTIONS_MAX_LENGTH } from '@slopus/happy-wire';
 import { dotWorkspaceInstruction, type DotDispatchChange, type DotDispatchValue, type DotMachineProject, type TestloopDot } from '@/sync/testloopDots';
 import type { DotsWorkspaceCommandResult } from '@/sync/dotsWorkspaceCommand';
-import type { ReadDotDispatchOptions } from '@/sync/dotsWorkspaceRead';
+import { stripMarkdown } from '@/utils/messageUtils';
+import { Ionicons } from '@expo/vector-icons';
+import { DotInstructionDocument } from './DotInstructionDocument';
+import { unavailableMachineReason } from './DotComposerDispatchBar';
+import type { DotDispatchConfig, ReadDotDispatchOptions } from '@/sync/dotsWorkspaceRead';
 import { useAllMachines } from '@/sync/storage';
 import { machineLabels } from '@/sync/machineLabel';
 import { DotAvatar } from './DotAvatar';
@@ -99,8 +103,14 @@ type DispatchDraft = {
     error?: string;
 };
 
-export function DotAboutPanel({ simple = false, dot, editor, global, workerGlobal, workerEditor, dispatchEditor, machinesDispatchEditor, machineDefaults, projects }: {
+export function DotAboutPanel({ simple = false, machinesOpen, setMachinesOpen, config, configLoading, defaultMachineID, onMachinesSaved, dot, editor, global, workerGlobal, workerEditor, dispatchEditor, machinesDispatchEditor, machineDefaults, projects }: {
     simple?: boolean;
+    machinesOpen: boolean;
+    setMachinesOpen: (open: boolean) => void;
+    config: DotDispatchConfig | null;
+    configLoading: boolean;
+    defaultMachineID?: string;
+    onMachinesSaved: () => void;
     dot: TestloopDot;
     editor?: InstructionEditor;
     global?: { server: string; token: string; openEditor: () => void };
@@ -114,8 +124,7 @@ export function DotAboutPanel({ simple = false, dot, editor, global, workerGloba
     const { theme } = useUnistyles();
     const { colors } = theme;
     const machineLabel = machineLabels(useAllMachines({ includeOffline: true }));
-    const [expanded, setExpanded] = React.useState(false);
-    const [workerExpanded, setWorkerExpanded] = React.useState(false);
+    const [reading, setReading] = React.useState<'duty' | 'global' | 'account' | 'worker' | null>(null);
     const [unifiedUnsupported, setUnifiedUnsupported] = React.useState(false);
     const [edit, setEdit] = React.useState<Draft | null>(null);
     const [workerEdit, setWorkerEdit] = React.useState<Draft | null>(null);
@@ -126,6 +135,7 @@ export function DotAboutPanel({ simple = false, dot, editor, global, workerGloba
     const workerSaving = React.useRef<string | null>(null);
     const dispatchSaving = React.useRef<string | null>(null);
     const instruction = dot.instruction ?? '';
+    const summaryText = React.useMemo(() => stripMarkdown(instruction) || instruction.trim(), [instruction]);
     const dotWorkerInstruction = dot.workerInstruction ?? '';
     const draft = editor && edit?.scope === editor.scope ? edit : null;
     const workerDraft = workerEditor && workerEdit?.scope === workerEditor.scope ? workerEdit : null;
@@ -146,7 +156,6 @@ export function DotAboutPanel({ simple = false, dot, editor, global, workerGloba
         if (!draft?.requestId || !result) return;
         saving.current = null;
         if (result.status === 'applied') {
-            setExpanded(true);
             setEdit(null);
         } else if (result.status === 'rejected') {
             const error = result.error === 'dot_instruction_intervening_edit'
@@ -160,7 +169,6 @@ export function DotAboutPanel({ simple = false, dot, editor, global, workerGloba
         if (!workerDraft?.requestId || !workerResult) return;
         workerSaving.current = null;
         if (workerResult.status === 'applied') {
-            setWorkerExpanded(true);
             setWorkerEdit(null);
         } else if (workerResult.status === 'rejected') {
             const error = workerResult.error === 'dot_worker_instruction_intervening_edit'
@@ -175,10 +183,11 @@ export function DotAboutPanel({ simple = false, dot, editor, global, workerGloba
         dispatchSaving.current = null;
         if (dispatchResult.status === 'applied') {
             setDispatchEdit(null);
+            setMachinesOpen(false);
         } else if (dispatchResult.status === 'rejected') {
             setDispatchEdit({ ...dispatchDraft, requestId: undefined, error: dispatchSaveError(dispatchResult.error) });
         }
-    }, [dispatchDraft, dispatchResult]);
+    }, [dispatchDraft, dispatchResult, setMachinesOpen]);
 
     const parsed = draft ? dotWorkspaceInstruction.safeParse(draft.text) : undefined;
     const changed = draft?.original !== instruction;
@@ -274,10 +283,6 @@ export function DotAboutPanel({ simple = false, dot, editor, global, workerGloba
         });
     };
 
-    const preview = Array.from(instruction.split('\n').slice(0, 6).join('\n')).slice(0, 136).join('');
-    const canExpand = preview !== instruction;
-    const workerPreview = Array.from(dotWorkerInstruction.split('\n').slice(0, 6).join('\n')).slice(0, 136).join('');
-    const canExpandWorker = workerPreview !== dotWorkerInstruction;
     const dispatch = dot.dispatchDefaults;
     const heading = { color: colors.text, fontSize: 17, fontWeight: '600' as const };
     const subheading = { color: colors.text, fontSize: 15, fontWeight: '600' as const };
@@ -321,70 +326,12 @@ export function DotAboutPanel({ simple = false, dot, editor, global, workerGloba
         </View>
     );
 
-    const accountWorkerText = workerAccountInstructions.value?.text.trim() ? workerAccountInstructions.value.text : '';
-    const accountWorkerVersion = workerAccountInstructions.value?.version;
-
-    return <View testID="dot-about-panel" style={{ gap: 18, paddingHorizontal: 8, paddingTop: 9, paddingBottom: 22 }}>
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12, paddingBottom: 17, borderBottomWidth: 1, borderBottomColor: colors.divider }}>
-            <DotAvatar name={dot.name} />
-            <Text accessibilityRole="header" style={{ flex: 1, minWidth: 0, color: colors.text, fontSize: 23,
-                lineHeight: 30, fontWeight: '600' }}>{dot.name}</Text>
-        </View>
-        <View style={{ gap: 12 }}>
-            <Text accessibilityRole="header" style={heading}>给本 Dot 自己</Text>
-            <Text style={muted}>仅用于此 Dot 自身对话与派单判断，不会自动传给接单 Agent。</Text>
-            <View style={{ gap: 6 }}>
-                <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                    <Text accessibilityRole="header" style={subheading}>职责</Text>
-                    {editor && !draft && editButton('编辑职责', () => {
-                        saving.current = null;
-                        setEdit({ scope: editor.scope, original: instruction, text: instruction });
-                    }, editor.blocked)}
-                </View>
-                {draft ? <>
-                    <TextInput testID="dot-about-instruction-editor" accessibilityLabel="Dot 职责" autoFocus multiline value={draft.text}
-                        editable={!draft.requestId} onChangeText={text => setEdit(current => current ? { ...current, text, error: undefined } : current)}
-                        style={{ minHeight: 128, maxHeight: 160, paddingHorizontal: 10, paddingVertical: 8, textAlignVertical: 'top',
-                            borderColor: colors.divider, borderWidth: 1, borderRadius: 8, backgroundColor: colors.surfaceHigh, color: colors.text, fontSize: 15, lineHeight: 22 }} />
-                    {draft.error && <Text accessibilityRole="alert" style={muted}>{draft.error}</Text>}
-                    {!parsed?.success && <Text style={muted}>职责不能为空，最多 2000 字。</Text>}
-                    {changed && !draft.requestId && <>
-                        <Text style={muted}>当前已保存的职责</Text>
-                        <Text selectable style={muted}>{instruction}</Text>
-                        {editButton('保留草稿并以当前正文为基准', () => setEdit({ ...draft, original: instruction, error: undefined }))}
-                    </>}
-                    {draft.requestId && <Text accessibilityLiveRegion="polite" style={muted}>正在等待宿主确认保存。</Text>}
-                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
-                        {draft.requestId && editor ? editButton('核对保存结果', () => void editor.checkReceipt(draft.requestId!))
-                            : editButton('保存职责', () => void save(), editor?.blocked || changed || !parsed?.success || parsed.data === draft.original, true)}
-                        {editButton('取消', () => setEdit(null), !!draft.requestId)}
-                    </View>
-                </> : instruction.trim() ? <>
-                    <Text testID="dot-about-instruction" selectable style={{ color: colors.text, fontSize: 15, lineHeight: 25 }}>
-                        {expanded || !canExpand ? instruction : `${preview.trimEnd()}…`}
-                    </Text>
-                    {canExpand && <Pressable accessibilityRole="button" accessibilityState={{ expanded }}
-                        accessibilityLabel={expanded ? '收起职责' : '展开完整职责'} onPress={() => setExpanded(value => !value)} style={control}>
-                        <Text style={{ color: colors.text, fontSize: 13, textDecorationLine: 'underline' }}>{expanded ? '收起职责' : '展开完整职责'}</Text>
-                    </Pressable>}
-                </> : <Text style={muted}>尚未设置职责。</Text>}
-            </View>
-            {!simple && global && <View style={{ gap: 8, paddingTop: 10, borderTopWidth: 1, borderTopColor: colors.divider }}>
-                <Text accessibilityRole="header" style={subheading}>全局指令</Text>
-                {globalInstructions.value === null ? editButton('读取全局指令失败，重试', globalInstructions.reload)
-                    : <Text testID="dot-about-global-instructions" selectable style={{ color: colors.text, fontSize: 15, lineHeight: 25 }}>
-                        {globalInstructions.value === undefined ? '正在读取…' : globalInstructions.value.text || '尚未设置全局指令。'}
-                    </Text>}
-                {editButton('编辑全局指令', global.openEditor)}
-            </View>}
-        </View>
-        {!simple && (machinesDispatchEditor && !unifiedUnsupported ? (
-            <DotMachinesAndDispatchPanel
-                dotId={dot.id}
-                editor={machinesDispatchEditor}
-                onUnsupported={() => setUnifiedUnsupported(true)}
-            />
-        ) : (
+    const close = React.useCallback(() => { setReading(null); setEdit(null); setWorkerEdit(null); }, []);
+    const unified = machinesDispatchEditor && !unifiedUnsupported;
+    if (machinesOpen && !simple) return <View style={{ gap: 8 }}>
+        {editButton('‹  本 Dot', () => setMachinesOpen(false), !!dispatchDraft?.requestId, false, '返回本 Dot 总览')}
+        {unified ? <DotMachinesAndDispatchPanel dotId={dot.id} editor={machinesDispatchEditor}
+            onApplied={onMachinesSaved} onUnsupported={() => setUnifiedUnsupported(true)} /> :
         <View testID="dot-about-dispatch-section" style={{ gap: 12, paddingTop: 16, borderTopWidth: 1, borderTopColor: colors.divider }}>
             <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                 <Text accessibilityRole="header" style={heading}>默认派活设置</Text>
@@ -443,60 +390,124 @@ export function DotAboutPanel({ simple = false, dot, editor, global, workerGloba
                 </> : renderDispatchSummaryCard(dispatch ?? null)}
             </View>}
         </View>
-        ))}
-        {!simple && (workerGlobal || workerEditor || !!dotWorkerInstruction) && <View testID="dot-about-worker-section" style={{ gap: 12, paddingTop: 16, borderTopWidth: 1, borderTopColor: colors.divider }}>
-            <Text accessibilityRole="header" style={heading}>接单指令（发给接单 Agent）</Text>
-            <Text style={muted}>仅作执行指导在首次派发时附入接单正文；留空即不附，不改变执行器原生配置、权限、项目或机器边界。</Text>
-            {workerGlobal && <View style={{ gap: 8 }}>
-                <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                    <Text accessibilityRole="header" style={subheading}>
-                        账号级接单指令{accountWorkerVersion !== undefined && accountWorkerVersion >= 0 && accountWorkerText ? ` · v${accountWorkerVersion}` : ''}
-                    </Text>
-                    {editButton('编辑账号级接单指令', workerGlobal.openEditor)}
+        }
+    </View>;
+
+    const startDuty = editor ? () => {
+        saving.current = null;
+        setReading(null);
+        setEdit({ scope: editor.scope, original: instruction, text: instruction });
+    } : undefined;
+    const startWorker = workerEditor ? () => {
+        workerSaving.current = null;
+        setReading(null);
+        setWorkerEdit({ scope: workerEditor.scope, original: dotWorkerInstruction, text: dotWorkerInstruction });
+    } : undefined;
+    const dutyScope = '仅用于本 Dot 的对话与派单判断，不会自动发给接单 Agent。';
+    const workerScope = '仅发给本 Dot 的接单 Agent。留空保存即可清空，不改变权限或派活范围。';
+    const entries = {
+        global: { title: '全局指令', scope: '账号下所有 Dot', source: globalInstructions, edit: global?.openEditor },
+        account: { title: '账号级接单指令', scope: '所有 Dot 的接单 Agent', source: workerAccountInstructions, edit: workerGlobal?.openEditor },
+        worker: { title: '本 Dot 接单补充', scope: '仅本 Dot 的接单 Agent',
+            source: { value: { text: dotWorkerInstruction, version: dot.workerInstructionVersion ?? (dotWorkerInstruction ? 1 : -1) }, reload: undefined },
+            edit: startWorker },
+    };
+    const card = { backgroundColor: colors.surfaceHigh, paddingHorizontal: 14, borderRadius: 14 };
+    const row = { flexDirection: 'row' as const, alignItems: 'center' as const, gap: 8 };
+    const chevron = <Ionicons name="chevron-forward" size={16} color={muted.color} />;
+    const entry = (key: keyof typeof entries, icon: React.ComponentProps<typeof Ionicons>['name'], divider = false) => {
+        const { title, scope, source } = entries[key];
+        const { value } = source;
+        const status = value === undefined ? '读取中…' : value === null ? '读取失败，重试'
+            : [value.text.trim() ? '已设置' : '未设置', value.version >= 0 ? 'v' + value.version : ''].filter(Boolean).join(' · ');
+        return <Pressable accessibilityRole="button" accessibilityLabel={'查看' + title}
+            disabled={value === undefined} onPress={value === null ? source.reload : () => setReading(key)}
+            style={[row, { paddingVertical: 12, borderTopWidth: divider ? 1 : 0, borderColor: colors.divider }]}>
+            <Ionicons name={icon} size={19} color={colors.textLink} />
+            <View style={{ flex: 1, gap: 3 }}>
+                <View style={{ ...row, flexWrap: 'wrap', justifyContent: 'space-between', rowGap: 2 }}>
+                    <Text style={subheading}>{title}</Text>
+                    <Text style={muted}>{status}</Text>
                 </View>
-                {workerAccountInstructions.value === null ? editButton('读取接单指令失败，重试', workerAccountInstructions.reload)
-                    : <Text testID="dot-about-account-worker-instructions" selectable style={accountWorkerText ? { color: colors.text, fontSize: 15, lineHeight: 25 } : muted}>
-                        {workerAccountInstructions.value === undefined ? '正在读取…' : accountWorkerText || '尚未设置（留空即不附）。'}
-                    </Text>}
-            </View>}
-            {(workerEditor || !!dotWorkerInstruction) && <View style={{ gap: 6, paddingTop: workerGlobal ? 10 : 0, borderTopWidth: workerGlobal ? 1 : 0, borderTopColor: colors.divider }}>
-                <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                    <Text accessibilityRole="header" style={subheading}>
-                        本 Dot 接单补充{dotWorkerInstruction ? ` · v${dot.workerInstructionVersion ?? 1}` : ''}
-                    </Text>
-                    {workerEditor && !workerDraft && editButton('编辑接单补充', () => {
-                        workerSaving.current = null;
-                        setWorkerEdit({ scope: workerEditor.scope, original: dotWorkerInstruction, text: dotWorkerInstruction });
-                    }, workerEditor.blocked)}
-                </View>
-                {workerDraft ? <>
-                    <TextInput testID="dot-about-worker-instruction-editor" accessibilityLabel="本 Dot 接单补充" autoFocus multiline value={workerDraft.text}
-                        editable={!workerDraft.requestId} onChangeText={text => setWorkerEdit(current => current ? { ...current, text, error: undefined } : current)}
-                        style={{ minHeight: 128, maxHeight: 160, paddingHorizontal: 10, paddingVertical: 8, textAlignVertical: 'top',
-                            borderColor: colors.divider, borderWidth: 1, borderRadius: 8, backgroundColor: colors.surfaceHigh, color: colors.text, fontSize: 15, lineHeight: 22 }} />
-                    {workerDraft.error && <Text accessibilityRole="alert" style={muted}>{workerDraft.error}</Text>}
-                    {workerTooLong && <Text style={muted}>接单补充最多 {DOT_WORKER_INSTRUCTIONS_MAX_LENGTH} 字，留空保存即可清空。</Text>}
-                    {workerOriginalChanged && !workerDraft.requestId && <>
-                        <Text style={muted}>当前已保存的接单补充</Text>
-                        <Text selectable style={muted}>{dotWorkerInstruction || '（空）'}</Text>
-                        {editButton('保留草稿并以当前补充为基准', () => setWorkerEdit({ ...workerDraft, original: dotWorkerInstruction, error: undefined }))}
-                    </>}
-                    {workerDraft.requestId && <Text accessibilityLiveRegion="polite" style={muted}>正在等待宿主确认保存。</Text>}
-                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
-                        {workerDraft.requestId && workerEditor ? editButton('核对补充保存结果', () => void workerEditor.checkReceipt(workerDraft.requestId!))
-                            : editButton('保存接单补充', () => void saveWorker(), workerEditor?.blocked || workerOriginalChanged || workerTooLong || normalizedWorkerDraft === workerDraft.original, true)}
-                        {editButton('取消接单补充编辑', () => setWorkerEdit(null), !!workerDraft.requestId)}
-                    </View>
-                </> : dotWorkerInstruction ? <>
-                    <Text testID="dot-about-dot-worker-instructions" selectable style={{ color: colors.text, fontSize: 15, lineHeight: 25 }}>
-                        {workerExpanded || !canExpandWorker ? dotWorkerInstruction : `${workerPreview.trimEnd()}…`}
-                    </Text>
-                    {canExpandWorker && <Pressable accessibilityRole="button" accessibilityState={{ expanded: workerExpanded }}
-                        accessibilityLabel={workerExpanded ? '收起接单补充' : '展开完整接单补充'} onPress={() => setWorkerExpanded(value => !value)} style={control}>
-                        <Text style={{ color: colors.text, fontSize: 13, textDecorationLine: 'underline' }}>{workerExpanded ? '收起接单补充' : '展开完整接单补充'}</Text>
-                    </Pressable>}
-                </> : <Text testID="dot-about-dot-worker-instructions" style={muted}>尚未设置（留空即不附）。</Text>}
-            </View>}
+                <Text style={muted}>{scope}</Text>
+            </View>
+            {chevron}
+        </Pressable>;
+    };
+    const machine = config?.machines.find(m => m.machineID === config.defaultMachineID);
+    const issues = config?.machines.filter(m => m.enabled && (unavailableMachineReason(m) || m.taskBlocker || m.catalogUnavailable)) ?? [];
+    const defaultIssue = machine && (unavailableMachineReason(machine) || (machine.taskBlocker ? '派活受阻' : null));
+    const fallback = defaultMachineID ? '默认 · ' + machineLabel(defaultMachineID, undefined, true) : '默认派活设置';
+    const summary = !unified ? fallback : !config ? (defaultMachineID ? fallback : configLoading ? '读取中…' : '未能读取，点击重试')
+        : machine ? '默认 · ' + machineLabel(machine.machineID, machine.name, true)
+        : config.defaultMachineID ? '默认机器不可用' : config.machines.length ? '未指定默认机器' : '暂无可用机器';
+    const current = workerDraft ? entries.worker : reading && reading !== 'duty' ? entries[reading] : null;
+
+    return <View testID="dot-about-panel" style={{ gap: 12, paddingBottom: 16 }}>
+        <View style={[row, { paddingVertical: 4, gap: 12 }]}>
+            <DotAvatar name={dot.name} />
+            <Text accessibilityRole="header" style={{ flex: 1, color: colors.text, fontSize: 21, lineHeight: 28, fontWeight: '600' }}>{dot.name}</Text>
+        </View>
+        <View style={[card, { paddingVertical: 12, gap: 8 }]}>
+            <View style={row}>
+                <Text accessibilityRole="header" style={heading}>职责</Text>
+                <Text style={muted}>{instruction.length} 字</Text>
+            </View>
+            <Text testID="dot-about-instruction" numberOfLines={3} style={summaryText ? valueText : muted}>
+                {summaryText || '尚未设置职责。'}
+            </Text>
+            <View style={[row, { justifyContent: 'space-between' }]}>
+                {!!summaryText && <Pressable accessibilityRole="button" accessibilityLabel="查看完整职责"
+                    style={control} onPress={() => setReading('duty')}>
+                    <Text style={{ color: colors.textLink, fontSize: 14 }}>查看全文</Text>
+                </Pressable>}
+                {!draft && !reading && startDuty && editButton('编辑职责', startDuty, editor?.blocked, true)}
+            </View>
+        </View>
+        {!simple && <View testID="dot-about-worker-section" style={card}>
+            {global && entry('global', 'globe-outline')}
+            {workerGlobal && entry('account', 'people-outline', !!global)}
+            {(workerEditor || !!dotWorkerInstruction) && entry('worker', 'document-text-outline', !!workerGlobal || !!global)}
         </View>}
+        {!simple && <Pressable accessibilityRole="button" accessibilityLabel="机器与派活" onPress={() => setMachinesOpen(true)}
+            style={[card, row, { paddingVertical: 14 }]}>
+            <Ionicons name="desktop-outline" size={19} color={colors.textLink} />
+            <View style={{ flex: 1, gap: 3 }}>
+                <Text style={subheading}>机器与派活</Text>
+                <Text numberOfLines={2} style={muted}>{summary}</Text>
+                {unified && !config && defaultMachineID && !configLoading && <Text style={errorText}>机器状态读取失败，点击重试</Text>}
+                {unified && (defaultIssue || issues.length > 0) && <Text style={{ ...muted, color: dotPanelColors(theme).attention }}>
+                    {[defaultIssue && '默认机器' + defaultIssue, issues.length > 0 && issues.length + ' 台异常'].filter(Boolean).join(' · ')}
+                </Text>}
+            </View>
+            {chevron}
+        </Pressable>}
+        {(reading === 'duty' || draft) && <DotInstructionDocument title="Dot 职责" scope={dutyScope} saved={instruction}
+            onClose={close} onEdit={startDuty} editLabel="编辑职责" blocked={editor?.blocked}
+            edit={draft ? {
+                testID: 'dot-about-instruction-editor', label: '职责', text: draft.text, original: draft.original, limit: 2000,
+                error: draft.error || (!parsed?.success ? '职责不能为空，最多 2000 字。' : changed && !draft.requestId ? '职责已在其他位置更新。' : undefined),
+                blocked: !!editor?.blocked || changed || !parsed?.success || parsed.data === draft.original,
+                onChange: text => setEdit({ ...draft, text, error: undefined }),
+                onSave: () => void save(),
+                checkReceipt: draft.requestId ? () => void editor?.checkReceipt(draft.requestId!) : undefined,
+                rebase: changed && !draft.requestId ? () => setEdit({ ...draft, original: instruction, error: undefined }) : undefined,
+            } : undefined} />}
+        {current && <DotInstructionDocument title={current.title}
+            scope={current === entries.worker ? workerScope : current.scope}
+            saved={current.source.value?.text ?? ''} onClose={close}
+            onEdit={current.edit && (() => { setReading(null); current.edit?.(); })}
+            editLabel={reading === 'worker' ? '编辑接单补充' : '编辑' + current.title}
+            blocked={reading === 'worker' && workerEditor?.blocked}
+            edit={workerDraft ? {
+                testID: 'dot-about-worker-instruction-editor', label: '接单补充', text: workerDraft.text,
+                original: workerDraft.original, limit: DOT_WORKER_INSTRUCTIONS_MAX_LENGTH,
+                error: workerDraft.error || (workerTooLong ? '接单补充超过字数限制。' : workerOriginalChanged && !workerDraft.requestId ? '接单补充已在其他位置更新。' : undefined),
+                blocked: !!workerEditor?.blocked || workerOriginalChanged || workerTooLong || normalizedWorkerDraft === workerDraft.original,
+                onChange: text => setWorkerEdit({ ...workerDraft, text, error: undefined }),
+                onSave: () => void saveWorker(),
+                checkReceipt: workerDraft.requestId ? () => void workerEditor?.checkReceipt(workerDraft.requestId!) : undefined,
+                rebase: workerOriginalChanged && !workerDraft.requestId ? () => setWorkerEdit({ ...workerDraft, original: dotWorkerInstruction, error: undefined }) : undefined,
+            } : undefined} />}
     </View>;
 }

@@ -25,7 +25,7 @@ function shortDir(dir: string): string {
     return parts.at(-1) ?? dir;
 }
 
-function unavailableMachineReason(machine: DotDispatchMachineItem): string | null {
+export function unavailableMachineReason(machine: DotDispatchMachineItem): string | null {
     if (!machine.online) return '离线';
     if (machine.controlBlocker === 'DOT_EXECUTOR_NOT_ISOLATED') return '目录隔离受阻';
     if (machine.controlBlocker === 'WORKER_HOST_READ_UPGRADE_REQUIRED') return '需升级 Worker';
