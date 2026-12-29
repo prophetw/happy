@@ -17,6 +17,12 @@ describe('daemon spawn mode arguments', () => {
     expect(args).toEqual(['--permission-mode', 'default']);
   });
 
+  it.each(['claude', 'agy', 'codex', 'codebuddy'])('pins the automation receipt on %s', agent => {
+    const args: string[] = [];
+    appendDaemonSpawnModeArgs(args, { directory: '/repo', permissionMode: 'default' }, agent, true);
+    expect(args).toEqual(['--permission-mode', 'default']);
+  });
+
   it('leaves Claude default ambient', () => {
     const args: string[] = [];
 

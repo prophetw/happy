@@ -1285,6 +1285,8 @@ it('mounts the dedicated memory gateway on an existing thread without replacing 
         expect(instructions).toContain('dot_memory_');
         expect(instructions).toContain('happy_host_task 在原目录调查');
         expect(instructions).toContain('普通问答不派活');
+        expect(instructions).toMatch(/普通派活的权限.*省略 options.permissionMode.*不为权限追问.*firstMessage.*不推断 read-only/);
+        expect(instructions).toMatch(/持续授权（仅当.*纯文本调研、文档答复必须使用实际 read-only 权限/);
         expect(instructions).toMatch(/happy_host_task、happy_create_task.*happy_send.*title.*用户明确指定.*本次交办.*重新派.*本轮目标.*标题不授权.*可省略/);
         expect(instructions).toMatch(/data.receipt.stage.*retryable=false.*原会话运行不能证明本次送达.*不能从回执推断配置是否改变/);
         expect(instructions).toMatch(/首派用父请求号.*happy_send 用本次 callerRequestID.*happy_request_status.*happy_host_task_follow/);
@@ -1521,7 +1523,11 @@ it('preserves authenticated permission metadata across queue, restart and later 
         h.rows.push(row(3, 'API task without mode'));
         await vi.waitFor(() => expect(f.state().inputs[2]?.status).toBe('completed'));
         expect(f.state().inputs[2].permissionMode).toBeUndefined();
-        expect(h.send.mock.calls.map(c => c[0])).toEqual(['Yolo task', 'ordinary task', 'API task without mode']);
+        expect(h.send.mock.calls.map(c => c[0])).toEqual([
+            expect.stringMatching(/已指定派活权限】yolo.*\nYolo task$/),
+            expect.stringMatching(/已指定派活权限】default.*\nordinary task$/),
+            'API task without mode',
+        ]);
     } finally { await f.stop(); }
 });
 it('sends xhigh by default and applies an edit to the next actual turn request', async () => {

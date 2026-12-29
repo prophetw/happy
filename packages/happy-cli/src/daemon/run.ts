@@ -695,7 +695,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
             '--happy-starting-mode', 'remote',
             '--started-by', 'daemon',
           ];
-          appendDaemonSpawnModeArgs(launchArgs, options, agent);
+          appendDaemonSpawnModeArgs(launchArgs, options, agent, Boolean(automationCreate));
           const modeFragment = launchArgs.map(shellescape).join(' ');
           const fullCommand = `node --no-warnings --no-deprecation ${shellescape(cliPath)} ${modeFragment}${resumeFragment}`;
           const baseTmuxCommand = wrapTmuxCommandWithSessionEnvironmentSanitizer(fullCommand, extraEnv);
@@ -796,7 +796,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
             '--happy-starting-mode', 'remote',
             '--started-by', 'daemon'
           ];
-          appendDaemonSpawnModeArgs(args, options, agent);
+          appendDaemonSpawnModeArgs(args, options, agent, Boolean(automationCreate));
 
           // Resume ids attach the new Happy session to a pre-existing provider
           // conversation created by the fork / duplicate RPC.
@@ -1590,7 +1590,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
               permissionMode: resumeAgyAcp ? undefined : task.options?.permissionMode,
               effortLevel: flavor === 'codebuddy' ? undefined
                 : flavor === 'claude' ? resolveClaudeResumeEffort(metadata, task.options?.effort)
-                : task.options?.effort }, nextLaunch.args[0]);
+                : task.options?.effort }, nextLaunch.args[0], true);
           } else if (flavor === 'codebuddy') {
             const resume = sleeping?.codexSleep.resume;
             appendDaemonSpawnModeArgs(nextLaunch.args, { directory: nextLaunch.cwd,

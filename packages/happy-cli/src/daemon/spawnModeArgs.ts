@@ -36,16 +36,13 @@ export function appendDaemonSpawnModeArgs(
   args: string[],
   options: SpawnSessionOptions,
   agent: string,
+  automation = false,
 ): void {
   if (agent !== 'claude' && agent !== 'codex' && agent !== 'agy' && agent !== 'codebuddy') return;
 
-  // For claude/agy, 'default' is the app's ambient "no override" value — forwarding
-  // it would pin the session to prompting mode and lose the CLI's own default
-  // (e.g. a --yolo setup where sessions must bypass permissions). For codex,
-  // 'default' IS a concrete ask-first mode (untrusted + workspace-write)
-  // distinct from the codex launch default, so it must be forwarded
-  // or the user's explicit ask-first pick silently yields a yolo session.
-  if (shouldForwardDaemonPermissionMode(agent, options.permissionMode)) {
+  // Automation has already resolved a concrete permission in the create receipt.
+  // Interactive launches retain their existing ambient Claude/AGY behavior.
+  if (options.permissionMode && (automation || shouldForwardDaemonPermissionMode(agent, options.permissionMode))) {
     args.push('--permission-mode', options.permissionMode);
   }
   if (options.modelMode && options.modelMode !== 'default') {

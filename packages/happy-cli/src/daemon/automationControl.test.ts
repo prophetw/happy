@@ -312,6 +312,26 @@ describe('launch options: catalog discovery and owner allowlist enforcement', ()
         expect(s.spawn).toHaveBeenLastCalledWith('/fixture', { ...base, effort: 'medium' },
             undefined, expect.objectContaining({ binding: expect.anything() }));
     });
+    it.each([undefined, 'default', 'read-only'])('binds AGY permission %s to the process and receipt', async permissionMode => {
+        const s = setup();
+        const modes = ['default', 'bypassPermissions'];
+        const catalog = [{ agent: 'agy', models: ['default'], permissionModes: modes, efforts: [],
+            defaultModel: 'default', defaultPermissionMode: 'default', defaultEffort: '' }];
+        const policy: LaunchOptionsPolicy = { version: 1, agents: [{ agent: 'agy', models: [], permissionModes: modes }] };
+        const dispatchModels: DotDispatchModelsPolicy = { version: 1, agents: [
+            { agent: 'agy', hiddenModels: [], hiddenEfforts: {}, defaultPermissionMode: 'bypassPermissions' },
+        ] };
+        const control = createAutomationControl({ ...s, options: () => ({ defaultAgent: 'agy', catalog, policy, dispatchModels }) });
+        const receipt = await control({ ...create, options: { agent: 'agy', permissionMode } });
+        if (permissionMode === 'read-only') {
+            expect(receipt).toMatchObject({ errorCode: 'OPTION_DENIED' });
+            expect(s.spawn).not.toHaveBeenCalled();
+            return;
+        }
+        const expected = { agent: 'agy', permissionMode: permissionMode ?? 'bypassPermissions' };
+        expect(receipt).toMatchObject({ state: 'confirmed', options: expected });
+        expect(s.spawn.mock.calls[0]![1]).toMatchObject(expected);
+    });
     it('applies the account Dot dispatch policy at the final spawn resolution', async () => {
         const s = setup();
         const catalog = [{ agent: 'codex', models: ['gpt-6.1-sol', 'gpt-6-sol'], permissionModes: ['default', 'yolo'],

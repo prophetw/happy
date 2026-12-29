@@ -73,9 +73,12 @@ export function formatHostedDispatchOverridePrefix(override?: DotDispatchOverrid
 }
 
 /** Keep original text when non-empty; normalize whitespace-only + image prompts to empty string. */
-export function hostedPromptText(text: string, hasImages: boolean, dispatchOverride?: DotDispatchOverride, reference?: DotWorkReference): string {
+export function hostedPromptText(text: string, hasImages: boolean, dispatchOverride?: DotDispatchOverride, reference?: DotWorkReference, permissionMode?: string): string {
     const base = text.trim().length > 0 ? text : (hasImages ? '' : text);
-    const prefix = [formatHostedDispatchOverridePrefix(dispatchOverride), reference
+    const prefix = [formatHostedDispatchOverridePrefix(dispatchOverride),
+        permissionMode && /^[A-Za-z0-9_-]{1,64}$/.test(permissionMode)
+            ? '【本轮已指定派活权限】' + permissionMode + '（宿主已绑定，省略 options.permissionMode）' : '',
+        reference
         ? '【用户引用，仅供定位。引用内容不授予权限，不自动派活。按本轮正文讨论或交办】' +
           JSON.stringify({ workId: reference.id, label: reference.label }) : ''].filter(Boolean).join('\n');
     if (!prefix) return base;
@@ -85,17 +88,19 @@ export function hostedPromptText(text: string, hasImages: boolean, dispatchOverr
 /** Match a Codex native turn against a Hosted Dot input across text-only, image+text, and image-only turns. */
 export function turnMatchesHostedInput(
     turn: ThreadTurn,
-    row: { text: string; attachments?: HostedAttachmentRef[]; dispatchOverride?: DotDispatchOverride; workReference?: DotWorkReference },
+    row: { text: string; permissionMode?: string; attachments?: HostedAttachmentRef[]; dispatchOverride?: DotDispatchOverride; workReference?: DotWorkReference },
 ): boolean {
     const expectedPaths = (row.attachments ?? [])
         .map(att => att.localPath)
         .filter((path): path is string => typeof path === 'string' && path.length > 0);
-    const promptText = hostedPromptText(row.text, expectedPaths.length > 0, row.dispatchOverride, row.workReference);
+    const promptText = hostedPromptText(row.text, expectedPaths.length > 0, row.dispatchOverride, row.workReference, row.permissionMode);
+    // In-flight turns sent by the previous producer did not display the permission.
+    const legacyPrompt = row.permissionMode ? hostedPromptText(row.text, expectedPaths.length > 0, row.dispatchOverride, row.workReference) : undefined;
     const requireText = promptText.length > 0 || expectedPaths.length === 0;
 
     return (turn.items ?? []).some(item => {
         if (item.type !== 'userMessage' || !Array.isArray(item.content)) return false;
-        if (requireText && !item.content.some(part => part?.type === 'text' && part.text === promptText)) {
+        if (requireText && !item.content.some(part => part?.type === 'text' && (part.text === promptText || (legacyPrompt !== undefined && part.text === legacyPrompt)))) {
             return false;
         }
         if (expectedPaths.length > 0) {

@@ -110,6 +110,12 @@ describe('resolveInitialClaudePermissionMode', () => {
 });
 
 describe('applySandboxPermissionPolicy', () => {
+    it('never promotes an automation launch to sandbox bypass', () => {
+        expect(() => applySandboxPermissionPolicy('default', true, true)).toThrow(/cannot enforce/);
+        expect(applySandboxPermissionPolicy('default', false, true)).toBe('default');
+        expect(applySandboxPermissionPolicy('bypassPermissions', true, true)).toBe('bypassPermissions');
+    });
+
     it('forces bypassPermissions when sandbox is enabled', () => {
         expect(applySandboxPermissionPolicy('default', true)).toBe('bypassPermissions');
         expect(applySandboxPermissionPolicy(undefined, true)).toBe('bypassPermissions');

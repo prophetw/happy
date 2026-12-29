@@ -130,6 +130,7 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
     const initialPermissionMode = applySandboxPermissionPolicy(
         resolveInitialClaudePermissionMode(options.permissionMode, options.claudeArgs),
         sandboxEnabled,
+        isAutomationExecution(),
     );
     const dangerouslySkipPermissions =
         initialPermissionMode === 'bypassPermissions' ||

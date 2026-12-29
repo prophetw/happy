@@ -124,7 +124,11 @@ export function resolveInitialClaudePermissionMode(
 export function applySandboxPermissionPolicy(
     mode: PermissionMode | undefined,
     sandboxEnabled: boolean,
+    automation = false,
 ): PermissionMode | undefined {
+    if (automation && sandboxEnabled && !isClaudeBypassEquivalent(mode)) {
+        throw new Error('Claude sandbox requires bypassPermissions and cannot enforce the automation permission mode.');
+    }
     if (!sandboxEnabled) {
         return mode;
     }
