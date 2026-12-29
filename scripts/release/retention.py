@@ -718,7 +718,7 @@ def compress_retired_8989_manifests(apply=False, now=None):
     for d in sorted(builds.iterdir()):
         if not d.is_dir() or d.is_symlink() or os.path.lexists(d / '.keep'):
             continue
-        if os.path.lexists(d / 'artifact'):
+        if os.path.lexists(d / 'artifact') or any(builds.glob(d.name + '.unpublished-*')):
             continue
         mf = d / 'manifest.json'
         gz = d / 'manifest.json.gz'
@@ -794,13 +794,13 @@ def orphan_8989_releases(now=None):
     drops = state.get('DropInPaths', '').split()
     target_dir = s.STATE / '8989'
 
+    for pending in target_dir.glob('*.pending'):
+        if not pending.with_suffix('.json').is_file():
+            skipped.append({'path': str(s.FIXED), 'reason': f'存在未完成 8989 切换 {pending.name}'})
+            return jobs, skipped
+
     if live_dev:
         # Live-dev mode serves ~/code/happy directly; retire >=24h legacy fixed copies & their shadowed drop-ins.
-        if target_dir.is_dir():
-            for pending in target_dir.glob('*.pending'):
-                if not pending.with_suffix('.json').is_file():
-                    skipped.append({'path': str(s.FIXED), 'reason': f'存在未完成 8989 切换 {pending.name}'})
-                    return jobs, skipped
         if not drops or Path(drops[-1]).name != LIVE_8989_DROPIN_NAME:
             skipped.append({'path': str(s.FIXED), 'reason': '8989 live-dev drop-in 未处于最高优先级，保留历史固定目录'})
             return jobs, skipped
@@ -963,18 +963,44 @@ def accepted_web_copy(path, rec, pub, now):
             and now - result.stat().st_mtime >= 3600)
 
 
-def redundant(target, now, skipped):
+def accepted_8989_copy(out, pub):
+    accepted = out/'accepted.json'
+    if not os.path.lexists(accepted):
+        return False
+    s.identity(accepted)
+    record = read(accepted)
+    proof = record['proof']
+    require(record['published'] == sha(out/'published.json') and
+            all(proof[k] == pub[k] for k in ('target', 'request', 'sourceSHA', 'seal')) and
+            proof['status'] == 'passed' and proof['rollbackVerified'] is True and
+            not proof.get('simulation') and isinstance(proof['checks'], list) and proof['checks'],
+            '8989 验收与原始发布不符')
+    return True
+
+
+def redundant(target, now, skipped, request=None):
     """Only disposable copies. Installed software has its own verified rollback chain."""
     root = s.STATE / target / 'builds'
     jobs = {}
     remote = None
     if target.endswith('-ota') and sum(1 for _ in root.glob('*/artifact')) <= keep_versions(target):
         return jobs
-    for out in sorted(root.iterdir()):
-        artifact = out / 'artifact'
-        if not artifact.is_dir() or out.is_symlink() or not (out / 'published.json').is_file():
+    for entry in sorted(root.iterdir()):
+        # Older interrupted attempts were moved aside as a bare tree. Only
+        # recognize an exact duplicate of a separately sealed, published retry.
+        aside = target == '8989' and re.fullmatch(r'(quick-8989-[a-f0-9]{12})\.unpublished-([1-9]\d*)', entry.name)
+        out = root / aside[1] if aside else entry
+        if request is not None and out.name != request:
+            continue
+        artifact = entry if aside else out / 'artifact'
+        if not aside and (not artifact.is_dir() or out.is_symlink() or not (out / 'published.json').is_file()):
             continue
         try:
+            if aside:
+                require(s.private(entry).stat().st_ino == int(aside[2]) and not os.path.lexists(entry/'.keep'),
+                        '未发布目录身份不符或标记保留')
+                require(now - max(entry.stat().st_ctime, entry.stat().st_mtime) >= s.failed_retention_seconds(),
+                        '未发布副本保留至少 24 小时')
             s.identity(out / 'published.json')
             pub = read(out / 'published.json')
             retry = target == 'web' and re.fullmatch(re.escape(out.name) + '-r[0-9]+', pub['request'])
@@ -989,7 +1015,8 @@ def redundant(target, now, skipped):
             age = now - max(path.stat().st_mtime, (out/'published.json').stat().st_mtime)
             if target == 'web':
                 require(not os.path.lexists(path.parent / '.keep'), '发布请求标记保留')
-            require(age >= s.DAY or (target == 'web' and age >= 3600 and accepted_web_copy(path, rec, pub, now)),
+            accepted = target == '8989' and not aside and accepted_8989_copy(out, pub)
+            require(age >= s.DAY or accepted or (target == 'web' and age >= 3600 and accepted_web_copy(path, rec, pub, now)),
                     '发布后保留 24 小时，已验收 Web 构建副本至少保留 1 小时' if target == 'web' else '发布后保留 24 小时')
             meta = sealed_build(out, target, seal)
             commit = meta['sourceSHA']
@@ -1030,14 +1057,38 @@ def redundant(target, now, skipped):
                         require((dest.parent.parent/'current').resolve(strict=True) != dest.parent and
                                 sha(dest.parent/'release.json') == seal, '交付路径不明')
             if target == '8989':
+                if aside:
+                    require(out.name == 'quick-8989-' + commit[:12] and s.identity(entry) != pub['installed']
+                            and s.identity(entry) != meta['artifactIdentity'], '未发布副本归属不符')
+                require(not any(not p.with_suffix('.json').is_file() for p in path.parent.glob('*.pending')),
+                        '8989 切换未完成')
+                require(not any(str(artifact) in p.read_text() for p in preview.OVERLAYS.glob('*.conf')),
+                        '8989 覆盖配置仍引用构建副本')
                 generated_only(artifact)
-            require(('artifactIdentity' not in meta and target.endswith('-ota') or
+            require((aside or 'artifactIdentity' not in meta and target.endswith('-ota') or
                      s.identity(artifact) == meta.get('artifactIdentity')) and
                     inventory(artifact, target == '8989') == sorted(read(out / 'manifest.json'), key=lambda row: row['path']), '构建内容变化')
-            jobs[artifact] = (s.fingerprint([seal, sha(path), sha(out/'published.json')]), target == '8989', target == '8989')
+            pins = [seal, sha(path), sha(out/'published.json')]
+            if accepted:
+                pins.append(sha(out/'accepted.json'))
+            jobs[artifact] = (s.fingerprint(pins), target == '8989', target == '8989')
         except Exception as exc:
             skipped.append(dict(category='copies:'+target, path=str(artifact), reason=str(exc)))
     return jobs
+
+
+def collect_8989_copies(request, approval):
+    """Never include a fixed runtime, drop-in, backup or another target."""
+    directory('8989', request)
+    base = s.STATE.parent/'dot-quick-releases'
+    with s.locked([base/'publish.lock', base/'quick-release.lock', s.STATE/'8989/release.lock']), locks('8989'):
+        def plan():
+            skipped = []
+            jobs = redundant('8989', time.time(), skipped, request)
+            for item in skipped:
+                s.emit(**item)
+            return jobs
+        return s.collect(plan, approval)
 
 
 def maintain(apply=False, now=None):
@@ -1066,6 +1117,7 @@ def _maintain(apply=False, now=None):
         'lowSpace': None,
     }
     release_targets = ('web', '8989', 'windows', 'android', 'ios', 'testflight')
+    quick = s.STATE.parent/'dot-quick-releases/quick-release.lock'
     for target in release_targets:
         cat = 'release:' + target
         summary['reclaimedByCategory'][cat] = 0
@@ -1109,7 +1161,7 @@ def _maintain(apply=False, now=None):
             summary['skipped'].append({'category': cat, 'request': req, 'reason': '缺少受管发布锁'})
             continue
         try:
-            with s.locked([lock_file]), locks(target):
+            with s.locked(([quick] if quick.exists() else []) + [lock_file]), locks(target):
                 detail = s.collect(lambda t=target, q=req: versions(t, q, None, installed, now),
                                    automatic=apply, return_details=True)
                 summary['reclaimedByCategory'][cat] = detail['removedBytes']
@@ -1134,7 +1186,6 @@ def _maintain(apply=False, now=None):
         if not lock_file.exists():
             continue
         try:
-            quick = s.STATE.parent/'dot-quick-releases/quick-release.lock'
             with s.locked(([quick] if quick.exists() else []) + [lock_file]), locks(target):
                 seen = []
                 def plan():
@@ -1154,39 +1205,38 @@ def _maintain(apply=False, now=None):
     cat = 'failed-builds'
     summary['reclaimedByCategory'][cat] = 0
     summary['estimatedByCategory'][cat] = 0
-    all_targets = release_targets + ('android-ota', 'ios-ota')
-    try:
-        lock_paths = [s.STATE / t / 'release.lock' for t in all_targets if (s.STATE / t / 'release.lock').exists()]
-        quick = s.STATE.parent/'dot-quick-releases/quick-release.lock'
-        if quick.exists():
-            lock_paths.insert(0, quick)
-        with s.locked(lock_paths):
-            jobs, skipped_builds = s.failed_builds(all_targets, now=now, record_interrupted=apply, quick_locked=quick.exists())
-            for item in skipped_builds:
-                summary['skipped'].append({'category': cat, **item})
-            for build_path in sorted(jobs):
-                try:
-                    detail = s.collect(
-                        lambda bp=build_path: {k: v for k, v in s.failed_builds(all_targets, now=now, record_interrupted=False, only=bp, quick_locked=quick.exists())[0].items() if k == bp},
-                        automatic=apply,
-                        return_details=True,
-                    )
-                    summary['reclaimedByCategory'][cat] += detail['removedBytes']
-                    summary['estimatedByCategory'][cat] += detail['estimatedBytes']
-                    summary['reclaimedBytes'] += detail['removedBytes']
-                    summary['estimatedReclaimableBytes'] += detail['estimatedBytes']
-                    if detail['paths']:
-                        summary['removedPaths'].setdefault(cat, []).extend(detail['paths'])
-                        if apply:
-                            for p in detail['paths']:
-                                if Path(p).name == 'artifact':
-                                    s.record_build_status(Path(p).parent, artifactCleanedAt=now)
-                except Exception as exc:
-                    summary['skipped'].append({'category': cat, 'path': str(build_path), 'reason': str(exc)})
-    except BlockingIOError:
-        summary['skipped'].append({'category': cat, 'reason': '发布锁被占用'})
-    except Exception as exc:
-        summary['skipped'].append({'category': cat, 'reason': str(exc)})
+    for target in release_targets + ('android-ota', 'ios-ota'):
+        if not (s.STATE / target / 'builds').is_dir():
+            continue
+        lock_file = s.STATE / target / 'release.lock'
+        try:
+            with s.locked([p for p in (quick, lock_file) if p.exists()]):
+                jobs, skipped_builds = s.failed_builds([target], now=now, record_interrupted=apply, quick_locked=quick.exists())
+                for item in skipped_builds:
+                    summary['skipped'].append({'category': cat, **item})
+                for build_path in sorted(jobs):
+                    try:
+                        detail = s.collect(
+                            lambda bp=build_path: {k: v for k, v in s.failed_builds([target], now=now, record_interrupted=False, only=bp, quick_locked=quick.exists())[0].items() if k == bp},
+                            automatic=apply,
+                            return_details=True,
+                        )
+                        summary['reclaimedByCategory'][cat] += detail['removedBytes']
+                        summary['estimatedByCategory'][cat] += detail['estimatedBytes']
+                        summary['reclaimedBytes'] += detail['removedBytes']
+                        summary['estimatedReclaimableBytes'] += detail['estimatedBytes']
+                        if detail['paths']:
+                            summary['removedPaths'].setdefault(cat, []).extend(detail['paths'])
+                            if apply:
+                                for p in detail['paths']:
+                                    if Path(p).name == 'artifact':
+                                        s.record_build_status(Path(p).parent, artifactCleanedAt=now)
+                    except Exception as exc:
+                        summary['skipped'].append({'category': cat, 'path': str(build_path), 'reason': str(exc)})
+        except BlockingIOError:
+            summary['skipped'].append(dict(category=cat, target=target, reason='发布锁被占用'))
+        except Exception as exc:
+            summary['skipped'].append(dict(category=cat, target=target, reason=str(exc)))
 
     # Unactivated orphan 8989 fixed release copies left by rolled-back switches (>=24h), fault-isolated per dir
     cat = 'orphan-8989'
@@ -1194,7 +1244,7 @@ def _maintain(apply=False, now=None):
     summary['estimatedByCategory'][cat] = 0
     try:
         lock_file = s.STATE / '8989/release.lock'
-        lock_list = [lock_file] if lock_file.exists() else []
+        lock_list = [p for p in (quick, lock_file) if p.exists()]
         with s.locked(lock_list), locks('8989'):
             orphan_jobs, skipped_orphans = orphan_8989_releases(now=now)
             for item in skipped_orphans:
@@ -1297,7 +1347,7 @@ def _maintain(apply=False, now=None):
     summary['estimatedByCategory'][cat] = 0
     try:
         lock_file = s.STATE / '8989/release.lock'
-        lock_list = [lock_file] if lock_file.exists() else []
+        lock_list = [p for p in (quick, lock_file) if p.exists()]
         with s.locked(lock_list):
             res = compress_retired_8989_manifests(apply=apply, now=now)
             summary['reclaimedByCategory'][cat] = res['reclaimedBytes']

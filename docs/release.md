@@ -122,6 +122,10 @@ E="$O.browser.json"
 
 受管 8989 从独立固定目录运行，开发目录的编辑不触发线上热更新。改动提交推送后运行 `pnpm run dot:release -- --only 8989`。若此前运行 live-dev，首次发布将迁移并保留旧覆盖配置以便回退。单目标切换沿用下列操作，首次迁移用 `OLD=live-dev`。
 
+同盘发布将已封存的独立 `artifact` 原子移入固定目录，保留原始 seal、完整清单和验收回执。写入切换意图前探测失败或锁忙会移回候选。进程中断后，仅原请求、原 inode、无切换记录且未占用的候选可复核续发。存在未完成的切换意图时保留现场。
+
+只核查某次请求的多余构建副本可用 `scripts/happy-release 8989 gc-copies --request "$REQ"`。复核计划后追加 `--apply "$PLAN"`，范围不含固定运行目录和覆盖配置。已验收的副本在验收时清理未成功可由周期维护补偿。旧 `.unpublished-<inode>` 至少保留 24 小时，须逐文件匹配同一请求后续发布的原始封存清单。保留标志、未完成切换、引用、锁忙或校验失败都会阻止回收。
+
 ```bash
 D=$(systemctl --user show happy-dev-8989.service --property=WorkingDirectory --value)
 OLD=$(basename "$(dirname "$(dirname "$D")")")

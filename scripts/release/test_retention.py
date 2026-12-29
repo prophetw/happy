@@ -183,6 +183,93 @@ class Rotation(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '标记保留'):
             r.collect(a, True)
 
+    def test_8989_promote_restore_and_interrupted_retry(self):
+        s.FIXED.mkdir()
+        a = self.make(1, '8989')
+        artifact = a.out/'artifact'
+        owner = s.identity(artifact)
+        fixed = s.FIXED/self.rev
+        receipt = r.receipt('8989', a.request)
+        with patch.object(p, 'probe', side_effect=RuntimeError('failed probe')):
+            with self.assertRaisesRegex(RuntimeError, 'failed probe'):
+                m.run(a)
+        self.assertEqual(s.identity(artifact), owner)
+        with patch.object(p, 'probe'), patch.object(p, '_activate', side_effect=BlockingIOError):
+            with self.assertRaises(BlockingIOError):
+                m.run(a)
+        self.assertFalse(fixed.exists())
+        artifact.rename(fixed)  # SIGKILL before writing the switch intent
+        a.action = 'check'
+        m.run(a)
+        pending = receipt.with_suffix('.pending')
+        pending.touch()
+        with self.assertRaisesRegex(ValueError, 'requires review'):
+            m.run(a)
+        pending.unlink()
+        a.action = 'publish'
+        self.idle.side_effect = ValueError('in use')
+        with self.assertRaisesRegex(ValueError, 'in use'):
+            m.run(a)
+        self.assertEqual(s.identity(fixed), owner)
+        self.idle.side_effect = None
+        with patch.object(p, 'probe'), patch.object(p, '_activate', side_effect=lambda *args: m.write(receipt, {})):
+            m.run(a)
+        self.assertEqual(s.identity(fixed), owner)
+        self.assertFalse(artifact.exists())
+
+    def test_8989_only_exact_retired_copies_and_expired_asides(self):
+        a = self.make(1, '8989')
+        rid = 'quick-8989-' + self.rev[:12]
+        out = a.out.rename(r.directory('8989', rid))
+        artifact = out/'artifact'
+        backup = shutil.copytree(artifact, out.parent/'staged')
+        backup.chmod(0o700)
+        backup = backup.rename(out.parent/(rid + '.unpublished-' + str(backup.stat().st_ino)))
+        receipt = r.receipt('8989', rid)
+        m.write(receipt, dict(seal=a.seal, drop=str(self.root/'retired.conf')))
+        m.write(out/'published.json', dict(target='8989', request=rid, receipt=m.sha(receipt),
+                 installed=[1, 2], sourceSHA=self.rev, seal=a.seal))
+        now = time.time()
+        later = now + s.DAY + 60
+        with patch.object(s, '_is_8989_live_dev', return_value=False), patch.object(s, '_live_8989_commit', return_value='2'*40):
+            self.assertFalse(r.redundant('8989', now, []))
+            proof = m.read(out/'proof.json')
+            proof['request'] = rid
+            m.write(out/'accepted.json', dict(published=m.sha(out/'published.json'), proof=proof))
+            pending = receipt.with_suffix('.pending')
+            other = pending.with_name('other.pending')
+            other.touch()
+            self.assertFalse(r.redundant('8989', later, []))
+            other.unlink()
+            self.assertEqual(set(r.redundant('8989', now, [])), {artifact})
+            self.assertEqual(set(r.redundant('8989', later, [])), {artifact, backup})
+            (backup/'unknown').touch()
+            self.assertNotIn(backup, r.redundant('8989', later+2, []))
+            (backup/'unknown').unlink()
+            (out/'.keep').touch()
+            self.assertFalse(r.redundant('8989', later+2, []))
+            (out/'.keep').unlink()
+            with patch.object(s, '_live_8989_commit', return_value=self.rev):
+                self.assertFalse(r.redundant('8989', later, []))
+            plan = lambda: r.redundant('8989', later+2, [])
+            self.idle.side_effect = ValueError('in use')
+            with self.assertRaisesRegex(ValueError, 'in use'):
+                s.collect(plan, automatic=True)
+            self.idle.side_effect = None
+            self.assertGreater(s.collect(plan, automatic=True), 0)
+            self.assertEqual(s.collect(plan, automatic=True), 0)
+            self.assertTrue(receipt.exists() and (out/'accepted.json').exists())
+
+    def test_8989_copy_plan_defers_to_active_publisher(self):
+        base = s.STATE.parent/'dot-quick-releases'
+        base.mkdir()
+        lock = base/'publish.lock'
+        lock.touch()
+        with s.locked([lock]), patch.object(r, 'redundant') as plan:
+            with self.assertRaises(BlockingIOError):
+                r.collect_8989_copies('sample-1', None)
+            plan.assert_not_called()
+
     def test_8989_switches(self):
         s.FIXED.mkdir()
         p.OVERLAYS.mkdir()
@@ -412,12 +499,14 @@ class Rotation(unittest.TestCase):
         (d / 'artifact/a.apk').write_bytes(b'1' * 2048)
         m.write(d / 'build-status.json', {'state': 'failed', 'failedAt': 100.0})
 
+        (s.STATE / 'windows/release.lock').touch()
         with patch.object(s, 'output', return_value=''), \
              patch.dict(os.environ, {'DOT_LOW_SPACE_WARN_GIB': '200', 'DOT_LOW_SPACE_CRIT_GIB': '100'}), \
              patch.object(s, 'free', return_value=80 * 1024**3), \
-             s.locked([s.DOWNLOADS / 'windows/.lock']):
+             s.locked([s.STATE / 'windows/release.lock']):
             res = r.maintain(apply=True, now=200_000.0)
         self.assertTrue(any(x['category'] == 'release:windows' and '锁' in x['reason'] for x in res['skipped']))
+        self.assertTrue(any(x['category'] == 'failed-builds' and x.get('target') == 'windows' for x in res['skipped']))
         self.assertFalse((d / 'artifact').exists())
         self.assertGreater(res['reclaimedByCategory']['failed-builds'], 0)
         self.assertEqual(res['lowSpace']['level'], 'critical')

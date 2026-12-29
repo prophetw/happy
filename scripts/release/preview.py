@@ -147,25 +147,64 @@ def open_lock(path):
     return f
 
 
+def interrupted_stage(out, meta, receipt):
+    """Only resume our original inode, before any switch intent was written."""
+    import storage as s
+    dest = BASE / meta['sourceSHA']
+    for path in (receipt, receipt.with_suffix('.pending'), out/'published.json', out/'accepted.json',
+                 out/'artifact', out/'.keep', dest/'.keep'):
+        require(not os.path.lexists(path), '8989 publication state requires review')
+    s.private(dest)
+    require(s.identity(dest) == meta['artifactIdentity'], 'Unrecognized staged directory')
+    require(not any(str(dest) in f.read_text() for f in OVERLAYS.glob('*.conf')),
+            '8989 staged directory still referenced')
+    s.idle([dest])
+    return dest
+
+
 def switch(args, meta, receipt, write, inventory):
+    import storage as s
     commit = meta['sourceSHA']
     undo = args.action == 'rollback'
     dest = BASE / commit
-    copied_dest = False
-    if not undo:
-        require(not receipt.exists(), 'Request already used')
-        require(not dest.exists() and not dest.is_symlink(), 'Fixed directory already exists, review before retry')
-        shutil.copytree(args.out / 'artifact', dest, symlinks=True)
-        copied_dest = True
-        try:
-            require(inventory(dest, True) == read(args.out / 'manifest.json'), 'Staged files changed')
-            probe(dest, commit)
-        except BaseException:
-            if copied_dest and dest.exists() and not dest.is_symlink():
-                shutil.rmtree(dest, ignore_errors=True)
-            raise
-    else:
+    if undo:
         require(inventory(dest, True) == read(args.out / 'manifest.json'), 'Installed directory changed')
+        return _activate(args, receipt, write, commit, dest, undo)
+    artifact = args.out / 'artifact'
+    managed = args.out == s.STATE / '8989' / 'builds' / args.request
+    pending = receipt.with_suffix('.pending')
+    require(not os.path.lexists(receipt) and not os.path.lexists(pending), 'Request already used')
+    BASE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    s.identity(BASE)
+    if managed and not os.path.lexists(artifact):
+        interrupted_stage(args.out, meta, receipt)
+    else:
+        require(not os.path.lexists(dest), 'Fixed directory already exists, review before retry')
+        if managed:
+            # prepare() already isolated every dependency from the mutable checkout.
+            s.private(artifact)
+            require(s.identity(artifact) == meta['artifactIdentity']
+                    and not os.path.lexists(args.out/'.keep'), '8989 candidate changed or protected')
+            artifact.rename(dest)
+        else:
+            shutil.copytree(artifact, dest, symlinks=True)
+    owner = s.identity(dest)
+    try:
+        require(inventory(dest, True) == read(args.out / 'manifest.json'), 'Staged files changed')
+        probe(dest, commit)
+        _activate(args, receipt, write, commit, dest, undo)
+    except BaseException:
+        # After a switch intent, leave the fixed tree intact for recovery.
+        if not os.path.lexists(pending) and not os.path.lexists(receipt) and s.identity(dest) == owner:
+            if managed:
+                require(not os.path.lexists(artifact), 'Candidate path reused')
+                dest.rename(artifact)
+            else:
+                shutil.rmtree(dest)
+        raise
+
+
+def _activate(args, receipt, write, commit, dest, undo):
     with ExitStack() as stack:
         for path in locks():
             fcntl.flock(stack.enter_context(open_lock(path)), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -238,7 +277,4 @@ def switch(args, meta, receipt, write, inventory):
                 ctl('restart', UNIT)
                 wait_port(8989)
             live(prev)
-            if not undo and copied_dest and dest != BASE / prev and dest.exists() and not dest.is_symlink():
-                if state().get('WorkingDirectory') != str(dest / 'packages/happy-app'):
-                    shutil.rmtree(dest, ignore_errors=True)
             raise

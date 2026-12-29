@@ -277,7 +277,7 @@ def main():
     p = argparse.ArgumentParser(description='Happy personal releases. See docs/release.md.')
     p.add_argument('target', choices=TARGETS + ('disk', 'e2e', 'containers', 'web-assets', 'maintain'))
     p.add_argument('action', nargs='?', default='plan',
-                   choices=['plan', 'apply', 'build', 'check', 'rehearse', 'remote', 'publish', 'rollback', 'live', 'accept', 'gc', 'finish'])
+                   choices=['plan', 'apply', 'build', 'check', 'rehearse', 'remote', 'publish', 'rollback', 'live', 'accept', 'gc', 'gc-copies', 'finish'])
     p.add_argument('--apply', metavar='PLAN_SHA256')
     for name in ['out', 'apk', 'windows', 'evidence']:
         p.add_argument('--' + name, type=lambda s: Path(os.path.abspath(s)))
@@ -316,6 +316,10 @@ def main():
         managed = retention.directory(target, args.request)
         if not args.out:
             args.out = managed
+    if args.action == 'gc-copies':
+        require(target == '8989' and args.request, '8989 gc-copies requires --request')
+        retention.collect_8989_copies(args.request, args.apply)
+        return
     if args.action == 'gc':
         if target == 'containers':
             st.containers(args.apply)
@@ -393,7 +397,14 @@ def run(args):
             require(source(args, publish=True) == commit, 'Source moved')
     managed = args.request and args.out == retention.directory(args.target, args.request)
     installed = None
-    if managed and args.action in ('live', 'rollback', 'accept', 'check') and not (args.out / 'artifact').exists():
+    if (managed and args.target == '8989' and args.action in ('check', 'publish')
+            and not os.path.lexists(args.out/'artifact') and not os.path.lexists(args.out/'published.json')):
+        import preview
+        require(sha(args.out/'release.json') == args.seal, 'Expected original seal')
+        candidate = read(args.out/'release.json')
+        require(candidate['sourceSHA'] == commit, '8989 source changed')
+        installed = preview.interrupted_stage(args.out, candidate, retention.receipt('8989', args.request))
+    elif managed and args.action in ('live', 'rollback', 'accept', 'check') and not (args.out / 'artifact').exists():
         pub = read(args.out / 'published.json')
         require(pub['request'] == args.request and pub['target'] == args.target and pub['seal'] == args.seal
                 and pub['sourceSHA'] == commit and sha(retention.receipt(args.target, args.request)) == pub['receipt'],
