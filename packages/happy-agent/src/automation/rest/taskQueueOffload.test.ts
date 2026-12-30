@@ -19,6 +19,36 @@ function createQueue(options: { hotTerminalLimit?: number; hotCancellationLimit?
     return { directory, queue, queueFile: join(directory, hash('queue') + '.json') };
 }
 
+it('shrinks a previous default ledger on changed writes only and preserves replay after restart', () => {
+    const { directory, queue: old, queueFile } = createQueue({ hotTerminalLimit: 128 });
+    const input = (i: number) => ({
+        requestID: `send-${i}`, sessionID: 'session', grantID: 'grant', workerID: 'worker',
+        authorization: 'auth', text: 'payload', resources: [{ key: 'machine', mode: 'shared' as const }],
+    });
+    for (let i = 0; i < 66; i++) old.enqueue(input(i));
+    old.transaction(state => {
+        for (const t of state.tasks) {
+            t.state = 'completed';
+            t.dispatched = true;
+            t.finishedAt = 123;
+        }
+    });
+    const queue = new TaskQueue(directory);
+    const inode = statSync(queueFile).ino;
+    queue.transaction(() => {});
+    expect(statSync(queueFile).ino).toBe(inode);
+    const active = queue.enqueue(input(66));
+    expect(queue.hotTasks()).toHaveLength(66);
+    expect(queue.hotTasks().some(t => t.requestID === 'send-0')).toBe(false);
+    queue.update(active.id, t => { t.cursor = 42; });
+    expect(queue.hotTasks()).toHaveLength(65);
+    const restarted = new TaskQueue(directory);
+    expect(restarted.taskById(active.id)?.cursor).toBe(42);
+    expect(restarted.enqueue(input(0))).toMatchObject({ state: 'completed', finishedAt: 123 });
+    expect(restarted.tasks()).toHaveLength(67);
+    expect(() => restarted.enqueue({ ...input(1), text: 'conflict' })).toThrow('REQUEST_ID_CONFLICT');
+});
+
 it('offloads settled terminal tasks and cancellations to encrypted cold storage while keeping hot queue bounded', () => {
     const f = createQueue({ hotTerminalLimit: 4, hotCancellationLimit: 2, hotPayloadTargetBytes: 64 * 1024 });
     const sessionID = 'session-long-lived';

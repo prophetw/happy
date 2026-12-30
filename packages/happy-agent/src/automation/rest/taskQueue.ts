@@ -77,7 +77,7 @@ export type QueuedSupplement = z.infer<typeof queuedSupplementSchema>;
 const legacyStateSchema = z.object({ version: z.literal(1), maxConcurrency: z.number().int().min(1).max(4), nextOrder: z.number().int().nonnegative(),
     schedulers: z.record(z.string(),z.object({lastSeen:z.number().nonnegative()}).strict()), workspaces: z.array(workspaceSchema).max(40001), tasks: z.array(taskSchema).max(1000), cancellations: z.array(cancellationSchema).max(5000) }).strict();
 const activeTaskLimit = 1000;
-const defaultHotTerminalLimit = 128;
+const defaultHotTerminalLimit = 64;
 const defaultHotCancellationLimit = 128;
 const defaultHotWorkspaceLimit = 128;
 const defaultHotPayloadTargetBytes = 2 * 1024 * 1024;
@@ -648,7 +648,11 @@ export class TaskQueue {
             .filter(t => !hardPinnedTask(t) && !pinnedSessionTaskIds.has(t.id))
             .sort((a, b) => a.order - b.order);
         const keepNonPinned = Math.max(0, keepTasks - pinnedSessionTaskIds.size);
-        const offloadTasks = nonPinnedEligible.slice(0, Math.max(0, nonPinnedEligible.length - keepNonPinned));
+        const excess = Math.max(0, nonPinnedEligible.length - keepNonPinned);
+        // Drain existing ledgers one settled task per real write. A bulk migration
+        // would fsync dozens of archive shards under the synchronous queue lock.
+        const gradual = !byteOverflow && this.access.hotTerminalLimit === undefined;
+        const offloadTasks = nonPinnedEligible.slice(0, gradual ? Math.min(1, excess) : excess);
         const offloadedTaskIds = new Set(offloadTasks.map(t => t.id));
         const remainingTasks = offloadTasks.length ? state.tasks.filter(t => !offloadedTaskIds.has(t.id)) : state.tasks;
 
