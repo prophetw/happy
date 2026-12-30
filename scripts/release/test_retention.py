@@ -930,6 +930,56 @@ class Rotation(unittest.TestCase):
             self.assertGreater(res['reclaimedByCategory']['8989-manifests'], 500_000)
             self.assertTrue(any(x['category'] == 'release:8989' and 'live-dev' in x['reason'] for x in res['skipped']))
 
+    def test_unpublished_8989_recent_count_cap_and_retention_commitments(self):
+        now = time.time()
+        shas = [f'{i}' * 40 for i in range(1, 5)]
+        builds = []
+        for idx, commit in enumerate(shas[:3]):
+            self.rev = commit
+            a = self.make(idx + 1, '8989')
+            ts = now - (3 - idx) * 600  # idx=0 oldest, idx=2 newest, all < 24h
+            s.record_build_status(a.out, state='built', target='8989', request=a.request,
+                                  finishedAt=ts, sourceSHA=commit, seal=a.seal)
+            os.utime(a.out / 'build-status.json', (ts, ts))
+            builds.append((a, commit))
+
+        with patch.object(s, '_live_8989_commit', return_value=shas[3]), \
+             patch.object(s, '_referenced_8989_commits', return_value=set()), \
+             patch.object(s, '_quick_release_lock_busy', return_value=False), \
+             patch.object(s, 'low_space_status', return_value={'level': 'ok', 'lowSpace': False}):
+            # Default keep=2 under normal space: oldest of 3 (<24h) is reclaimed; newest 2 retained!
+            jobs, _ = s.failed_builds(['8989'], now=now, quick_locked=True)
+            self.assertEqual(set(jobs), {builds[0][0].out / 'artifact'})
+            # Single-build re-check (only=bp) agrees 100% with full scan!
+            single, _ = s.failed_builds(['8989'], now=now, only=builds[0][0].out / 'artifact', quick_locked=True)
+            self.assertEqual(set(single), {builds[0][0].out / 'artifact'})
+            removed = s.collect(lambda: s.failed_builds(['8989'], now=now, only=builds[0][0].out / 'artifact', quick_locked=True)[0], automatic=True)
+            self.assertGreater(removed, 0)
+            self.assertFalse((builds[0][0].out / 'artifact').exists())
+            self.assertTrue((builds[1][0].out / 'artifact').exists())
+            self.assertTrue((builds[2][0].out / 'artifact').exists())
+            # With 2 remaining under normal space, both retain their 24h window.
+            self.assertEqual(s.failed_builds(['8989'], now=now, quick_locked=True)[0], {})
+
+        # Under critical low space (default keep=1): 2nd newest is reclaimed, newest 1 still keeps 24h window!
+        with patch.object(s, '_live_8989_commit', return_value=shas[3]), \
+             patch.object(s, '_referenced_8989_commits', return_value=set()), \
+             patch.object(s, '_quick_release_lock_busy', return_value=False), \
+             patch.object(s, 'low_space_status', return_value={'level': 'critical', 'lowSpace': True}):
+            # Live-referenced commit must NEVER be reclaimed by count cap.
+            with patch.object(s, '_referenced_8989_commits', return_value={builds[1][1]}):
+                self.assertEqual(s.failed_builds(['8989'], now=now, quick_locked=True)[0], {})
+            jobs_crit, _ = s.failed_builds(['8989'], now=now, quick_locked=True)
+            self.assertEqual(set(jobs_crit), {builds[1][0].out / 'artifact'})
+            removed2 = s.collect(lambda: s.failed_builds(['8989'], now=now, only=builds[1][0].out / 'artifact', quick_locked=True)[0], automatic=True)
+            self.assertGreater(removed2, 0)
+            self.assertFalse((builds[1][0].out / 'artifact').exists())
+            self.assertTrue((builds[2][0].out / 'artifact').exists())
+            # Repeat run is idempotent; newest 1 stays protected until 24h.
+            self.assertEqual(s.failed_builds(['8989'], now=now, quick_locked=True)[0], {})
+            # After 24h, newest 1 expires normally.
+            self.assertEqual(set(s.failed_builds(['8989'], now=now + 90000, quick_locked=True)[0]), {builds[2][0].out / 'artifact'})
+
 
 if __name__ == '__main__':
     unittest.main()

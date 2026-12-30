@@ -95,6 +95,24 @@ def failed_retention_seconds():
     return max(24.0, hours) * 3600.0
 
 
+def unpublished_8989_keep_count():
+    """Keep newest 1-2 unreferenced unpublished 8989 builds within the 24h window (1 under critical low space, 2 otherwise)."""
+    cfg = _read_lifecycle_config()
+    raw = (
+        os.environ.get('HAPPY_UNPUBLISHED_8989_KEEP')
+        or os.environ.get('DOT_UNPUBLISHED_8989_KEEP')
+        or cfg.get('unpublished8989Keep')
+    )
+    if raw is not None and raw != '':
+        try:
+            val = int(raw)
+            if 1 <= val <= 10:
+                return val
+        except (TypeError, ValueError):
+            pass
+    return 1 if low_space_status()['level'] == 'critical' else 2
+
+
 def replace_json(path, obj, mode=0o600):
     tmp = path.with_name(f'.{path.name}.{os.getpid()}.{time.time_ns()}.tmp')
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
@@ -554,6 +572,42 @@ def failed_builds(targets, now=None, record_interrupted=False, only=None, quick_
         if not builds.exists() or builds.is_symlink() or not builds.is_dir():
             continue
         identity(builds)
+        excess_8989_names = set()
+        if target == '8989':
+            # Rank all recent (<24h) unreferenced unpublished 8989 builds before applying `only`,
+            # so single-build re-verification inside collect() reaches the identical cap decision.
+            keep_8989 = unpublished_8989_keep_count()
+            ranked_8989 = []
+            for cand in sorted(builds.iterdir()):
+                if cand.is_symlink() or not cand.is_dir():
+                    continue
+                if os.path.lexists(cand / '.keep') or (cand / 'published.json').exists() or (cand / 'accepted.json').exists():
+                    continue
+                cand_art = cand / 'artifact'
+                cand_status = cand / 'build-status.json'
+                if not os.path.lexists(cand_art) or not cand_status.is_file() or cand_status.is_symlink():
+                    continue
+                try:
+                    import retention as policy
+                    if os.path.lexists(policy.receipt('8989', cand.name)) or list((STATE / '8989').glob(cand.name + '.*pending')):
+                        continue
+                    private(cand)
+                    identity(cand_status)
+                    crec = read(cand_status)
+                    cstate = crec.get('state')
+                    if cstate == 'built' and crec.get('target') == '8989' and crec.get('request') == cand.name and isinstance(crec.get('finishedAt'), (int, float)):
+                        ts = max(float(crec['finishedAt']), cand_status.stat().st_mtime)
+                        if now - ts < retention:
+                            ranked_8989.append((ts, cand.name))
+                    elif cstate == 'failed' and isinstance(crec.get('failedAt'), (int, float)):
+                        ts = float(crec['failedAt'])
+                        if now - ts < retention:
+                            ranked_8989.append((ts, cand.name))
+                except Exception:
+                    continue
+            if len(ranked_8989) > keep_8989:
+                ranked_8989.sort(reverse=True)
+                excess_8989_names = {name for _, name in ranked_8989[keep_8989:]}
         for d in sorted(builds.iterdir()):
             if d.is_symlink() or not d.is_dir():
                 continue
@@ -692,9 +746,23 @@ def failed_builds(targets, now=None, record_interrupted=False, only=None, quick_
             if state == 'built':
                 try:
                     import retention as policy
-                    require(rec.get('target') == target and rec.get('request') == d.name and
-                            now - max(rec['finishedAt'], status_file.stat().st_mtime) >= retention,
-                            '未发布构建保留期或记录不全')
+                    age_ok = (rec.get('target') == target and rec.get('request') == d.name and
+                              isinstance(rec.get('finishedAt'), (int, float)) and
+                              now - max(rec['finishedAt'], status_file.stat().st_mtime) >= retention)
+                    capped_8989 = (target == '8989' and d.name in excess_8989_names and
+                                   rec.get('target') == '8989' and rec.get('request') == d.name)
+                    require(age_ok or capped_8989, '未发布构建保留期或记录不全')
+                    if capped_8989:
+                        if not quick_locked and _quick_release_lock_busy():
+                            raise ValueError('dot-quick-release 运行中，保留候选')
+                        if live_8989 is None:
+                            live_8989 = _live_8989_commit()
+                        if refs_8989 is None:
+                            refs_8989 = _referenced_8989_commits()
+                        src_sha = rec.get('sourceSHA')
+                        require(isinstance(src_sha, str) and re.fullmatch(r'[a-f0-9]{40}', src_sha)
+                                and src_sha != live_8989 and src_sha not in refs_8989,
+                                '8989 构建提交仍被引用，保留候选')
                     request = TESTLOOP/d.name
                     if os.path.lexists(request):
                         private(request)
@@ -718,10 +786,23 @@ def failed_builds(targets, now=None, record_interrupted=False, only=None, quick_
             if not isinstance(failed_at, (int, float)):
                 skipped.append({'target': target, 'path': str(d), 'reason': '失败记录缺少 failedAt 时间戳'})
                 continue
-            if now - failed_at < retention:
+            capped_failed_8989 = target == '8989' and d.name in excess_8989_names
+            if now - failed_at < retention and not capped_failed_8989:
                 remain_h = round((retention - (now - failed_at)) / 3600.0, 2)
                 skipped.append({'target': target, 'path': str(d), 'reason': f'失败构建保留未满 24 小时（剩余约 {remain_h}h）'})
                 continue
+            if capped_failed_8989:
+                if not quick_locked and _quick_release_lock_busy():
+                    skipped.append({'target': target, 'path': str(d), 'reason': 'dot-quick-release 运行中，保留候选'})
+                    continue
+                if live_8989 is None:
+                    live_8989 = _live_8989_commit()
+                if refs_8989 is None:
+                    refs_8989 = _referenced_8989_commits()
+                src_sha = rec.get('sourceSHA')
+                if src_sha and (src_sha == live_8989 or src_sha in refs_8989):
+                    skipped.append({'target': target, 'path': str(d), 'reason': '8989 构建提交仍被引用，保留候选'})
+                    continue
             jobs[artifact] = (sha(status_file), target == '8989', target == '8989', target == '8989')
     return jobs, skipped
 
