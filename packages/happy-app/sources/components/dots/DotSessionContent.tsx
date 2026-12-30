@@ -467,8 +467,9 @@ export function DotSessionContent({ session, metadata, active, children, search,
     const muted = { color: colors.textSecondary, fontSize: 12, lineHeight: 21 };
     const heading = { color: colors.text, fontSize: 17, fontWeight: '600' as const };
     const button = { minHeight: 44, padding: 12, borderRadius: 10, backgroundColor: colors.surfaceHigh, justifyContent: 'center' as const };
+    const compactButton = { minHeight: 34, paddingVertical: 6, paddingHorizontal: 12, borderRadius: 8 };
     const action = (label: string, onPress: () => void, disabled = false, compact = false, accessibilityLabel = label) => <Pressable accessibilityRole="button" accessibilityLabel={accessibilityLabel} disabled={disabled}
-        onPress={onPress} style={[button, compact && { minHeight: 34, paddingVertical: 6, paddingHorizontal: 12, borderRadius: 8 }, { opacity: disabled ? 0.5 : 1 }]}><Text style={body}>{label}</Text></Pressable>;
+        onPress={onPress} style={[button, compact && compactButton, { opacity: disabled ? 0.5 : 1 }]}><Text style={body}>{label}</Text></Pressable>;
     // The selected tab owns the only filled chip, so the highlight can never be
     // mistaken for the page or another tab: weight and color move with it too.
     const tabButton = (label: string, selected: boolean, onPress: () => void, grow = false, disabled = false) => <Pressable key={label}
@@ -1288,7 +1289,13 @@ export function DotSessionContent({ session, metadata, active, children, search,
             <View testID="dot-conversation" style={{ flex: 1, display: wide || tab === 'chat' ? 'flex' : 'none', minWidth: 0 }}>
                 <DotRecoveryNotice key={session.id} workspaceId={metadata.workspaceId} dotId={metadata.dotId} sessionId={session.id} online={session.presence === 'online'} />
                 <ChatContentWidthContext.Provider value={contentWidth}>
-                    <DotInboxContext.Provider value={own && !retired ? { scope, revision: [inboxRevision, workView?.followTotal, workView?.historyTotal].join('/'), open: openInboxTask, actions: inboxActions,
+                    <DotInboxContext.Provider value={!retired && (own || !snapshot) ? { scope, pending: !own,
+                        retryWorkspace: !own && data.error ? data.refresh : undefined,
+                        // Match the compact actions' actual wrapping before the inbox state arrives.
+                        actionSpace: <>{['以此继续', '已处理'].map(label => <View key={label} aria-hidden style={compactButton}>
+                            <Text style={body}>{'\u3000'.repeat(label.length)}</Text>
+                        </View>)}</>,
+                        revision: [inboxRevision, workView?.followTotal, workView?.historyTotal].join('/'), open: openInboxTask, actions: inboxActions,
                         pin: (id, text, at) => void changeInbox(randomUUID(), { operation: 'pin', message: {
                             id, excerpt: text.trim().slice(0, 200), createdAt: new Date(at).toISOString() } }) } : null}>
                     <DotNoteSaveContext.Provider value={own && !retired && dotRecordScope ? saveMessageToNote : null}>

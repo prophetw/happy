@@ -36,14 +36,17 @@ export function OutputTile({ sessionId, image, grid }: { sessionId: string; imag
     </View>;
 }
 
-export function DotOutputImages({ sessionId, images, turn }: { sessionId?: string | null; images?: OutputImage[]; turn?: string | null }) {
+export function DotOutputImages({ sessionId, images, turn, pendingCount }: {
+    sessionId?: string | null; images?: OutputImage[]; turn?: string | null; pendingCount?: number;
+}) {
     const { theme: { colors } } = useUnistyles();
-    if (!sessionId || !images?.length) return null;
+    if (!pendingCount && (!sessionId || !images?.length)) return null;
+    const tiles = sessionId && images?.length ? images : Array.from({ length: pendingCount ?? 0 }, () => null);
     return <View style={{ gap: 10, flexDirection: 'row', flexWrap: 'wrap' }}>
-        {images.map(image => <View key={image.ref} style={{ width: images.length > 1 ? '47%' : '100%', maxWidth: 360, gap: 4 }}>
-            <OutputTile sessionId={sessionId} image={image} />
+        {tiles.map((image, index) => <View key={image?.ref ?? index} style={{ width: tiles.length > 1 ? '47%' : '100%', maxWidth: 360, gap: 4 }}>
+            {image && sessionId ? <OutputTile sessionId={sessionId} image={image} /> : <View style={{ width: '100%', aspectRatio: 1.5 }} />}
             <Text numberOfLines={1} style={{ color: colors.textSecondary, fontSize: 12 }}>
-                {turn && image.turnID !== turn ? '此前轮次 · ' : ''}{image.name}
+                {image && turn && image.turnID !== turn ? '此前轮次 · ' : ''}{image?.name ?? ' '}
             </Text>
         </View>)}
     </View>;
