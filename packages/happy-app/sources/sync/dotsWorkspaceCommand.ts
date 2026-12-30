@@ -338,6 +338,8 @@ export async function requestDotSupplement(sessionId: string, action: DotSupplem
 }
 
 export type InboxChange = { operation: 'pin'; message: { id: string; excerpt: string; createdAt: string } }
+    | { operation: 'clip'; source: import('./dotClip').ClipSource; text: string }
+    | { operation: 'undo-clip' }
     | { operation: 'dispose'; version: string; state: 'open' | 'handled' | 'parked' };
 export type DotWorkAction = { dotId: string; dotSessionId: string; taskId: string } & (
     { operation: 'dismiss'; releasedTask?: WorkspaceDiscardTask }

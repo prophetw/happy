@@ -1,4 +1,5 @@
 import { randomUUID } from 'expo-crypto';
+import { clipSource, type ClipSource } from './dotClip';
 import { z } from 'zod';
 import { apiSocket } from './apiSocket';
 import { dotsCommandRequest } from './dotsWorkspaceCommand';
@@ -9,7 +10,7 @@ const revision = z.number().int().positive();
 const identity = z.object({ workspaceId: id, dotId: id, requestId: id });
 const noteScope = z.enum(['dot', 'global']);
 export type NoteScope = z.infer<typeof noteScope>;
-const row = z.object({ id, scope: noteScope.optional(), title: z.string(), preview: z.string().optional(), updatedAt: z.string() });
+const row = z.object({ id, source: clipSource.optional(), scope: noteScope.optional(), title: z.string(), preview: z.string().optional(), updatedAt: z.string() });
 const list = identity.extend({ items: z.array(row), nextOffset: z.number().int().positive().nullable() });
 const plan = row.extend({ body: z.string(), revision });
 const detail = identity.extend({ item: plan });
@@ -18,7 +19,7 @@ export type DotPlanRow = z.infer<typeof row>;
 export type DotPlan = z.infer<typeof plan>;
 export type PlanList = z.infer<typeof list>;
 type Content = Pick<DotPlan, 'title' | 'body'>;
-export type PlanCommand = ({ operation: 'create'; scope?: NoteScope } & Content)
+export type PlanCommand = ({ operation: 'create'; source?: ClipSource; scope?: NoteScope } & Content)
     | { operation: 'update'; scope?: NoteScope; id: string; revision: number; changes: Partial<Content> }
     | { operation: 'delete'; id: string; revision: number };
 

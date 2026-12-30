@@ -25,6 +25,7 @@ import { OutputTokenSpeed } from './usage/OutputTokenSpeed';
 import { toolPreview, type PreviewState, isToolConfirmationCommand, confirmationEchoLabel } from './toolConfirmation';
 import { ToolPreview } from './ToolPreview';
 import { getHostedInputMessageStatus } from '@/sync/hostedInputStatus';
+import { DotClipBody, DotClipContext } from './dots/DotClipBody';
 import { MessageInbox } from './dots/DotInbox';
 import { DotNoteSaveContext } from './dots/DotNoteSaveContext';
 
@@ -235,6 +236,8 @@ function UserTextBlock(props: {
     backgroundColor: bubblePalette.background,
     borderColor: bubblePalette.border,
   };
+  const saveToNote = React.useContext(DotNoteSaveContext);
+  const clips = React.useContext(DotClipContext);
   const copyTargetStyle = isOtherParticipantMessage(props.message)
     ? styles.userCopyTargetOther
     : styles.userCopyTarget;
@@ -300,17 +303,17 @@ function UserTextBlock(props: {
     );
   }
 
-  const saveToNote = React.useContext(DotNoteSaveContext);
+  const Bubble = clips && props.message.serverId && Platform.OS === 'ios' ? View : LongPressCopyable;
 
   return (
     <UserMessageFrame pending={props.message.pending} queuedWhileBusy={props.message.meta?.queuedWhileBusy} createdAt={props.message.createdAt} sendError={props.message.sendError} hostedStatus={hostedStatus?.text} hostedAlert={hostedStatus?.alert} author={props.message.author}>
-      {/* Long-press copies the whole message through our own menu rather than the
-          OS selection callout. Rewind remains in session actions. */}
-      <LongPressCopyable style={copyTargetStyle} text={parsed.text}>
-        <View style={[styles.userMessageBubble, styles.userMessageBubbleSolid, bubbleStyle]}>
-          <MarkdownView externalCopyHandler markdown={parsed.text} onOptionPress={handleOptionPress} sessionId={props.sessionId} />
-        </View>
-      </LongPressCopyable>
+      <Bubble style={copyTargetStyle} text={parsed.text}>
+        <DotClipBody kind="user" sessionId={props.sessionId} id={props.message.serverId} at={props.message.createdAt} text={parsed.text}>
+          <View style={[styles.userMessageBubble, styles.userMessageBubbleSolid, bubbleStyle]}>
+            <MarkdownView externalCopyHandler markdown={parsed.text} onOptionPress={handleOptionPress} sessionId={props.sessionId} />
+          </View>
+        </DotClipBody>
+      </Bubble>
       <MessageInbox message={props.message} />
       {saveToNote && parsed.text.trim().length > 0 ? (
         <View style={{ alignSelf: 'flex-end', marginTop: 2 }}>
@@ -336,6 +339,7 @@ function AgentTextBlock(props: {
   const { theme } = useUnistyles();
   const saveToNote = React.useContext(DotNoteSaveContext);
 
+  const clips = React.useContext(DotClipContext);
   // Hide thinking messages
   if (props.message.isThinking) {
     return null;
@@ -350,7 +354,10 @@ function AgentTextBlock(props: {
     <View style={styles.agentMessageContainer}>
       {preview ? <ToolPreview key={props.sessionId + ':' + props.message.id} message={props.message}
         sessionId={props.sessionId} metadata={props.metadata} state={props.previewState} />
-        : <MarkdownView markdown={props.message.text} onOptionPress={handleOptionPress} sessionId={props.sessionId} />}
+        : <DotClipBody kind="dot" sessionId={props.sessionId} id={props.message.serverId} at={props.message.createdAt} text={props.message.text}>
+            <MarkdownView externalCopyHandler={!!clips && !!props.message.serverId && Platform.OS === 'ios'}
+              markdown={props.message.text} onOptionPress={handleOptionPress} sessionId={props.sessionId} />
+          </DotClipBody>}
       {!preview && <MessageInbox message={props.message} />}
       <View style={styles.agentFooterRow}>
         <MessageCopyButton text={preview ? (preview.detail ? preview.title + '\n' + preview.detail : preview.title) : props.message.text} />

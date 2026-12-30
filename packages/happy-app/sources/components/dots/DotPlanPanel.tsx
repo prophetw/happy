@@ -9,6 +9,7 @@ import { listDotPlans, noteDisplayTitle, readDotPlan, writeDotPlan, type DotPlan
 import { pendingNoteSave, sendNoteSave, type NoteSave } from '@/sync/dotPlanSave';
 import type { DotTodoScope } from '@/sync/dotTodos';
 import { DotDocumentInput } from './DotDocumentInput';
+import { clipLabels, quoteClip, type ClipSource } from '@/sync/dotClip';
 import { dotPanelColors } from './dotPanelColors';
 
 type Draft = {
@@ -37,11 +38,12 @@ function formatQuoteForChat(title: string, body: string, id?: string): string {
         : `【引用随记】${label}\n\n`;
 }
 
-export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onQuoteToChat }: {
+export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onSource, onQuoteToChat }: {
     scope: DotTodoScope;
     dotName: string;
     visible: boolean;
     refreshKey?: number;
+    onSource?: (source: ClipSource) => void;
     onQuoteToChat?: (text: string) => void;
 }) {
     const { theme } = useUnistyles();
@@ -170,7 +172,7 @@ export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onQuoteT
             pending.current = null;
             if (!mountedRef.current) return true;
             const updatedItem: DotPlan = {
-                id: saved.id, revision: saved.revision, scope: write.target,
+                id: saved.id, revision: saved.revision, scope: write.target, source: currentItem?.source,
                 title: write.title, body: write.body, updatedAt: new Date().toISOString(),
             };
             itemRef.current = updatedItem;
@@ -311,7 +313,7 @@ export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onQuoteT
         setBusy(true);
         try {
             const full = await readDotPlan(scope, source.id);
-            onQuoteToChat(formatQuoteForChat(full.title, full.body, full.id));
+            onQuoteToChat(full.source ? quoteClip(full.source, full.body) : formatQuoteForChat(full.title, full.body, full.id));
             setItem(undefined);
         } catch {
             setError('这条随记暂时无法引用，请刷新重试。');
@@ -420,6 +422,7 @@ export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onQuoteT
                             {note.scope === 'global' ? '全局' : '本 Dot'}
                         </Text> · {stamp(note.updatedAt)}
                     </Text>
+                    {note.source && onSource && button('查看原文', () => onSource(note.source!), '查看原文', false, true)}
                     {onQuoteToChat && button('引用到对话', () => void quoteNote(note), '引用随记到对话：' + headline, false, true)}
                 </View>
             </View>;
@@ -444,7 +447,7 @@ export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onQuoteT
                                         {onQuoteToChat && (draft.title.trim() || draft.body.trim()) && button('引用到对话', async () => {
                                             const ok = await persistDraft();
                                             if (ok && itemRef.current) {
-                                                onQuoteToChat(formatQuoteForChat(itemRef.current.title, itemRef.current.body, itemRef.current.id));
+                                                onQuoteToChat(itemRef.current.source ? quoteClip(itemRef.current.source, itemRef.current.body) : formatQuoteForChat(itemRef.current.title, itemRef.current.body, itemRef.current.id));
                                                 setDraft(undefined);
                                                 setItem(undefined);
                                             }
@@ -501,6 +504,8 @@ export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onQuoteT
                                     <Text selectable accessibilityRole="header" style={title}>{item.title}</Text>
                                 )}
                                 <Text style={[muted, { fontSize: 12 }]}>{stamp(item.updatedAt)} 更新 · 仅记录，不自动派活</Text>
+                                {item.source && onSource && button(clipLabels[item.source.kind] + ' · ' + stamp(item.source.at) + ' · 查看原文',
+                                    () => { setItem(undefined); onSource(item.source!); }, '查看原文')}
                                 <MarkdownView markdown={item.body || item.title} />
                             </ScrollView>}
                         </View>

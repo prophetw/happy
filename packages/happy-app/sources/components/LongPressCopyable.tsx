@@ -37,6 +37,7 @@ const SCREEN_MARGIN = 12;
  */
 export function LongPressCopyable(props: {
     children: React.ReactNode;
+    onSelect?: () => void;
     style?: StyleProp<ViewStyle>;
     text: string;
 }) {
@@ -44,6 +45,7 @@ export function LongPressCopyable(props: {
     const [anchor, setAnchor] = React.useState<AnchorRect | null>(null);
 
     const openMenu = React.useCallback(() => {
+        if (props.onSelect) return props.onSelect();
         const node = containerRef.current;
         if (!node) {
             return;
@@ -52,7 +54,7 @@ export function LongPressCopyable(props: {
             setAnchor({ x, y, width, height });
             hapticsLight();
         });
-    }, []);
+    }, [props.onSelect]);
 
     const closeMenu = React.useCallback(() => setAnchor(null), []);
 

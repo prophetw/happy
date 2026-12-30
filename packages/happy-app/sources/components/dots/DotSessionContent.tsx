@@ -52,7 +52,12 @@ import { DotMemoryToolHint } from './DotMemoryToolHint';
 import { DotRecoveryNotice } from './DotRecoveryNotice';
 import { ToolCallRendererContext, type ToolCallRenderer } from '@/components/tools/ToolCallRendererContext';
 import { dotMemoryHint, type DotMemoryTarget } from '@/utils/dotMemoryTool';
-import { writeDotPlan } from '@/sync/dotPlans';
+import { DotClipBody, DotClipContext } from './DotClipBody';
+import { DotClipMenu } from './DotClipMenu';
+import { clipLabels, quoteClip, type ClipAction, type ClipSource } from '@/sync/dotClip';
+import { readDotsWorkspace } from '@/sync/dotsWorkspaceRead';
+import * as Clipboard from 'expo-clipboard';
+import { writeDotPlan, noteDisplayTitle } from '@/sync/dotPlans';
 import { extractChatDotFiles, listDotFiles, registerDotFile, type DotDeliveryFile, type DotFileEntry } from '@/sync/dotFiles';
 import { formatAttachmentSize } from '@/utils/dotFile';
 
@@ -65,7 +70,7 @@ const finishedWork = new Set(['completed', 'succeeded', 'failed', 'canceled', 'c
 const workNeedingAttention = new Set(['blocked', 'paused', 'awaiting_user', 'awaiting_approval']);
 const workInProgress = new Set(['preparing', 'creating', 'running', 'executing', 'reviewing', 'repairing', 'canceling']);
 type MemoryDraft = { binding: object; action: 'remember' | 'forget'; scope: 'dot' | 'user'; key: string; text: string;
-    kind: 'fact' | 'preference' | 'commitment'; json: boolean; expiresAt: string | null; existing: boolean; revision: number; savedText?: string };
+    kind: 'fact' | 'preference' | 'commitment'; json: boolean; expiresAt: string | null; existing: boolean; revision: number; clip?: boolean; savedText?: string };
 type MemoryTarget = DotMemoryTarget & { nonce: number };
 const memoryDraftKey = (draft: Pick<MemoryDraft, 'scope' | 'key'>) => JSON.stringify([draft.scope, draft.key.trim().normalize('NFC')]);
 
@@ -176,6 +181,8 @@ export function DotSessionContent({ session, metadata, active, children, search,
     memoryCurrent.current = { binding: memoryBinding, active };
     const memoryAttempt = React.useRef<{ binding: object; request: DotMemoryEditRequest; running: boolean; uncertain: boolean } | null>(null);
     const memoryConflictDrafts = React.useRef(new Map<string, MemoryDraft>());
+    const [undo, setUndo] = React.useState<{ notice: string; run: () => Promise<unknown> }>();
+    const clipBusy = React.useRef(false);
     const [notice, setNotice] = React.useState<string | null>(null);
     const [clearConfirming, setClearConfirming] = React.useState(false);
     const [composeRequest, setComposeRequest] = React.useState<{ id: string; text: string } | null>(null);
@@ -361,6 +368,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
     React.useEffect(() => {
         memoryAttempt.current = null; setMemoryEdit(null); setMemoryOpen(false); setMemoryBusy(false); setMemoryUnknown(false); setMemoryError(null);
         memoryConflictDrafts.current.clear();
+        setUndo(undefined);
         setReference(undefined); setNotice(null); setDiagnosticMode(null); setMemoryTarget(null);
         setSearchTask(undefined); setTaskId(null); setShowTools(false); setShowHistory(false); setWorkFilter(''); setShowDeliveries(false); setFollowExpanded(false); setMenuId(undefined);
         setShowTaskDetails(false); setManagingConnections(false);
@@ -378,7 +386,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
     const beginMemoryEdit = (draft: Omit<MemoryDraft, 'binding'>) => {
         if (!memoryIsCurrent()) { setNotice('工作台数据还没就绪，稍后再处理这条记忆。'); return; }
         if (memoryAttempt.current?.binding === memoryBinding) { setMemoryOpen(true); return; }
-        const conflict = draft.action === 'remember' ? memoryConflictDrafts.current.get(memoryDraftKey(draft)) : undefined;
+        const conflict = draft.action === 'remember' && !draft.clip ? memoryConflictDrafts.current.get(memoryDraftKey(draft)) : undefined;
         setMemoryEdit({ ...draft, binding: memoryBinding, ...(conflict ? { text: conflict.text, json: conflict.json,
             expiresAt: conflict.expiresAt, savedText: draft.text } : {}) });
         setMemoryOpen(true); setMemoryError(null); setMemoryUnknown(false); setNotice(null);
@@ -662,10 +670,36 @@ export function DotSessionContent({ session, metadata, active, children, search,
             if (!chatExtra.length) setFilePickerError('暂时无法读取当前 Dot 文件，请稍后重试。');
         }).finally(() => setFilePickerLoading(false));
     }, [dotRecordScope, own, retired, session.id]);
+    const openSource = async (source: ClipSource) => {
+        if (source.sessionId !== session.id) {
+            await sync.ensureSessionReady(source.sessionId).catch(() => undefined);
+            if (!memoryIsCurrent()) return;
+            if (!storage.getState().sessions[source.sessionId]) {
+                setNotice('原会话暂时不可用，已保留摘录。');
+                return;
+            }
+        }
+        if (source.kind === 'report') {
+            if (source.sessionId !== session.id) {
+                router.push({ pathname: '/session/[id]', params: { id: source.sessionId, dotTaskId: source.id } });
+            } else {
+                setSearchTask({ id: source.id, title: '任务原报告' });
+                openInboxTask(source.id);
+            }
+            return;
+        }
+        const found = await sync.ensureSessionMessage(source.sessionId, source.id).catch(() => false);
+        if (!memoryIsCurrent()) return;
+        if (!found) {
+            setNotice('原消息缺失或暂时不可用，已保留摘录。');
+            return;
+        }
+        router.push({ pathname: '/session/[id]/message/[messageId]', params: { id: source.sessionId, messageId: source.id } });
+    };
     const notePanel = own && !retired && isAuthenticated && credentials?.token && dotRecordScope
         ? <DotPlanPanel key={JSON.stringify([server, dotRecordScope.encryption.anonID, metadata.workspaceSessionId, metadata.dotId, session.id])}
             scope={dotRecordScope} dotName={ownedDot!.name} visible={active && (!wide || expanded) && !toolOpen} refreshKey={noteRefreshKey}
-            onQuoteToChat={text => { toConversation(text); if (wide) setExpanded(false); }} />
+            onSource={source => void openSource(source)} onQuoteToChat={text => { toConversation(text); if (wide) setExpanded(false); }} />
         : <Text style={muted}>{data.ready ? '当前会话无法查看此 Dot 的随记。' : '正在读取随记…'}</Text>;
     const filesPanel = own && !retired && isAuthenticated && credentials?.token && dotRecordScope
         ? <DotFilesPanel key={JSON.stringify([server, dotRecordScope.encryption.anonID, metadata.workspaceSessionId, metadata.dotId, session.id])}
@@ -934,8 +968,78 @@ export function DotSessionContent({ session, metadata, active, children, search,
             }
         }
     };
+    const quoteSelection = (source: ClipSource, text: string) => {
+        setReference(undefined);
+        returnToDot?.();
+        toConversation(quoteClip(source, text));
+        setNotice('已引用选文，请补充你的要求后发送。');
+    };
+    const runClipWrite = async (write: () => Promise<void>) => {
+        if (clipBusy.current || !memoryIsCurrent()) return;
+        clipBusy.current = true;
+        try { await write(); }
+        catch { if (memoryIsCurrent()) setNotice('未能确认片段操作，请刷新核对。'); }
+        finally { clipBusy.current = false; }
+    };
+    const clipAction: ClipAction = (label, source, text) => {
+        if (label === '复制') {
+            void Clipboard.setStringAsync(text).then(ok => { if (!ok) setNotice('复制失败，请使用系统复制。'); }).catch(() => setNotice('复制失败，请使用系统复制。'));
+            return;
+        }
+        if (!dotRecordScope || !memoryIsCurrent() || source.sessionId !== session.id) {
+            setNotice('工作台尚未就绪，请稍后重试。');
+            return;
+        }
+        if (label === '引用回复') return quoteSelection(source, text);
+        if (taskId) closeWorkTask();
+        const title = noteDisplayTitle('', text);
+        if (label === '存记忆') {
+            beginMemoryEdit({ action: 'remember', scope: 'dot', key: title, revision: 0, text,
+                kind: 'fact', clip: true, json: false, expiresAt: null, existing: false });
+            return;
+        }
+        if (text.length > 40000) { setNotice('选文超过 40000 字符，请缩短后再保存。'); return; }
+        void runClipWrite(async () => {
+            const id = randomUUID();
+            if (label === '存随记') {
+                const saved = await writeDotPlan(dotRecordScope, id, { operation: 'create', title, body: text, source });
+                if (!memoryIsCurrent()) return;
+                setNoteRefreshKey(v => v + 1);
+                const notice = '选文已存入随记';
+                setNotice(notice);
+                setUndo({ notice, run: () => writeDotPlan(dotRecordScope, randomUUID(), {
+                    operation: 'delete', id: saved.id, revision: saved.revision }) });
+            } else {
+                const target = { operation: 'inbox' as const, taskId: id, dotId: metadata.dotId, dotSessionId: session.id };
+                await data.actOnWork({ ...target, change: { operation: 'clip', source, text } });
+                if (!memoryIsCurrent()) return;
+                selectTab('work');
+                if (wide) setExpanded(true);
+                if (workView?.history || workView?.filter) setWorkView({});
+                const notice = '选文已加入待继续';
+                setNotice(notice);
+                setUndo({ notice, run: () => data.actOnWork({ ...target, change: { operation: 'undo-clip' } }) });
+            }
+        });
+    };
+    const continueClip = async (task: InboxWork, source: ClipSource) => {
+        if (clipBusy.current) return;
+        clipBusy.current = true;
+        try {
+            const snapshot = await readDotsWorkspace(metadata.workspaceSessionId, { schemaVersion: 1, action: 'inspect',
+                workspaceId: metadata.workspaceId, requestId: randomUUID(), dotId: metadata.dotId, workView: { taskId: task.id } });
+            const inbox = snapshot.workbench?.detail?.selectedTask?.inbox;
+            if (!inbox?.clipText || inbox.version !== task.inbox?.version) throw Error('clip_changed');
+            const found = source.kind === 'report' || await sync.ensureSessionMessage(source.sessionId, source.id).catch(() => false);
+            if (!memoryIsCurrent()) return;
+            quoteSelection(source, inbox.clipText);
+            if (!found) setNotice('原消息缺失或暂时不可用，已引用保存的摘录。');
+        } catch { if (memoryIsCurrent()) setNotice('片段已变化或暂时不可用，请刷新核对。'); }
+        finally { clipBusy.current = false; }
+    };
     const continueWork = (task: InboxWork) => {
         if (!task.inbox) return;
+        if (task.inbox.message?.source) return void continueClip(task, task.inbox.message.source);
         closeWorkTask(); returnToDot?.(); selectTab('chat');
         setReference({ id: task.id, version: task.inbox.version, label: workReferenceLabel(task.title, task.projectID) });
     };
@@ -955,6 +1059,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
     };
     const openOriginal = (task: Work) => {
         setMenuId(undefined);
+        if (task.inbox?.message?.source) return void openSource(task.inbox.message.source);
         if (task.inbox?.message) {
             router.push({ pathname: '/session/[id]/message/[messageId]', params: { id: session.id, messageId: task.inbox.message.id } });
         } else if (workView) openInboxTask(task.id);
@@ -1015,7 +1120,10 @@ export function DotSessionContent({ session, metadata, active, children, search,
         const project = workLabel(task.projectID ?? '');
         const timestamp = formatWorkItemTimestamp({ createdAt: task.createdAt, updatedAt: task.inbox?.at ?? task.updatedAt });
         const queued = task.status === 'queued' || task.status === 'waiting-resource';
-        const status = needsDelivery(task) ? '交付需处理' : task.inbox?.message ? '聊天摘录' : task.inbox ? ''
+        const source = task.inbox?.message?.source;
+        const excerpt = source && task.inbox?.message?.excerpt;
+        const snippet = excerpt && (excerpt.startsWith(label) ? excerpt.slice(label.length).trim() : excerpt);
+        const status = source ? clipLabels[source.kind] : needsDelivery(task) ? '交付需处理' : task.inbox?.message ? '聊天摘录' : task.inbox ? ''
             : cancelInFlight(task) ? '取消中' : queued ? task.status === 'queued' ? '排队中' : '排队中 · 等待资源' : testloopWorkStatus(task);
         const reason = task.queueReason || task.reason;
         const explanation = reason && testloopWorkQueueReason(reason);
@@ -1031,6 +1139,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
                 accessibilityHint={[follow && task.resultPreview, status, timestamp, detailLabel].filter(Boolean).join('，')}
                 onPress={() => openOriginal(task)} style={{ minHeight: 44, paddingTop: 12, gap: 5, justifyContent: 'center' }}>
                 <Text numberOfLines={follow ? 2 : undefined} style={{ color: colors.text, fontSize: 15, lineHeight: 22, fontWeight: foreground ? '500' : '400' }}>{label}</Text>
+                {!!snippet && <Text numberOfLines={2} style={muted}>{snippet}</Text>}
                 {follow && !!task.resultPreview && <Text numberOfLines={1} style={muted}>{task.resultPreview}</Text>}
                 {legacyDetail && <Text style={muted}>{detailLabel}</Text>}
                 {!follow && <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', columnGap: 7 }}>
@@ -1265,7 +1374,9 @@ export function DotSessionContent({ session, metadata, active, children, search,
         setExpanded(!columnVisible);
     };
     const searching = search && !retired && memoryBindingIsCurrent();
-    return <View onLayout={event => setWidth(event.nativeEvent.layout.width)} style={{ flex: 1, minHeight: 0, paddingTop: topInset }}>
+    return <DotClipContext.Provider value={active && own && !retired ? clipAction : null}>
+        {active && own && !retired && <DotClipMenu sessionId={session.id} act={clipAction} />}
+        <View onLayout={event => setWidth(event.nativeEvent.layout.width)} style={{ flex: 1, minHeight: 0, paddingTop: topInset }}>
         {searching && <DotSearch sessionId={session.id} metadata={metadata}
             active={active} isCurrent={() => memoryBindingIsCurrent() && memoryCurrent.current.active}
             onClose={search.close} onTask={task => {
@@ -1282,8 +1393,13 @@ export function DotSessionContent({ session, metadata, active, children, search,
             {(['chat', ...sideTabs] as Tab[]).map(item => tabButton(tabLabels[item], tab === item, () => selectTab(item), true))}
             {compactPanel && more}
         </View>}
-        {(data.notice || notice) && <View style={{ marginHorizontal: 14, marginVertical: 4, paddingVertical: 6, paddingHorizontal: 10, borderRadius: 8, backgroundColor: colors.surfaceHigh }}>
+        {(data.notice || notice) && <View style={{ marginHorizontal: 14, marginVertical: 4, flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 12, paddingVertical: 6, paddingHorizontal: 10, borderRadius: 8, backgroundColor: colors.surfaceHigh }}>
             <Text accessibilityLiveRegion="polite" style={[muted, { color: colors.textSecondary }]}>{notice || data.notice}</Text>
+            {undo && undo.notice === notice && action('撤销', () => void runClipWrite(async () => {
+                await undo.run();
+                if (!memoryIsCurrent()) return;
+                setUndo(undefined); setNoteRefreshKey(n => n + 1); setNotice('已撤销保存。');
+            }), false, true)}
         </View>}
         <View style={{ flex: 1, minHeight: 0, flexDirection: 'row' }}>
             <View testID="dot-conversation" style={{ flex: 1, display: wide || tab === 'chat' ? 'flex' : 'none', minWidth: 0 }}>
@@ -1549,8 +1665,9 @@ export function DotSessionContent({ session, metadata, active, children, search,
                 ? active && !collectingWorkResult(selectedTask) && (selectedTask.executionSessionId || selectedTask.result) && <DotWorkReport key={selectedTask.id}
                     workspaceSessionId={metadata.workspaceSessionId} workspaceId={metadata.workspaceId} dotId={metadata.dotId}
                     dotSessionId={session.id} taskId={selectedTask.id} finished={finishedWork.has(selectedTask.status)}
-                    scope={memoryBinding} heading={heading} muted={muted} onOpenFilePreview={openTaskRoute} />
-                : selectedTask.result && <><Text style={heading}>实际回报{selectedTask.resultTruncated ? '（已截断）' : ''}</Text><Text selectable style={body}>{selectedTask.result}</Text></>}
+                    at={selectedTask.finishedAt ?? selectedTask.createdAt} scope={memoryBinding} heading={heading} muted={muted} onOpenFilePreview={openTaskRoute} />
+                : selectedTask.result && <><Text style={heading}>实际回报{selectedTask.resultTruncated ? '（已截断）' : ''}</Text><DotClipBody kind="report" sessionId={session.id} id={selectedTask.id} at={Date.parse(selectedTask.createdAt ?? '')} text={selectedTask.result}>
+                    <Text selectable={Platform.OS !== 'ios'} style={body}>{selectedTask.result}</Text></DotClipBody></>}
             {selectedTask.executionSessionId && action('查看执行会话', () => void openExecution(selectedTask.executionSessionId!, {
                 dotTaskId: selectedTask.id,
                 dotSendRequestId: selectedTask.sendRequestID,
@@ -1578,6 +1695,10 @@ export function DotSessionContent({ session, metadata, active, children, search,
             }
             if (!memoryAttempt.current) setMemoryEdit(null);
         }, <>
+            {memoryEdit.clip && <View style={{ flexDirection: 'row', gap: 8 }}>
+                {(['dot', 'user'] as const).map(scope => tabButton(scope === 'dot' ? '本 Dot' : '全局', memoryEdit.scope === scope,
+                    () => setMemoryEdit(prev => prev && ({ ...prev, scope })), true, memoryBusy || memoryUnknown))}
+            </View>}
             <Text style={muted}>范围：{memoryEdit.scope === 'user' ? '用户级 · 所有Dot共享' : 'Dot级 · 当前Dot私有'}</Text>
             {memoryEdit.action === 'forget' ? <Text style={body}>确认忘记「{memoryEdit.key}」？此操作只影响以上范围的这条记忆。</Text> : <>
             {memoryEdit.savedText !== undefined && <>
@@ -1585,6 +1706,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
                 <Text style={muted}>当前已保存内容（第 {memoryEdit.revision} 版）</Text><Text selectable style={body}>{memoryEdit.savedText}</Text>
             </>}
             <Text style={muted}>名称</Text><TextInput accessibilityLabel="记忆名称" value={memoryEdit.key} editable={!memoryEdit.existing && !memoryBusy && !memoryUnknown} onChangeText={key => setMemoryEdit(previous => previous && ({ ...previous, key }))} maxLength={200} style={{ color: colors.text, borderWidth: 1, borderColor: colors.divider, padding: 12, borderRadius: 10 }} />
+            {!memoryEdit.clip && <>
             <Text style={muted}>类型{memoryEdit.existing ? '（创建后固定）' : ''}</Text>
             <View style={{ flexDirection: 'row', gap: 8, flexWrap: 'wrap' }}>
                 {(['fact', 'preference', 'commitment'] as const).map(item => <Pressable key={item} accessibilityRole="button"
@@ -1595,12 +1717,15 @@ export function DotSessionContent({ session, metadata, active, children, search,
                         backgroundColor: memoryEdit.kind === item ? colors.surfaceHigh : 'transparent', opacity: memoryEdit.existing ? 0.6 : 1 }}>
                     <Text style={{ color: colors.text, fontSize: 13 }}>{kindLabel(item)}</Text></Pressable>)}
             </View>
+            </>}
             <Text style={muted}>{memoryEdit.savedText !== undefined ? '待保存草稿' : memoryEdit.json ? 'JSON 内容' : '内容'}</Text><TextInput accessibilityLabel="记忆内容" value={memoryEdit.text} editable={!memoryBusy && !memoryUnknown} maxLength={4096} onChangeText={text => setMemoryEdit(previous => previous && ({ ...previous, text }))} multiline style={{ color: colors.text, borderWidth: 1, borderColor: colors.divider, minHeight: 120, padding: 12, borderRadius: 10, textAlignVertical: 'top' }} />
+            {memoryEdit.clip ? (dotMemoryValueBytes(memoryEdit.text) > DOT_MEMORY_VALUE_MAX_BYTES && <Text style={muted}>选文超过记忆容量，请精简至 4096 字节内再保存。</Text>) : <>
             <Text style={muted}>有效期（ISO 时间，留空表示不设到期）</Text><TextInput accessibilityLabel="记忆有效期" value={memoryEdit.expiresAt ?? ''} editable={!memoryBusy && !memoryUnknown} onChangeText={expiresAt => setMemoryEdit(previous => previous && ({ ...previous, expiresAt: expiresAt || null }))} style={{ color: colors.text, borderWidth: 1, borderColor: colors.divider, padding: 12, borderRadius: 10 }} />
+            </>}
             </>}
             {memoryError && <Text accessibilityRole="alert" style={body}>{memoryError}</Text>}
             {memoryBusy && <ActivityIndicator />}
             {action(memoryUnknown ? '重试上次记忆操作' : memoryEdit.action === 'forget' ? '确认忘记' : '保存记忆', () => void saveMemory(), memoryBusy)}
-        </>)}
-    </View>;
+        </>, undefined, memoryEdit.clip)}
+    </View></DotClipContext.Provider>;
 }

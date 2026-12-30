@@ -1,3 +1,5 @@
+vi.mock('./dots/DotOutputImages', () => ({ DotOutputImages: () => null }));
+vi.mock('react-native-safe-area-context', () => ({ SafeAreaView: 'SafeAreaView', SafeAreaProvider: 'SafeAreaProvider' }));
 import * as React from 'react';
 // @ts-expect-error react-test-renderer has no declarations in this workspace.
 import { act, create } from 'react-test-renderer';
@@ -10,7 +12,7 @@ vi.mock('react-native', async () => {
     const ReactModule = await import('react');
     const host = (name: string) => (props: any) => ReactModule.createElement(name, props, props.children);
     return {
-        View: host('View'), Text: host('Text'), Pressable: host('Pressable'),
+        Modal: host('Modal'), TextInput: host('TextInput'), View: host('View'), Text: host('Text'), Pressable: host('Pressable'),
         Platform: { OS: 'ios', select: (values: any) => values.ios ?? values.default },
     };
 });
@@ -47,6 +49,7 @@ vi.mock('./LongPressCopyable', async () => {
 
 const verify = vi.hoisted(() => vi.fn());
 vi.mock('@/sync/apiSocket', () => ({ apiSocket: { sessionRPC: verify } }));
+import { DotClipContext } from './dots/DotClipBody';
 import { MessageView } from './MessageView';
 import { ToolCallRendererContext } from './tools/ToolCallRendererContext';
 import { sync } from '@/sync/sync';
@@ -83,6 +86,28 @@ afterEach(() => {
     vi.useRealTimers();
     vi.mocked(sync.sendMessage).mockReset();
     vi.mocked(sync.sendMessage).mockResolvedValue(true);
+});
+
+it('hands off one iOS selection after dismissal and never sends it', () => {
+    const handle = vi.fn();
+    let renderer!: ReturnType<typeof create>;
+    const message = { ...base, text: '前文\n摘录🙂\n第二行\n后文', serverId: 'persisted' };
+    act(() => {
+        renderer = create(React.createElement(DotClipContext.Provider, { value: handle },
+            React.createElement(MessageView, { sessionId: 'session', message, metadata: null })));
+    });
+    renderers.push(renderer);
+    act(() => renderer.root.findByType('LongPressCopyable').props.onSelect());
+    const input = renderer.root.findByType('TextInput');
+    act(() => input.props.onSelectionChange({ nativeEvent: { selection: { start: 3, end: message.text.lastIndexOf('\n') } } }));
+    const save = renderer.root.findAllByType('Pressable').find((p: any) => p.findAllByType('Text')
+        .some((label: any) => label.props.children === '加入待继续'));
+    act(() => { save.props.onPress(); save.props.onPress(); });
+    expect(handle).not.toHaveBeenCalled();
+    act(() => renderer.root.findByType('Modal').props.onDismiss());
+    expect(handle).toHaveBeenCalledTimes(1);
+    expect(handle).toHaveBeenCalledWith('加入待继续', expect.objectContaining({ kind: 'user', id: 'persisted' }), '摘录🙂\n第二行');
+    expect(sync.sendMessage).not.toHaveBeenCalled();
 });
 
 describe('user message frame', () => {

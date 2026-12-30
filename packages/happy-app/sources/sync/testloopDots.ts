@@ -1,3 +1,4 @@
+import { clipSource } from './dotClip';
 import { z } from 'zod';
 import { dispatchGuidance, dispatchRefusals } from '../utils/dotDispatchTool';
 import { dispatchModelOptionSchema, codeBuddyModelEfforts, defaultCodeBuddyEffort, resolveUniqueModelKey, workspaceCreationScopeSchema, workspaceCardTargetSchema, workspaceCloseoutChoice, workspaceDeliveryReceiptSchema, workspaceReleaseKindSchema } from '@slopus/happy-wire';
@@ -320,7 +321,7 @@ export const dotSupplementReceipt = z.object({
 });
 export const workInbox = z.object({
     version: uuid, state: z.enum(['open', 'handled', 'parked', 'linked']), at: z.string(),
-    nextId: uuid.optional(), message: z.object({ id: z.string(), excerpt: z.string(), createdAt: z.string() }).optional(),
+    nextId: uuid.optional(), clipText: z.string().optional(), message: z.object({ source: clipSource.optional(), id: z.string(), excerpt: z.string(), createdAt: z.string() }).optional(),
 });
 export const outputImage = z.object({
     ref: z.string().regex(/^sessions\/[\w.-]{1,128}\/attachments\/[\da-f-]{36}\.enc$/),

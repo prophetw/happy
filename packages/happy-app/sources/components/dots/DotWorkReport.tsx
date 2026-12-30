@@ -1,5 +1,6 @@
 import * as React from 'react';
-import { Pressable, Text, View, type TextStyle } from 'react-native';
+import { DotClipBody } from './DotClipBody';
+import { Platform, Pressable, Text, View, type TextStyle } from 'react-native';
 import { randomUUID } from 'expo-crypto';
 import type { Href } from 'expo-router';
 import { MarkdownView } from '@/components/markdown/MarkdownView';
@@ -15,8 +16,8 @@ function safeSliceUtf16(text: string, maxChars: number): string {
     return text.slice(0, end);
 }
 
-export function DotWorkReport({ workspaceSessionId, workspaceId, dotId, dotSessionId, taskId, finished, scope, heading, muted, onOpenFilePreview }:
-    DotWorkReportRequest & { workspaceSessionId: string; finished: boolean; scope: object; heading: TextStyle; muted: TextStyle; onOpenFilePreview: (href: Href) => void }) {
+export function DotWorkReport({ workspaceSessionId, workspaceId, dotId, dotSessionId, taskId, finished, at, scope, heading, muted, onOpenFilePreview }:
+    DotWorkReportRequest & { workspaceSessionId: string; finished: boolean; at?: string; scope: object; heading: TextStyle; muted: TextStyle; onOpenFilePreview: (href: Href) => void }) {
     const [loaded, setLoaded] = React.useState<{ scope: object; report: DotWorkReportData }>();
     const [loadingMore, setLoadingMore] = React.useState(false);
     const [loadMoreError, setLoadMoreError] = React.useState(false);
@@ -88,8 +89,11 @@ export function DotWorkReport({ workspaceSessionId, workspaceId, dotId, dotSessi
         {message && <Text accessibilityLiveRegion="polite" style={muted}>{message}</Text>}
         {report?.status === 'ready' && <>
             {report.truncated && !canLoadMore && <Text style={muted}>本轮回报未完整取得，可查看原执行会话。</Text>}
-            {report.markdown.length > 0 && <MarkdownView markdown={report.markdown} preserveWhitespace sessionId={dotSessionId}
-                workReport={{ workspaceSessionId, workspaceId, dotId, dotSessionId, taskId }} onOpenFilePreview={onOpenFilePreview} />}
+            {report.markdown.length > 0 && <DotClipBody kind="report" id={taskId} sessionId={dotSessionId}
+                at={at ? Date.parse(at) : Date.now()} text={report.markdown}>
+                <MarkdownView externalCopyHandler={Platform.OS === 'ios'} markdown={report.markdown} preserveWhitespace sessionId={dotSessionId}
+                workReport={{ workspaceSessionId, workspaceId, dotId, dotSessionId, taskId }} onOpenFilePreview={onOpenFilePreview} />
+            </DotClipBody>}
             {canLoadMore && <Pressable testID="dot-work-report-load-more" onPress={handleLoadMore} disabled={loadingMore} style={{ marginTop: 8, paddingVertical: 6 }}>
                 <Text style={muted}>
                     {loadingMore

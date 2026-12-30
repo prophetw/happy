@@ -1,3 +1,5 @@
+vi.mock('../LongPressCopyable', () => ({ LongPressCopyable: 'LongPressCopyable' }));
+vi.mock('expo-clipboard', () => ({ setStringAsync: vi.fn() }));
 vi.mock('./DotOutputImages', () => ({ DotOutputImages: () => null }));
 import * as React from 'react';
 // @ts-expect-error react-test-renderer has no declarations in this workspace.
