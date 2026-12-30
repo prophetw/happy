@@ -2934,7 +2934,12 @@ export class WorkspaceLifecycle {
         });
         op.state='removed';delete op.reason;op.removal=removal;r.revision++;op.revision=r.revision;r.checkedAt=this.now();this.write(w,r);
         const reclaim = reclaimRecord(this.queue.directory,w);
-        if (reclaim && !r.discard) saveReclaimStatus(this.queue.directory,{...reclaim,status:{state:'released',reason:r.purge?.releaseKind==='branch-retained'?'branch_retained':undefined,operationID:op.id},nextAt:0});
+        if (reclaim) {
+            const reason = r.discard
+                ? (removal === 'absence-confirmed' ? 'absence_confirmed' : 'discarded')
+                : (r.purge?.releaseKind === 'branch-retained' ? 'branch_retained' : undefined);
+            saveReclaimStatus(this.queue.directory,{...reclaim,status:{state:'released',reason,operationID:op.id},nextAt:0});
+        }
         return op;
     }
     result(workspaceID:string,operationID?:string,history=false,task?:WorkspaceDiscardTask,create?:WorkspaceDiscardCreate) {

@@ -1587,3 +1587,26 @@ it('reapDerived trims rebuildable node_modules and testloop-web-tasks-* inside u
     expect((await m.reapDerived(archive,'owner',new Set(['grant']))).removed).toBe(0);
     expect(readFileSync(join(externalDir,'keep.js'),'utf8')).toBe('external-target');
 });
+
+it('discard moves a paused reclaim record out of workspace-reclamation into released receipts', async () => {
+    const f = await fixture();
+    await f.complete();
+    const pending = reclaimRecord(f.queue.directory, f.w)!;
+    reclaimRecords(f.queue.directory)!.set(f.w.id, {
+        ...pending,
+        status: { state: 'attention', reason: 'WORKSPACE_ARCHIVE_UNAVAILABLE' },
+        attempt: 8,
+        nextAt: Number.MAX_SAFE_INTEGER,
+    });
+    const m = f.manager({ allowDiscard: true });
+    const plan = await m.discardPlan(f.w.id);
+    expect(plan.eligible).toBe(true);
+    const op = await m.discard(plan, 'discard-clears-reclaim');
+    expect(op.state).toBe('removed');
+    expect(reclaimRecords(f.queue.directory)?.get(f.w.id)).toBeNull();
+    expect(reclaimRecord(f.queue.directory, f.w)?.status).toMatchObject({
+        state: 'released',
+        reason: 'discarded',
+        operationID: 'discard-clears-reclaim',
+    });
+});
