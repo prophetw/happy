@@ -18,7 +18,7 @@ import { AutomationControl, projectMessage, type Policy } from '../control';
 import { Journal, hash } from '../journal';
 import { ControlError, type Transport, type TransportSession } from '../relay';
 import { canonicalBody } from './auth';
-import { pollClock, traceJob, type PollTiming } from './workerTiming';
+import { pollClock, recordJobWait, traceJob, type PollTiming } from './workerTiming';
 import { ProofClient } from './client';
 import { projectJobResponse } from './projection';
 import { ApiError, QueueLedgerError, cancelSchema, sendSchema, checkBoundProjects, taskTitleSchema, type Connection, type WorkerRegistration } from './schema';
@@ -1904,9 +1904,12 @@ export class ScopedWorker {
             if (this.transport.dispatchModels && !policy) throw new ApiError('OPTION_DENIED', 403);
             return policy;
         };
-        const catalog = async (): Promise<OptionCatalog> => {
+        const catalog = async (frozenAgent?: string): Promise<OptionCatalog> => {
             if (!(capabilities.operations as unknown[]).includes('options')) throw new ApiError('UNSUPPORTED_VERSION', 426);
-            const reply = await wrapped.rpc(machine, { version: 1, operation: 'options', includeDiscoveryStatus: true, includeCodeBuddyDetails: true, includeModelEfforts: true, includeTurnSpeed: true });
+            const start = performance.now();
+            const reply = await wrapped.rpc(machine, { version: 1, operation: 'options',
+                ...(frozenAgent && { frozenAgent }), includeDiscoveryStatus: true, includeCodeBuddyDetails: true, includeModelEfforts: true, includeTurnSpeed: true })
+                .finally(() => recordJobWait('catalogMs', start));
             const parsed = optionCatalogSchema.safeParse(reply);
             if (!parsed.success) throw new ApiError('UNSUPPORTED_VERSION', 426);
             return parsed.data;
@@ -1998,13 +2001,15 @@ export class ScopedWorker {
                     continue;
                 }
                 if (!w.resolvedOptions) continue;
-                const available = await catalog();
+                // Only a policy-bound continuation pins the agent below. Legacy
+                // defaults and new launches still need the entire catalog.
+                const frozen = w.resolvedOptions as ResolvedTaskOptions;
+                const available = await catalog(launchPolicy ? frozen.agent : undefined);
                 try {
                     const requested = taskOptionsSchema.parse(w.options ?? {});
                     // Existing sessions keep their model/effort. Revalidate the actual permission, even
                     // when it came from a machine default that has since been revoked.
                     const current = await freshPolicy();
-                    const frozen = w.resolvedOptions as ResolvedTaskOptions;
                     const permissions = current && { ...current, agents: current.agents.map(row => ({
                         ...row, hiddenModels: [], hiddenEfforts: {}, defaultModel: undefined, defaultEffort: undefined,
                     })) };
@@ -2587,7 +2592,7 @@ export class HTTPWorkerRunner {
         const clock = pollClock();
         try {
             while (!signal.aborted) {
-                const start = performance.now(), timing: PollTiming = {};
+                const start = performance.now(), timing: PollTiming = { inFlight: active.size };
                 let job: Job | null = null, digest: string | undefined;
                 try {
                     // Keep presence and receipt queries alive during a slow spawn; bounded concurrency.

@@ -343,6 +343,32 @@ describe('ApiMachineClient keepalive availability republish', () => {
         vi.restoreAllMocks();
     });
 
+    it('rechecks the frozen executor without waiting for unrelated login or catalog discovery', async () => {
+        vi.useFakeTimers();
+        const client = new ApiMachineClient('fake-token', makeMachine());
+        mockDetectCLIAvailability.mockReturnValue(availabilityWith({ codex: true, claude: true }));
+        const auth = vi.spyOn(client as any, 'isRealBinaryAuthenticated').mockImplementation(async agent => {
+            if (agent === 'claude') await new Promise(resolve => setTimeout(resolve, 5000));
+            return true;
+        });
+        mockDiscoverCodexModels.mockResolvedValueOnce({ options: [{ code: 'verified' }] });
+        mockDiscoverClaudeModels.mockResolvedValueOnce({ options: [] });
+        const full = client.getAutomationMetadata();
+        let ready = false;
+        const selected = client.getAutomationMetadata('codex').then(result => {
+            ready = result?.cliAvailability?.codex === true;
+        });
+        await vi.advanceTimersByTimeAsync(10);
+        expect(ready).toBe(true);
+        expect(mockDiscoverClaudeModels).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(5000);
+        await selected;
+        expect((await full)?.cliAvailability?.claude).toBe(true);
+        auth.mockResolvedValueOnce(false);
+        expect((await client.getAutomationMetadata('codex'))?.cliAvailability?.codex).toBe(false);
+        expect(mockDiscoverCodexModels).toHaveBeenCalledOnce();
+    });
+
     it('shares live CodeBuddy discovery and drops stale data on failure or uninstall', async () => {
         vi.useFakeTimers();
         const machine = makeMachine();

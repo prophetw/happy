@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { channel } from 'node:diagnostics_channel';
 import { performance } from 'node:perf_hooks';
 import type { AxiosResponse } from 'axios';
 
@@ -16,8 +17,36 @@ export function logTiming(event: string, fields: object) {
 
 export type PollTiming = {
     compatibilityMs?: number; signMs?: number; headersMs?: number; bodyMs?: number;
-    pollID?: string; controlMs?: number; status?: number;
+    socketMs?: number; responseMs?: number; httpActiveMs?: number; inFlight?: number;
+    pollID?: string; proofMs?: number; controlMs?: number; status?: number;
 };
+
+// Undici emits create inside fetch, but a pooled connection may send later
+// from a different async context. Match object identity, never capture headers.
+const pollRequests = new WeakMap<object, { timing: PollTiming; start: number; sent?: number }>();
+const publishing = new AsyncLocalStorage<{ timing: PollTiming; start: number }>();
+channel('undici:request:create').subscribe(message => {
+    const current = publishing.getStore();
+    const { request } = message as { request?: { path?: string } };
+    if (current && request?.path === '/happy-control/v1/worker/poll') pollRequests.set(request, current);
+});
+channel('undici:client:sendHeaders').subscribe(message => {
+    const poll = pollRequests.get((message as { request: object }).request);
+    if (poll) {
+        poll.sent = performance.now();
+        poll.timing.socketMs = Math.round(poll.sent - poll.start);
+    }
+});
+channel('undici:request:headers').subscribe(message => {
+    const poll = pollRequests.get((message as { request: object }).request);
+    if (poll?.sent !== undefined) poll.timing.responseMs = Math.round(performance.now() - poll.sent);
+});
+export function pollFetch(timing: PollTiming, send: () => Promise<Response>) {
+    const loop = performance.eventLoopUtilization();
+    return publishing.run({ timing, start: performance.now() }, send).finally(() => {
+        timing.httpActiveMs = Math.round(performance.eventLoopUtilization(loop).active);
+    });
+}
 
 export function pollClock() {
     let previous = performance.now(), lastLog = previous;
@@ -47,13 +76,18 @@ export function pollClock() {
 
 // A job may have concurrent Relay reads. Report the longest individual HTTP
 // exchange with its own server duration, not a sum of overlapping latencies.
-type RelaySpan = { relayMs?: number; serverMs?: number };
+type RelaySpan = { relayMs?: number; serverMs?: number; catalogMs?: number; controlWaitMs?: number };
 const relaySpan = new AsyncLocalStorage<RelaySpan>();
-export async function traceJob<T>(digest: string, pollID: string | undefined, run: () => Promise<T>, phase: 'job' | 'send' = 'job') {
+export function recordJobWait(key: 'catalogMs' | 'controlWaitMs', start: number) {
+    const span = relaySpan.getStore();
+    if (span) span[key] = (span[key] ?? 0) + Math.round(performance.now() - start);
+}
+
+export async function traceJob<T>(digest: string, pollID: string | undefined, run: () => Promise<T>, phase: 'job' | 'send' | 'prepare' = 'job', stages?: Record<string, number>) {
     const start = performance.now(), span: RelaySpan = {};
     try { return await relaySpan.run(span, run); }
     finally {
-        logTiming('automation-job-timing', { digest, pollID, phase, jobMs: Math.round(performance.now() - start), ...span });
+        logTiming('automation-job-timing', { digest, pollID, phase, jobMs: Math.round(performance.now() - start), ...span, ...stages });
     }
 }
 

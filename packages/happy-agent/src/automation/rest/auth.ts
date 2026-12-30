@@ -33,8 +33,8 @@ export async function proofHeaders(identity: ProofIdentity, kind: 'client' | 'wo
     const signature = (await identity.sign(Buffer.from(message(kind, identity.id, grantID, time, nonce, method, path, body)))).toString('base64url');
     return { authorization: `HappyProof ${kind}.${identity.id}.${grantID || '-'}.${time}.${nonce}.${signature}` };
 }
-export function verifyProof(header: unknown, expectedKind: 'client' | 'worker', method: string, path: string, body: unknown,
-    registrations: Registration[], store: MetadataStore, now: number) {
+function signedProof(header: unknown, expectedKind: 'client' | 'worker', method: string, path: string, body: unknown,
+    registrations: Registration[], now: number) {
     if (typeof header !== 'string' || header.length > 2048 || !header.startsWith('HappyProof ')) throw new ApiError('AUTH_REQUIRED', 401);
     const parts = header.slice(11).split('.');
     if (parts.length !== 6) throw new ApiError('INVALID_PROOF', 401);
@@ -44,9 +44,25 @@ export function verifyProof(header: unknown, expectedKind: 'client' | 'worker', 
         || !/^[A-Za-z0-9_-]{1,128}$/.test(nonce) || (grant !== '-' && !/^[A-Za-z0-9_-]{1,128}$/.test(grant))) throw new ApiError('INVALID_PROOF', 401);
     const key = createPublicKey(registration.publicKey);
     if (key.asymmetricKeyType !== 'ed25519' || !verify(null, Buffer.from(message(kind, id, grant === '-' ? '' : grant, time, nonce, method, path, body)), key, Buffer.from(signature, 'base64url'))) throw new ApiError('INVALID_PROOF', 401);
-    // Persist a replay tombstone before accepting. Restarts do not reset proof replay protection.
-    if (!store.claim(`proof:${kind}:${id}:${nonce}`, { expiresAt: Number(time) + 30000 })) throw new ApiError('PROOF_REPLAY', 409);
-    return { registration, grantID: grant === '-' ? '' : grant };
+    return { auth: { registration, grantID: grant === '-' ? '' : grant },
+        record: `proof:${kind}:${id}:${nonce}`, expiresAt: Number(time) + 30000 };
+}
+
+// Persist a replay tombstone before accepting. Restarts do not reset proof replay protection.
+export function verifyProof(header: unknown, expectedKind: 'client' | 'worker', method: string, path: string, body: unknown,
+    registrations: Registration[], store: MetadataStore, now: number) {
+    const { auth, record, expiresAt } = signedProof(header, expectedKind, method, path, body, registrations, now);
+    if (!store.claim(record, { expiresAt })) throw new ApiError('PROOF_REPLAY', 409);
+    return auth;
+}
+
+export async function verifyWorkerProof(header: unknown, method: string, path: string, body: unknown,
+    registrations: Registration[], store: MetadataStore, now: () => number) {
+    const { auth, record, expiresAt } = signedProof(header, 'worker', method, path, body, registrations, now());
+    if (!await store.claimWorkerProof(record, { expiresAt })) throw new ApiError('PROOF_REPLAY', 409);
+    if (auth.grantID || !registrations.includes(auth.registration) || now() > expiresAt)
+        throw new ApiError('INVALID_PROOF', 401);
+    return auth;
 }
 
 /** Normal owner approval only; never persist or reuse this bearer for automation work. */

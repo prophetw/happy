@@ -1,4 +1,6 @@
 import { failureForCode, type ExecutorFailure } from '@slopus/happy-wire';
+import { hash } from '../journal';
+import { traceJob } from './workerTiming';
 import { continuationLink } from './turnContinuation';
 import { TaskQueue, continuableTask, interruptedTask, occupiesSlot, recoverableFailedTask, terminalTask, type LegacyCheck, type QueueTask } from './taskQueue';
 import { ApiError, QueueLedgerError } from './schema';
@@ -321,17 +323,24 @@ export class TaskScheduler {
         if (this.fenced) return work;
         // Ledger capacity bounds a tick; an absent machine ceiling must not impose 2/4.
         for (let n = 0; n < 1000; n++) {
+            const start = performance.now();
             const task = this.queue.claim(this.workerID, checking());
             if (!task) break;
-            work.push(this.start(task, () => this.send(task, checking)));
+            const stages = { claimMs: Math.round(performance.now() - start) };
+            work.push(this.start(task, () => traceJob(hash(task.requestID).slice(0, 16), undefined,
+                () => this.send(task, checking, stages), 'prepare', stages)));
         }
         return work;
     }
-    private async send(task: QueueTask, checking: () => readonly LegacyCheck[]) {
+    private async send(task: QueueTask, checking: () => readonly LegacyCheck[], stages: Record<string, number>) {
         try {
+            const start = performance.now();
             await this.executor.authorize(task);
+            stages.authorizeMs = Math.round(performance.now() - start);
             await this.executor.consolidateQueuedSupplements?.(task);
+            const observing = performance.now();
             let before = await this.executor.observe(task);
+            stages.observeMs = Math.round(performance.now() - observing);
             if (this.fenced) throw new DispatchSkipped();
             if (before.archiveConfirmed) return this.failBeforeDispatch(task, 'session_archived');
             const holdForReview = () => {
@@ -387,6 +396,7 @@ export class TaskScheduler {
             // Keep cancellation and recovery possible until the actual transport call.
             const dispatch: Dispatch = send => {
                 if (this.fenced || !this.queue.beginDispatch(task.id, checking())) throw new DispatchSkipped();
+                stages.toSendMs = Math.round(performance.now() - start);
                 return send();
             };
             const executor = this.executor;

@@ -873,14 +873,14 @@ export class ApiMachineClient {
         return isExecutorOfficiallyAuthenticated(agent, binPath, runtimeEnvPath);
     }
 
-    private async discoverExecutors(scope: 'all' | 'dispatch') {
+    private async discoverExecutors(scope: 'all' | 'dispatch', only?: 'codex' | 'claude') {
         const generation = this.discoveryGeneration;
         const binaries: DispatchExecutables = {};
         const raw = measureWorkerSync('discovery', () => scope === 'dispatch'
-            ? detectCLIAvailability(binaries, scope) : detectCLIAvailability(binaries));
+            ? detectCLIAvailability(binaries, scope, only) : detectCLIAvailability(binaries));
         const [claude, codex] = await Promise.all([
-            raw.claude && this.isRealBinaryAuthenticated('claude', binaries.claude),
-            raw.codex && this.isRealBinaryAuthenticated('codex', binaries.codex),
+            only !== 'codex' && raw.claude && this.isRealBinaryAuthenticated('claude', binaries.claude),
+            only !== 'claude' && raw.codex && this.isRealBinaryAuthenticated('codex', binaries.codex),
         ]);
         if (this.shutdownRequested || generation !== this.discoveryGeneration) return;
         return { binaries, raw, available: { ...raw, claude, codex } };
@@ -957,22 +957,22 @@ export class ApiMachineClient {
     }
 
     /** Used by both options and create. Recheck PATH even between heartbeats. */
-    async getAutomationMetadata(): Promise<AutomationMetadata | null> {
+    async getAutomationMetadata(only?: 'codex' | 'claude'): Promise<AutomationMetadata | null> {
         if (this.shutdownRequested || !this.machine.metadata) return null;
-        const discovery = await this.discoverExecutors('dispatch');
+        const discovery = await this.discoverExecutors('dispatch', only);
         if (!discovery) return null;
         const { binaries, raw: rawAvailable, available } = discovery;
-        const refresh = this.refreshCatalogs(available, binaries);
+        const refresh = this.refreshCatalogs(available, binaries, only);
         // Routine refreshes stay bounded to 2s so slow probes never block other executors.
         // Cold first-time discovery (no cached catalog yet, e.g. `agy models` taking 3-5s on
         // daemon boot or post-error retry) gets up to 8s so valid agents aren't dropped as missing.
         const coldPending = [...this.dispatchProbes.entries()]
-            .filter(([agent, probe]) => available[agent] && probe.binary === binaries[agent] && probe.pending && !probe.catalog)
+            .filter(([agent, probe]) => (!only || agent === only) && available[agent] && probe.binary === binaries[agent] && probe.pending && !probe.catalog)
             .map(([, probe]) => probe.pending!);
         // Options, create and the daemon's final authorization can hit the
         // same probe. Share its warm-up budget instead of paying it at each hop.
-        const pending = [...this.dispatchProbes.values()].filter(probe => probe.pending);
-        const waitMs = coldPending.length ? 8_000 : Math.max(0, ...pending.map(probe =>
+        const pending = [...this.dispatchProbes].filter(([agent, probe]) => (!only || agent === only) && probe.pending);
+        const waitMs = coldPending.length ? 8_000 : Math.max(0, ...pending.map(([, probe]) =>
             2_000 - Math.max(0, Date.now() - probe.startedAt)));
         const waitTarget = coldPending.length ? Promise.all(coldPending) : refresh;
         let timer: ReturnType<typeof setTimeout> | undefined;
@@ -986,7 +986,7 @@ export class ApiMachineClient {
         const metadata: AutomationMetadata = { ...this.machine.metadata, cliAvailability: ready,
             claudeModels: undefined, codexModels: undefined, agyModels: undefined, codebuddyOptions: undefined };
         for (const [agent, probe] of this.dispatchProbes) {
-            if (!available[agent] || probe.binary !== binaries[agent] || !probe.catalog) continue;
+            if ((only && agent !== only) || !available[agent] || probe.binary !== binaries[agent] || !probe.catalog) continue;
             // Only bridge a routine refresh of the same executable. Bound the
             // grace period from when this refresh started, even if previous.next expired earlier.
             if (probe.pending && Date.now() > probe.startedAt + 40_000) continue;
@@ -994,13 +994,16 @@ export class ApiMachineClient {
             Object.assign(metadata, probe.catalog);
         }
         metadata.unavailable = (['claude', 'codex', 'agy', 'codebuddy'] as const)
-            .filter(agent => !ready[agent]).map(agent => ({ agent, reason: !rawAvailable[agent] ? 'not_installed'
+            .filter(agent => (!only || agent === only) && !ready[agent]).map(agent => ({ agent, reason: !rawAvailable[agent] ? 'not_installed'
                 : !available[agent] ? 'authentication' : 'refresh' }));
         return metadata;
     }
 
-    private async refreshCatalogs(available: CLIAvailability, binaries: DispatchExecutables) {
+    private async refreshCatalogs(available: CLIAvailability, binaries: DispatchExecutables, only?: 'codex' | 'claude') {
         const refresh = async (agent: keyof DispatchExecutables, read: () => Promise<Partial<AutomationMetadata> | undefined>) => {
+            // A frozen launch does not depend on other logins. Leave their in-flight
+            // probes and caches intact for concurrent full catalog requests.
+            if (only && agent !== only) return;
             if (!available[agent]) {
                 this.dispatchProbes.delete(agent);
                 return;

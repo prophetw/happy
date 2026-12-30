@@ -18,7 +18,8 @@ it('joins signed claims to Control audit without logging command data', async ()
         const entries = () => log.mock.calls.map(([line]) => JSON.parse(line)).filter(x => x.pollID === claim.pollID);
         await expect.poll(entries).toContainEqual(expect.objectContaining({ event: 'automation-job-timing', digest: digest.slice(0, 16) }));
         expect(entries()).toContainEqual(expect.objectContaining({ event: 'automation-poll-timing', status: 200,
-            digest: digest.slice(0, 16), controlMs: expect.any(Number), signMs: expect.any(Number), headersMs: expect.any(Number) }));
+            digest: digest.slice(0, 16), controlMs: expect.any(Number), socketMs: expect.any(Number), responseMs: expect.any(Number),
+            httpActiveMs: expect.any(Number), proofMs: expect.any(Number), signMs: expect.any(Number), headersMs: expect.any(Number) }));
         expect(JSON.stringify(entries())).not.toContain(requestID);
     } finally { log.mockRestore(); await rig.close(); }
 });

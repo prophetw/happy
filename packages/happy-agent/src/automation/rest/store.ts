@@ -1,9 +1,12 @@
-import { closeSync, fsyncSync, openSync, renameSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { promisify } from 'node:util';
+import { closeSync, fsync, fsyncSync, openSync, renameSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { hash } from '../journal';
 import { ApiError } from './schema';
 import { privateDirectory, privateRead } from './privateFs';
+
+const flush = promisify(fsync);
 
 /** Windows cannot fsync a directory handle (EPERM); POSIX needs it for rename durability. */
 function syncDirectory(path: string) {
@@ -113,6 +116,23 @@ export class MetadataStore {
             if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw new ApiError('STORE_UNAVAILABLE', 503);
         }
         return moved;
+    }
+    // Reserve and finish the small record before yielding, so replay checks and
+    // pruning never see an empty file. Only the durable barriers run off-loop.
+    async claimWorkerProof(key: string, value: { expiresAt: number }): Promise<boolean> {
+        privateDirectory(this.directory);
+        let fd: number;
+        try { fd = openSync(this.path(key), 'wx', 0o600); }
+        catch (e) { if ((e as NodeJS.ErrnoException).code === 'EEXIST') return false; throw e; }
+        try {
+            writeFileSync(fd, JSON.stringify({ key, value }));
+            await flush(fd);
+        } finally { closeSync(fd); }
+        if (process.platform !== 'win32') {
+            const dir = openSync(this.directory, 'r');
+            try { await flush(dir); } finally { closeSync(dir); }
+        }
+        return true;
     }
     claim(key: string, value: unknown): boolean {
         const { sharded } = this.directoryForKey(key);

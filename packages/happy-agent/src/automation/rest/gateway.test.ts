@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
-import { signedHeaders, canonicalBody } from './auth';
+import { signedHeaders, canonicalBody, verifyWorkerProof } from './auth';
+import { MetadataStore } from './store';
 import { ProofClient } from './client';
 import { ScopedWorker } from './worker';
 import { callControlTool, startTask, toolContracts } from './mcp';
@@ -162,6 +163,46 @@ describe('independent approval/authentication', () => {
         const p = await r.client.request('POST', '/connections', { workerID: 'worker', machineID: 'machineA', projectID: 'projectA', methods: ['machines.list'], expiresAt: time+360000 });
         const view = await r.ownerRequest(`/connections/${p.data.id}/consent`); time += 300001;
         expect((await r.ownerRequest(`/connections/${p.data.id}/approve`, 'POST', { digest: view.body.data.digest, challenge: view.body.data.challenge })).body.error.code).toBe('CONNECTION_EXPIRED');
+    });
+    it('keeps concurrent worker proof replays fenced while a durable claim is pending and after restart', async () => {
+        const r = await setup(), url = base + '/worker/poll', payload = { protocol: 1 };
+        const headers = signedHeaders(r.workerIdentity, 'worker', 'POST', url, payload);
+        const poll = () => r.gateway.app.inject({ method: 'POST', url, headers, payload });
+        let release!: () => void;
+        const barrier = new Promise<void>(resolve => { release = resolve; });
+        const claim = MetadataStore.prototype.claimWorkerProof;
+        const pending = vi.spyOn(MetadataStore.prototype, 'claimWorkerProof')
+            .mockImplementationOnce(async function (this: MetadataStore, key, value) {
+                const reserved = claim.call(this, key, value);
+                await barrier;
+                return reserved;
+            });
+        let accepted = false;
+        const first = poll().then((reply: any) => { accepted = true; return reply; });
+        try {
+            await vi.waitFor(() => expect(pending).toHaveBeenCalledOnce());
+            expect((await poll()).statusCode).toBe(409);
+            expect((await r.workerClient.request('POST', '/worker/poll', payload)).ok).toBe(true);
+            expect(accepted).toBe(false);
+        } finally {
+            release();
+            pending.mockRestore();
+        }
+        expect((await first).statusCode).toBe(200);
+        await r.restartGateway();
+        expect((await poll()).statusCode).toBe(409);
+    });
+    it('fails closed on worker proof flush failure or revocation during persistence', async () => {
+        const r = await setup(), url = base + '/worker/poll', body = { protocol: 1 };
+        const store = new MetadataStore(join(r.dir, 'synthetic-proofs'));
+        const active = [r.registration];
+        const verify = () => verifyWorkerProof(signedHeaders(r.workerIdentity, 'worker', 'POST', url, body).authorization,
+            'POST', url, body, active, store, Date.now);
+        vi.spyOn(store, 'claimWorkerProof').mockRejectedValueOnce(new Error('flush_failed'));
+        await expect(verify()).rejects.toThrow('flush_failed');
+        const pending = verify();
+        active.pop();
+        await expect(pending).rejects.toThrow('INVALID_PROOF');
     });
     it('rejects replay across restart and signed body/path tampering', async () => {
         const r = await setup(), grant = await r.connect(), route = `${base}/machines`;

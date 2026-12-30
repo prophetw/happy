@@ -53,7 +53,7 @@ type Dependencies = {
      * the account-level Dot dispatch visibility policy. Absent catalog = fixed
      * defaults; any requested override is rejected.
      */
-    options?: (requireFresh?: boolean) => ({ defaultAgent: string; catalog: OptionCatalogEntry[]; unavailable?: { agent: string; reason: string }[]; policy?: LaunchOptionsPolicy; dispatchModels?: DotDispatchModelsPolicy })
+    options?: (requireFresh?: boolean, only?: 'codex' | 'claude') => ({ defaultAgent: string; catalog: OptionCatalogEntry[]; unavailable?: { agent: string; reason: string }[]; policy?: LaunchOptionsPolicy; dispatchModels?: DotDispatchModelsPolicy })
         | Promise<{ defaultAgent: string; catalog: OptionCatalogEntry[]; unavailable?: { agent: string; reason: string }[]; policy?: LaunchOptionsPolicy; dispatchModels?: DotDispatchModelsPolicy }>;
 };
 
@@ -231,7 +231,9 @@ export function createAutomationControl(deps: Dependencies) {
             if (req.operation === 'capabilities') return { version: 1, operations: ['create', 'withdraw-create', 'request', 'status', 'cancel', ...(deps.options ? ['options'] : [])] };
             if (req.operation === 'options') {
                 if (!deps.options) return { version: 1, errorCode: 'UNSUPPORTED_VERSION' };
-                const { defaultAgent, catalog, unavailable } = await deps.options();
+                const only = req.frozenAgent;
+                const { defaultAgent, catalog, unavailable } = only === 'codex' || only === 'claude'
+                    ? await deps.options(undefined, only) : await deps.options();
                 // Older workers validate the keys-only shape strictly. The
                 // account policy is filtered by the worker per grant so hidden
                 // items do not leak through the raw catalog here.

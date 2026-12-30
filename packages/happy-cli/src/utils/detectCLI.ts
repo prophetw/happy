@@ -21,12 +21,12 @@ export interface CLIAvailability {
 // Kept local to the running daemon. Never publish filesystem identities in machine metadata.
 export type DispatchExecutables = Partial<Record<'claude' | 'codex' | 'agy' | 'codebuddy', string>>;
 
-export function detectCLIAvailability(executables?: DispatchExecutables, scope: 'all' | 'dispatch' = 'all'): CLIAvailability {
+export function detectCLIAvailability(executables?: DispatchExecutables, scope: 'all' | 'dispatch' = 'all', only?: 'codex' | 'claude'): CLIAvailability {
   if (os.platform() === 'win32') return detectWindows(executables, scope === 'dispatch');
-  return detectPosix(executables, scope === 'dispatch');
+  return detectPosix(executables, scope === 'dispatch', only);
 }
 
-function detectPosix(executables: DispatchExecutables | undefined, dispatchOnly: boolean): CLIAvailability {
+function detectPosix(executables: DispatchExecutables | undefined, dispatchOnly: boolean, only?: 'codex' | 'claude'): CLIAvailability {
   // Check what spawn can execute from this service's environment, not a login
   // shell. A directory or non-executable shadowing a later binary is not a CLI.
   const path = (process.env.PATH ?? '/usr/bin:/bin').split(':');
@@ -42,6 +42,10 @@ function detectPosix(executables: DispatchExecutables | undefined, dispatchOnly:
       } catch { /* inaccessible to the service user */ }
     }
     return false;
+  };
+  if (dispatchOnly && only) return {
+    claude: false, codex: false, agy: false, codebuddy: false, gemini: false, openclaw: false, dsh: false,
+    [only]: commandExists(only, only), detectedAt: Date.now(),
   };
   const claude = commandExists('claude', 'claude');
   const codex = commandExists('codex', 'codex');

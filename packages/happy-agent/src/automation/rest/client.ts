@@ -1,4 +1,4 @@
-import type { PollTiming } from './workerTiming';
+import { pollFetch, recordJobWait, type PollTiming } from './workerTiming';
 import { proofHeaders, type ProofIdentity } from './auth';
 import { ApiError } from './schema';
 
@@ -20,17 +20,20 @@ async function requestControl(url: URL, options: ClientOptions, method: string, 
         const signed = await headers(path);
         const sent = timing && performance.now();
         if (timing) timing.signMs = Math.round(sent! - start!);
-        const response = await (options.fetch ?? fetch)(url.origin + path, {
+        const send = () => (options.fetch ?? fetch)(url.origin + path, {
             method, headers: { ...signed, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
             ...(body === undefined ? {} : { body: JSON.stringify(body) }),
             redirect: 'error', signal: AbortSignal.any([AbortSignal.timeout(options.timeoutMs ?? 20000), ...(options.signal ? [options.signal] : [])]) as NonNullable<Parameters<typeof fetch>[1]>['signal'],
         });
+        const response = await (timing ? pollFetch(timing, send) : send());
         if (!timing) return await response.json();
         const received = performance.now();
         timing.headersMs = Math.round(received - sent!);
         timing.status = response.status;
         const id = response.headers?.get('x-happy-poll');
         const duration = response.headers?.get('x-happy-processing-ms');
+        const proof = response.headers?.get('x-happy-proof-ms');
+        if (proof && /^[0-9]{1,7}$/.test(proof)) timing.proofMs = Number(proof);
         if (id && /^[0-9a-f]{16}$/.test(id)) timing.pollID = id;
         if (duration && /^\d{1,7}$/.test(duration)) timing.controlMs = Number(duration);
         try { return await response.json(); }
@@ -49,8 +52,13 @@ export class ProofClient implements ControlClient {
         // delivery on the regular deadline, including during a slow drain.
         const presence = this.kind === 'worker' && (route === '/worker/poll' || route === '/compatibility');
         const options = presence ? { ...this.options, timeoutMs: Math.min(this.options.timeoutMs ?? 4000, 4000) } : this.options;
-        return requestControl(this.url, options, method, route, body,
-            path => proofHeaders(this.identity, this.kind, method, path, body, grantID, this.options.now?.()), timing);
+        const started = performance.now();
+        try {
+            return await requestControl(this.url, options, method, route, body,
+                path => proofHeaders(this.identity, this.kind, method, path, body, grantID, this.options.now?.()), timing);
+        } finally {
+            if (route === '/worker/authorize' || route === '/worker/check') recordJobWait('controlWaitMs', started);
+        }
     }
 }
 

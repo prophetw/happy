@@ -2,7 +2,7 @@ import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
 import { createPublicKey, randomUUID } from 'node:crypto';
 import { ZodError } from 'zod';
 import { hash, type CreateAttempt } from '../journal';
-import { canonicalBody, serviceClientFingerprint, verifyProof } from './auth';
+import { canonicalBody, serviceClientFingerprint, verifyProof, verifyWorkerProof } from './auth';
 import { accessChange, accessClone, assertDirectory, assertExecutor, cloneAccess, dotIdentity, readAccess, writeAccess, rememberRevocation, rememberGrantRevocation, limited } from './dotAccess';
 import { DirectorySelections, resolveDirectoriesSchema } from './directories';
 import {
@@ -186,12 +186,17 @@ export function createGateway(options: GatewayOptions) {
     });
     app.setNotFoundHandler((_req, reply) => reply.code(404).send(failure('NOT_FOUND')));
     const ok = (data: unknown) => ({ version: 1, ok: true, data });
-    const proof = (req: FastifyRequest, kind: 'client' | 'worker') => {
-        const auth = verifyProof(req.headers.authorization, kind, req.method, req.raw.url!, req.body,
-            kind === 'client' ? options.clients : activeWorkers, proofs, now());
-        if (kind === 'worker' && auth.grantID) throw new ApiError('INVALID_PROOF', 401);
-        principals.set(req, `${kind}:${auth.registration.id}`);
-        limit(`${kind}:${auth.registration.id}`, kind === 'worker' ? 1200 : 240); return auth;
+    const clientProof = (req: FastifyRequest) => {
+        const auth = verifyProof(req.headers.authorization, 'client', req.method, req.raw.url!, req.body, options.clients, proofs, now());
+        principals.set(req, `client:${auth.registration.id}`);
+        limit(`client:${auth.registration.id}`, 240); return auth;
+    };
+    const workerProof = async (req: FastifyRequest) => {
+        const start = performance.now();
+        const auth = await verifyWorkerProof(req.headers.authorization, req.method, req.raw.url!, req.body, activeWorkers, proofs, now);
+        principals.set(req, `worker:${auth.registration.id}`);
+        limit(`worker:${auth.registration.id}`, 1200);
+        return { ...auth, proofMs: Math.round(performance.now() - start) };
     };
     async function owner(req: FastifyRequest) {
         if ((req.headers.origin !== undefined && !browserOrigins.has(req.headers.origin))
@@ -208,7 +213,7 @@ export function createGateway(options: GatewayOptions) {
         return auth;
     }
     function clientAuth(req: FastifyRequest) {
-        if (!isServiceAuthorization(req.headers.authorization)) return proof(req, 'client');
+        if (!isServiceAuthorization(req.headers.authorization)) return clientProof(req);
         const auth = authenticateService(req.headers.authorization);
         principals.set(req, `service:${auth.registration.id}`);
         return auth;
@@ -406,7 +411,7 @@ export function createGateway(options: GatewayOptions) {
         return result;
     }
     app.post(`${base}/connections`, async req => {
-        const p = proof(req, 'client');
+        const p = clientProof(req);
         limit(`pair:${p.registration.id}`, 10);
         if (p.grantID) throw new ApiError('INVALID_REQUEST');
         return ok(grants.view(grants.create(p.registration, req.body)));
@@ -928,8 +933,9 @@ export function createGateway(options: GatewayOptions) {
             return reply.code(409).send(result);
         return result;
     });
-    app.post(`${base}/worker/poll`, async req => {
-        const p = proof(req, 'worker'), registration = p.registration as WorkerRegistration;
+    app.post(`${base}/worker/poll`, async (req, reply) => {
+        const p = await workerProof(req), registration = p.registration as WorkerRegistration;
+        reply.header('x-happy-proof-ms', p.proofMs);
         if ((req.body as any)?.protocol !== 1 || registration.protocol !== 1) throw new ApiError('UNSUPPORTED_PROTOCOL', 426);
         const body = workerPollSchema.parse(req.body);
         lastSeen.set(registration.id, now());
@@ -1018,14 +1024,14 @@ export function createGateway(options: GatewayOptions) {
         return ok({ id: job.id, workerID: job.workerID, grantID: job.grantID, command: job.command, createAttempt: job.createAttempt, sendAttempt: job.sendAttempt, deadline: job.deadline });
     });
     app.post(`${base}/worker/directory-check`, async req => {
-        const p = proof(req, 'worker'), id = workerCheckSchema.parse(req.body).jobID;
+        const p = await workerProof(req), id = workerCheckSchema.parse(req.body).jobID;
         return ok(directories.check(p.registration as WorkerRegistration, id).job);
     });
     app.post(`${base}/worker/directory-result`, async req => {
-        const p = proof(req, 'worker'); directories.result(p.registration as WorkerRegistration, req.body); return ok({ accepted: true });
+        const p = await workerProof(req); directories.result(p.registration as WorkerRegistration, req.body); return ok({ accepted: true });
     });
     app.post(`${base}/worker/host-read/check`, async req => {
-        const p = proof(req, 'worker'), id = workerHostReadCheckSchema.parse(req.body).jobID;
+        const p = await workerProof(req), id = workerHostReadCheckSchema.parse(req.body).jobID;
         const checked = hostRead.checkWorkerJob(p.registration as WorkerRegistration, id);
         // Keep data.job identical for older Workers; pass Control's launchOptions alongside it like /worker/check.
         return {
@@ -1036,7 +1042,7 @@ export function createGateway(options: GatewayOptions) {
         };
     });
     app.post(`${base}/worker/host-read/result`, async req => {
-        const p = proof(req, 'worker');
+        const p = await workerProof(req);
         hostRead.reportResult(p.registration as WorkerRegistration, req.body);
         return ok({ accepted: true });
     });
@@ -1049,7 +1055,7 @@ export function createGateway(options: GatewayOptions) {
     };
     // Queue authorization outlives the short-lived transport job, never the grant.
     app.post(`${base}/worker/authorize`, async req => {
-        const p = proof(req, 'worker'), { grantID, observe } = workerAuthorizeSchema.parse(req.body);
+        const p = await workerProof(req), { grantID, observe } = workerAuthorizeSchema.parse(req.body);
         let c: Connection;
         if (observe && grants.get(grantID).state === 'approved') {
             const live = grants.active(grantID, undefined, 'sessions.status');
@@ -1066,7 +1072,7 @@ export function createGateway(options: GatewayOptions) {
         return workerGrant(c, p.registration);
     });
     app.post(`${base}/worker/check`, async req => {
-        const p = proof(req, 'worker'), id = workerCheckSchema.parse(req.body).jobID, job = jobs.get(id);
+        const p = await workerProof(req), id = workerCheckSchema.parse(req.body).jobID, job = jobs.get(id);
         if (!job || job.workerID !== p.registration.id || !job.delivered) throw new ApiError('JOB_UNAVAILABLE', 403);
         const c = jobGrant(job);
         if (c.userID !== p.registration.userID || c.workerID !== p.registration.id) throw new ApiError('SCOPE_DENIED', 403);
@@ -1086,7 +1092,7 @@ export function createGateway(options: GatewayOptions) {
         return { ...checked, catalogPeers };
     });
     app.post(`${base}/worker/result`, { bodyLimit: 32 * 1024 * 1024 }, async req => {
-        const p = proof(req, 'worker'), body = workerResultSchema.parse(req.body), job = jobs.get(body.jobID);
+        const p = await workerProof(req), body = workerResultSchema.parse(req.body), job = jobs.get(body.jobID);
         if (!job || job.workerID !== p.registration.id || !job.delivered) throw new ApiError('JOB_UNAVAILABLE', 403);
         jobGrant(job);
         const result = projectJobResponse(body.result, job);

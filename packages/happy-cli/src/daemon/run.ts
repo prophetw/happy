@@ -2292,11 +2292,11 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         spawn: (directory, launch, environmentVariables, automationCreate) => spawnSession({ directory, environmentVariables, agent: launch.agent as SpawnSessionOptions['agent'],
           approvedNewDirectoryCreation: false, permissionMode: launch.permissionMode,
           modelMode: launch.model, effortLevel: launch.effort || undefined }, automationCreate),
-        options: async requireFresh => {
+        options: async (requireFresh, only) => {
             const dispatchPolicy = await dispatchModels?.get(requireFresh);
             // A successful empty KV read returns a policy. Until the first verified read,
             // no freshly installed executor can fall through an unknown account restriction.
-            const discovered = options.automation ? await apiMachine.getAutomationMetadata() : undefined;
+            const discovered = options.automation ? await apiMachine.getAutomationMetadata(only) : undefined;
             const entries = dispatchModels && !dispatchPolicy ? [] : buildAutomationCatalog(
                 options.automation ? discovered : apiMachine.machineMetadata,
                 options.automation?.codexDefaultModel,
