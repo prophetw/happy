@@ -281,9 +281,9 @@ export async function prepareWorkspace(queue: TaskQueue, input: { requestID: str
         if (realpathSync(input.root) !== input.root) throw new ApiError('PROJECT_PATH_CHANGED',403);
         let repository: string = input.root, baseCommit: string | undefined;
         try { repository = realpathSync(resolve(input.root,await gitAsync(input.root,['rev-parse','--git-common-dir']))); }
-        catch { if (execution.mode !== 'legacy') throw new ApiError('WORKTREE_REQUIRES_GIT'); repository = input.root; }
+        catch { if (execution.mode !== 'legacy') throw new ApiError('WORKTREE_REQUIRES_GIT', 400, 'not_sent'); repository = input.root; }
         if (execution.mode === 'worktree') {
-            if (realpathSync(await gitAsync(input.root,['rev-parse','--show-toplevel'])) !== input.root) throw new ApiError('WORKTREE_REQUIRES_REPOSITORY_ROOT',403);
+            if (realpathSync(await gitAsync(input.root,['rev-parse','--show-toplevel'])) !== input.root) throw new ApiError('WORKTREE_REQUIRES_REPOSITORY_ROOT', 403, 'not_sent');
             baseCommit = await gitAsync(input.root,['rev-parse','--verify','HEAD^{commit}']);
         }
         workspace = queue.transaction((s, cold)=>{

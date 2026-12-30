@@ -28,6 +28,10 @@ Producer 只把当前代、同一原生轮次唯一对应的 `hostedTaskInbox` �
 
 ## 受理契约
 
+普通开发默认在授权原目录执行。业务环境、端口、账号或数据隔离本身不要求 Git 工作树。明确要求独立工作树时，必须使用已授权、有提交的 Git 仓库根目录，不自动改用父目录或原目录。
+
+Worker 在创建工作区前拒绝 Git 检查失败的请求时，附带原 requestID。Control 只在签名结果对应同一 worktree 创建、单次投递、领取记录一致且没有会话时，将 `WORKTREE_REQUIRES_GIT` 或 `WORKTREE_REQUIRES_REPOSITORY_ROOT` 持久化为 `dispatch: "not_sent"`，创建和原 ID 查询均返回 HTTP 409。缺少绑定或发生重复投递时仍查原请求，不能仅凭错误码或后续查无记录推断未创建。
+
 `happy_create_task` 只创建真实执行会话，不接收交办正文。`happy_send` 用稳定 requestID 持久受理未来轮次，先返回 `state=queued`、queueID 和真实 sessionID；有消息序号后才返回 `submitted`。二者都不表示执行完成。同会话的交办严格按受理顺序发送，等待期间不会 steer 正在执行的轮次。create 会启动空闲会话进程，项目写额度只计算活跃交办。支持原生恢复的运行器在任务完成后可进入休眠。
 
 新任务指向未确证归档的休眠或暂时 inactive 会话时，Worker 等待旧进程退出，用原 Happy 会话 ID、原生会话和工作目录执行 resume。原会话重新就绪后，Worker 按原 requestID 发送新正文一次。恢复期间可查询到 `session_resuming`。目标无法恢复或进程未确认运行时，回执为 `session_resume_failed` 或 `session_resume_unconfirmed`，且 `executionDispatched=false`。`archiveRequested`、暂时离线、同会话前轮占用和 inactive 非归档不按确证归档处理。

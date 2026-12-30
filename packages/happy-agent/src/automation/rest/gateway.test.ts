@@ -50,6 +50,30 @@ it('serves another session status and receipt while four reports and a status ar
     }
 });
 
+it('binds pre-create worktree refusals across restart, without moving ordinary work out of the authorized directory', async () => {
+    const r = await setup(), grant = await r.connect();
+    await r.startWorker();
+    const isolated = (requestID: string) => r.client.request('POST', '/tasks', {
+        requestID, machineID: 'machineA', projectID: 'projectA', execution: { mode: 'worktree', closeout: 'keep' },
+    }, grant);
+    const refusal = (requestID: string, code: string) => ({ version: 1, ok: false, requestID, dispatch: 'not_sent',
+        error: { code, retryable: false } });
+    const nonGit = refusal('no-git', 'WORKTREE_REQUIRES_GIT');
+    expect(await isolated('no-git')).toEqual(nonGit);
+    execFileSync('git', ['init', '-q', join(r.project, '..')]);
+    const sub = refusal('sub', 'WORKTREE_REQUIRES_REPOSITORY_ROOT');
+    expect(await isolated('sub')).toEqual(sub);
+    expect(await r.client.request('GET', '/requests/sub', undefined, grant)).toEqual(sub);
+    expect(r.spawnCount).toBe(0);
+    expect((await create(r, grant, 'ordinary')).data.state).toBe('confirmed');
+    expect(r.spawnCount).toBe(1);
+    await r.restartGateway();
+    expect(await r.client.request('GET', '/requests/no-git', undefined, grant)).toEqual(nonGit);
+    expect(await isolated('sub')).toEqual(sub);
+    expect((await create(r, grant, 'sub')).error.code).toBe('REQUEST_ID_CONFLICT');
+    expect(r.spawnCount).toBe(1);
+});
+
 it('creates and dispatches work through the real HTTP worker while preserving a dirty original checkout', async () => {
     const r = await setup(), grant = await r.connect();
     const git = (...args: string[]) => execFileSync('git', args, { cwd: r.project, stdio: 'ignore' });
@@ -1013,6 +1037,24 @@ describe('retired execution modes rejection and historical CANDIDATE_REQUIRED re
         expect(r.spawnCount).toBe(0);
     });
 
+    it('does not settle a worktree refusal after another offer of the same claim', async () => {
+        let clock = Date.now();
+        const r = await setup({ timeoutMs: 1000, offerRetryMs: 100, clock: () => clock }), grant = await r.connect();
+        const poll = () => r.workerClient.request('POST', '/worker/poll', { protocol: 1 });
+        await poll();
+        const requestID = 'reoffered-root';
+        const pending = r.client.request('POST', '/tasks', { requestID, machineID: 'machineA', projectID: 'projectA',
+            execution: { mode: 'worktree' } }, grant);
+        let job;
+        do { job = (await poll()).data; } while (!job);
+        clock += 100;
+        expect((await poll()).data.id).toBe(job.id);
+        await r.workerClient.request('POST', '/worker/result', { jobID: job.id, result: { version: 1, ok: false, requestID,
+            error: { code: 'WORKTREE_REQUIRES_GIT', retryable: false } } });
+        expect(await pending).not.toHaveProperty('dispatch');
+        expect(r.gateway.store.get('intent:' + grant + ':' + requestID).state).toBe('unknown');
+    });
+
     it('never promotes conflicting CANDIDATE_REQUIRED or forged dispatch:not_sent on ordinary tasks', async () => {
         const r = await setup({ timeoutMs: 200, offerRetryMs: 100 }), grant = await r.connect();
         const poll = () => r.workerClient.request('POST', '/worker/poll', { protocol: 1 });
@@ -1021,6 +1063,8 @@ describe('retired execution modes rejection and historical CANDIDATE_REQUIRED re
         for (const [id, body, workerResult] of [
             ['conflict-legacy', { requestID: 'conflict-legacy', machineID: 'machineA', projectID: 'projectA' },
                 { version: 1, ok: false, dispatch: 'not_sent', error: { code: 'CANDIDATE_REQUIRED', retryable: false } }],
+            ['bare-root', { requestID: 'bare-root', machineID: 'machineA', projectID: 'projectA', execution: { mode: 'worktree' } },
+                { version: 1, ok: false, dispatch: 'not_sent', error: { code: 'WORKTREE_REQUIRES_REPOSITORY_ROOT', retryable: false } }],
             ['forged-option', { requestID: 'forged-option', machineID: 'machineA', projectID: 'projectA' },
                 { version: 1, ok: false, dispatch: 'not_sent', error: { code: 'OPTION_DENIED', retryable: false } }],
         ] as const) {

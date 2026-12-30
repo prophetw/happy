@@ -51,16 +51,20 @@ const failure = (code: string) => ({ version: 1, ok: false, error: { code, retry
 const sendPreAdmissionRefusals = new Set(['INVALID_REQUEST', 'REQUEST_ID_CONFLICT', 'WORKSPACE_RETIRED', 'WORKTREE_BINDING_CHANGED',
     'TEST_CHECKOUT_SETTLED', 'QUEUE_CAPACITY_EXCEEDED', 'SPEED_UNSUPPORTED',
     retiredTextError, retiredReadOnlyError, retiredInspectError, retiredIntegrationError]);
+const worktreeRefusals = new Set(['WORKTREE_REQUIRES_GIT', 'WORKTREE_REQUIRES_REPOSITORY_ROOT']);
+const preCreateRefusal = (code?: string) => code === 'CANDIDATE_REQUIRED' || worktreeRefusals.has(code ?? '');
 function isDeterministicPreCreateNotSent(command: Record<string, unknown>, result: Record<string, unknown>) {
     if (command.method !== 'tasks.create' || result.ok !== false) return false;
     const error = result.error as { code?: unknown; retryable?: unknown } | undefined;
-    if (error?.code !== 'CANDIDATE_REQUIRED' || error.retryable !== false) return false;
+    if (error?.retryable !== false || result.data !== undefined) return false;
     const execution = command.execution as { mode?: unknown; candidate?: unknown } | undefined;
-    return execution?.mode === 'read-only' && execution.candidate === undefined;
+    if (error.code === 'CANDIDATE_REQUIRED') return execution?.mode === 'read-only' && execution.candidate === undefined;
+    return execution?.mode === 'worktree' && typeof command.requestID === 'string' && result.requestID === command.requestID
+        && typeof error.code === 'string' && worktreeRefusals.has(error.code);
 }
 function settledPreCreateNotSent(intent: Intent) {
     if (intent.method !== 'tasks.create' || intent.state !== 'not_sent'
-        || intent.errorCode !== 'CANDIDATE_REQUIRED' || intent.sessionID) return undefined;
+        || !preCreateRefusal(intent.errorCode) || intent.sessionID) return undefined;
     return { version: 1, ok: false, dispatch: 'not_sent' as const, requestID: intent.requestID,
         error: { code: intent.errorCode, retryable: false } };
 }
@@ -894,7 +898,7 @@ export function createGateway(options: GatewayOptions) {
         if (body.machineID !== c.machineID || !scopeProjectIDs(c).includes(body.projectID)) throw new ApiError('SCOPE_DENIED', 403);
         const result = await invoke(c, { method: 'tasks.create', requestID: body.requestID, machineID: c.machineID, projectID: body.projectID,
             ...(body.title ? { title: body.title } : {}), ...(body.options ? { options: body.options } : {}), ...(body.execution ? { execution: body.execution } : {}) }, true, reply);
-        return reply.code(result?.ok ? 200 : result?.error?.code === 'OPTION_DENIED' ? 403 : result?.dispatch === 'not_sent' ? (result?.error?.code === 'CANDIDATE_REQUIRED' ? 409 : 503) : result?.error?.code === 'UNAVAILABLE_OR_UNKNOWN' ? 202 : 400).send(result);
+        return reply.code(result?.ok ? 200 : result?.error?.code === 'OPTION_DENIED' ? 403 : result?.dispatch === 'not_sent' ? (preCreateRefusal(result?.error?.code) ? 409 : 503) : result?.error?.code === 'UNAVAILABLE_OR_UNKNOWN' ? 202 : 400).send(result);
     });
     for (const [suffix, methodName] of [['messages', 'sessions.send'], ['cancel', 'sessions.cancel']] as const) {
         app.post<{ Params: { id: string } }>(`${base}/sessions/:id/${suffix}`, async (req, reply) => {
@@ -920,7 +924,7 @@ export function createGateway(options: GatewayOptions) {
     app.get<{ Params: { id: string } }>(`${base}/requests/:id`, async (req, reply) => {
         const c = active(req, 'requests.get'), requestID = identifier.parse(req.params.id);
         const result = await invoke(c, { method: 'requests.get', requestID }, false, reply);
-        if (result?.ok === false && result?.dispatch === 'not_sent' && result?.error?.code === 'CANDIDATE_REQUIRED')
+        if (result?.ok === false && result?.dispatch === 'not_sent' && preCreateRefusal(result?.error?.code))
             return reply.code(409).send(result);
         return result;
     });
@@ -1104,14 +1108,13 @@ export function createGateway(options: GatewayOptions) {
             const requestID = typeof job.command.requestID === 'string' ? job.command.requestID : undefined;
             const key = requestID ? `intent:${job.grantID}:${requestID}` : undefined;
             const record = key ? store.get<Intent>(key) : null;
-            if (!record || (record.claimID === job.id && !record.sessionID && (record.state === 'unknown' || record.state === 'not_sent'))) {
+            if (key && record && record.method === 'tasks.create' && record.requestID === requestID
+                && record.grantID === job.grantID && record.claimID === job.id && !record.sessionID && record.state === 'unknown') {
+                record.state = 'not_sent';
+                record.errorCode = (result.error as { code: string }).code;
+                store.set(key, record);
                 result.dispatch = 'not_sent';
-                if (requestID) result.requestID = requestID;
-                if (key && record && record.state === 'unknown') {
-                    record.state = 'not_sent';
-                    record.errorCode = 'CANDIDATE_REQUIRED';
-                    store.set(key, record);
-                }
+                result.requestID = requestID;
             }
         }
         const attempt = job.createAttempt;

@@ -2529,6 +2529,9 @@ export class HTTPWorkerRunner {
             result = {
                 version: 1,
                 ok: false,
+                // Bind only a local pre-admission refusal. RPC errors may follow a launch.
+                ...(job.command.method === 'tasks.create' && error instanceof ApiError && error.dispatch === 'not_sent'
+                    ? { requestID: job.command.requestID } : {}),
                 error: { code, retryable: false },
             };
         }
