@@ -15,6 +15,7 @@ import {
 import { DefaultTransport } from '@/agent/transport';
 import type { MachineMetadata } from '@/api/types';
 import type { Credentials } from '@/persistence';
+import { sanitizeSessionEnvironment } from '@/daemon/sessionEnvironment';
 
 export function formatCodeBuddyError(error: unknown): string {
   const detail = error instanceof Error ? error.message : String(error);
@@ -161,6 +162,7 @@ export async function discoverCodeBuddyOptions(): Promise<MachineMetadata['codeb
     agentName: 'codebuddy',
     command: 'codebuddy',
     args: [...codeBuddyArgs, '--no-session-persistence'],
+    spawnEnv: sanitizeSessionEnvironment(),
     transportHandler: new CodeBuddyTransport('codebuddy'),
     startupAttempts: 1,
     permissionHandler: { handleToolCall: async () => ({ decision: 'abort' }) },

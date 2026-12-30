@@ -1070,6 +1070,16 @@ export class ApiSessionClient extends EventEmitter {
     }
 
     /**
+     * Ensure the current Claude session protocol turn has emitted turn-start
+     * before a delayed top-level tool_use runs so `happy deliver` sees `deliveryTurn`.
+     */
+    ensureClaudeTurnStarted() {
+        const envelopes: SessionEnvelope[] = [];
+        ensureClaudeTurn(this.claudeSessionProtocolState, envelopes);
+        this.enqueueSessionProtocolEnvelopes(envelopes);
+    }
+
+    /**
      * Send message to session
      * @param body - Message body (can be MessageContent or raw content for agent messages)
      */

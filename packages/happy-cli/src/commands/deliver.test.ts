@@ -17,11 +17,16 @@ it('built CLI submits bytes to the active runner only, coalesces retries and sta
         sendSessionProtocolMessageVerified: vi.fn(async () => {}),
     };
     const original = process.env.HAPPY_RECONNECT_ENCRYPTION_KEY;
+    const originalSocket = process.env.HAPPY_DELIVER_SOCKET;
     process.env.HAPPY_RECONNECT_ENCRYPTION_KEY = 'test-only';
+    process.env.HAPPY_DELIVER_SOCKET = '/tmp/stale-cross-session.sock';
     const stop = startImageDelivery(() => runner);
     const run = () => promisify(execFile)(process.execPath, [resolve('bin/happy.mjs'), 'deliver', join(dir, '成品.png')]);
     try {
         expect(process.env.HAPPY_RECONNECT_ENCRYPTION_KEY).toBeUndefined();
+        expect(stop.socketPath).toBeTruthy();
+        expect(stop.socketPath).not.toBe('/tmp/stale-cross-session.sock');
+        expect(process.env.HAPPY_DELIVER_SOCKET).toBe(stop.socketPath);
         writeFileSync(join(dir, '成品.png'), 'wrong format');
         await expect(run()).rejects.toThrow(/PNG/);
         writeFileSync(join(dir, '成品.png'), Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64'));
@@ -37,6 +42,7 @@ it('built CLI submits bytes to the active runner only, coalesces retries and sta
     } finally {
         stop();
         if (original !== undefined) process.env.HAPPY_RECONNECT_ENCRYPTION_KEY = original;
+        if (originalSocket !== undefined) process.env.HAPPY_DELIVER_SOCKET = originalSocket;
         rmSync(dir, { recursive: true });
     }
 }, 40000);

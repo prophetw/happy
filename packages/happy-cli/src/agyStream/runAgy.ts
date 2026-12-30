@@ -209,7 +209,7 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
     },
   });
   session = initialSession;
-  startImageDelivery(() => session);
+  const imageDelivery = startImageDelivery(() => session);
   if (reconnecting) {
     session.suppressNextArchiveSignal();
     // Legacy sessions have no delivery receipt. Reuse the established legacy
@@ -287,7 +287,7 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
 
   const backend = new AgyAcpBackend({
     cwd: process.cwd(), conversationId: initialConversationId, permissionMode: initialPermissionMode,
-    permissionHandler, model: opts.model, effort: opts.effort,
+    permissionHandler, model: opts.model, effort: opts.effort, deliverSocket: imageDelivery.socketPath,
   });
 
   // Historical ACP sessions did not opt in. A wake must preserve the original

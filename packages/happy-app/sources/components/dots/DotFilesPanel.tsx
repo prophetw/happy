@@ -420,11 +420,17 @@ function Browser({ scope, workspaces, onClose, visible, refreshKey = 0, onAttach
         if ('entry' in row) {
             const { entry } = row;
             const isBusy = busyId === entry.id;
+            const sourceLabel = entry.origin === 'backfill' || entry.taskId
+                ? '任务交付'
+                : entry.source === 'chat' ? '对话附件' : '已上传';
             return <View testID={`dot-file-row-${entry.id}`} style={card}>
-                {row.type === '图片' && inView.has(row.key) && <UploadImage dot={dot} entry={entry}
+                {row.type === '图片' && (Platform.OS === 'web' || inView.has(row.key)) && <UploadImage dot={dot} entry={entry}
                     onOpen={uri => setPreview({ kind: 'image', name: entry.name, uri })} />}
                 <Text numberOfLines={2} style={heading}>{entry.name}</Text>
-                {summary(dot.name, (entry.source === 'chat' ? '对话附件' : '已上传') + (entry.size ? ' · ' + formatAttachmentSize(entry.size) : ''))}
+                {summary(dot.name, sourceLabel + (entry.size ? ' · ' + formatAttachmentSize(entry.size) : ''))}
+                {entry.taskId && entry.taskTitle && taskLink({
+                    workspace: dot, dotId: dot.dotId, dotSessionId: dot.dotSessionId, taskId: entry.taskId, title: entry.taskTitle,
+                })}
                 <View style={actions}>
                     {button(isBusy ? '读取中…' : '查看', () => void viewDotFile(dot, entry), `查看文件：${entry.name}`, false, isBusy)}
                     {button('下载', () => void downloadEntry(dot, entry), `下载文件：${entry.name}`, false, isBusy)}

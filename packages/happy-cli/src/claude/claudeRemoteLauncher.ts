@@ -281,6 +281,9 @@ export async function claudeRemoteLauncher(
                     const isSidechain = assistantMsg.parent_tool_use_id !== undefined;
 
                     if (!isSidechain) {
+                        // Ensure turn-start is active before the 250ms UI debounce so fast
+                        // tool calls (such as `happy deliver`) see the current deliveryTurn.
+                        session.client.ensureClaudeTurnStarted?.();
                         // Top-level tool call - queue with delay
                         messageQueue.enqueue(logMessage, {
                             delay: 250,

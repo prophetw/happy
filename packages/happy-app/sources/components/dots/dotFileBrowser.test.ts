@@ -40,3 +40,20 @@ it('filters uploads, documents, deliveries and chat files by type and image task
     expect(fileType('book.XLSX')).toBe('文档');
     expect(fileType('photo', 'image/png')).toBe('图片');
 });
+
+it('matches backfilled Dot file entries by task title and classifies them as images', () => {
+    const backfilled = {
+        ...entry,
+        id: 'backfill-1',
+        ref: 'happy-file:chat/11111111-2222-3333-4444-555555555555',
+        name: '桌面收起态.png',
+        mimeType: 'image/png',
+        taskId: '3fbdfb30-ff67-4e97-b84f-2d58c1079c36',
+        taskTitle: '精简家庭影音门户导航并适配手机抽屉菜单',
+        origin: 'backfill' as const,
+    };
+    const backfillPage: FilePage = { ...page, list: { ...page.list, items: [backfilled], deliveries: [] } };
+    const rows = fileRows([backfillPage], [], () => [], '图片', '家庭影音门户');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ name: '桌面收起态.png', type: '图片', entry: { taskId: backfilled.taskId, origin: 'backfill' } });
+});

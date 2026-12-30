@@ -22,6 +22,7 @@ import { hostedHistoryEvent, readHostedStorage, saveHostedStorage, removeHostedS
 import { withLockedHostedAdmission } from './hostedDotAdmission';
 import { checkHostedAgyHome, hostedThreadHasDispatchedInput, isHostedDotRestart, isHostedDotUserStop } from './hostedDotState';
 import { attachHostedSessionHttp, createHttpHostedRelayReader, HostedRelayReadError, reconcileHostedRelaySequence, type HostedRelayExternalAnchor } from './hostedRelayReconcile';
+import { sanitizeSessionEnvironment } from '@/daemon/sessionEnvironment';
 
 export const HOSTED_DOT_LIFECYCLE_VERSION = 1 as const;
 export const HOSTED_DOT_REPORT_SUMMARIES = true;
@@ -525,7 +526,7 @@ export function startHostedDot(raw: { config: HostedDotConfig; entrypoint: strin
         const log = openSync(logPath, hostedOpenWriteAppendFlags(), 0o600);
         if (!fstatSync(log).isFile() || fstatSync(log).nlink !== 1) { closeSync(log); throw Error('hosted_lifecycle_log_invalid'); }
         let child;
-        try { child = spawn(process.execPath, [raw.entrypoint, join(b.directory, 'config.json')], { detached: true, stdio: ['ignore', log, log], env: { ...process.env, HAPPY_HOME_DIR: config.happyHome } }); }
+        try { child = spawn(process.execPath, [raw.entrypoint, join(b.directory, 'config.json')], { detached: true, stdio: ['ignore', log, log], env: { ...sanitizeSessionEnvironment(process.env), HAPPY_HOME_DIR: config.happyHome } }); }
         finally { closeSync(log); }
         child.on('error', () => { try { write(join(b.directory, 'launch-error.json'), { error: 'hosted_lifecycle_launch_failed' }); } catch {} }); child.unref();
         const owner = child.pid ? identity(child.pid, { fresh: true }) : null;

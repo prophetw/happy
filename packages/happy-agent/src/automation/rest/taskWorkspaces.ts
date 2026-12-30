@@ -242,7 +242,7 @@ export function checkoutInstructionFor(platform: NodeJS.Platform) {
 }
 export const preserveCheckoutInstruction = checkoutInstructionFor(process.platform);
 export const TASK_CLOSEOUT_INSTRUCTION_HEADER = '【任务收尾回报】';
-export const taskCloseoutInstruction = '\n\n【任务收尾回报】任务结束时直接给出精简最终答复（普通任务建议500字内，复杂任务建议1500字内；长度为软目标，不得据此砍掉必要正文或省掉真实错误、失败与限制）。优先写：结论、实际改动、关键证据/提交与部署、未完成或未验证项、必要链接及本地验收步骤；省略过程日志、大段代码和重复表格。用户有明确格式或详细报告要求时优先遵从；过程细节留在当前会话，仅在确有必要且获授权时保存独立文档并附链接。若有需交付的成品图，在本轮结束前逐张运行 happy deliver <path>（PNG/JPEG/GIF/WebP，小于 10 MB），等确认后仍给文字回报。不要交付用户输入或过程截图，不重复上传；失败请如实说明。';
+export const taskCloseoutInstruction = '\n\n【任务收尾回报】任务结束时直接给出精简最终答复（普通任务建议500字内，复杂任务建议1500字内；长度为软目标，不得据此砍掉必要正文或省掉真实错误、失败与限制）。优先写：结论、实际改动、关键证据/提交与部署、未完成或未验证项、必要链接及本地验收步骤；省略过程日志、大段代码和重复表格。用户有明确格式或详细报告要求时优先遵从；过程细节留在当前会话，仅在确有必要且获授权时保存独立文档并附链接。若有需交付的成品图（含已上传图床或报告中引用的验收截图），在本轮结束前逐张运行 happy deliver <path>（PNG/JPEG/GIF/WebP，小于 10 MB），等确认后仍给文字回报；确认后会自动出现在任务报告及对应 Dot 文件列表。如需外部图床链接可保留原图床上传与文字链接，但仅贴外链不会自动进入 Dot 文件列表；同轮重复交付同图会自动去重，不要交付用户输入或过程截图，失败请如实说明。';
 export function appendTaskCloseoutInstruction(text: string, options?: { skip?: boolean }): string {
     if (options?.skip || !text.trim() || text.includes(TASK_CLOSEOUT_INSTRUCTION_HEADER)) return text;
     return text + taskCloseoutInstruction;

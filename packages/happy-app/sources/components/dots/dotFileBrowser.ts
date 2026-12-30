@@ -32,7 +32,7 @@ export function fileRows(pages: FilePage[], images: RecentOutput[], chat: (dot: 
         const prefix = dotKey(dot);
         const seen = new Set<string>();
         const add = (entry: DotFileEntry, registered: boolean) => {
-            if (seen.has(entry.ref) || !entry.name.toLowerCase().includes(q)) return;
+            if (seen.has(entry.ref) || ![entry.name, entry.taskTitle ?? ''].some(text => text.toLowerCase().includes(q))) return;
             seen.add(entry.ref);
             rows.push({ key: prefix + entry.ref, time: Date.parse(entry.createdAt), type: fileType(entry.name, entry.mimeType),
                 name: entry.name, dot, entry, registered });

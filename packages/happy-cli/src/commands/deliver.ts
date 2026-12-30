@@ -23,6 +23,7 @@ function imageType(bytes: Buffer) {
 // could read with different privileges. The child receives no Relay credentials.
 export function startImageDelivery(session: () => Runner) {
     delete process.env.HAPPY_RECONNECT_ENCRYPTION_KEY;
+    delete process.env.HAPPY_DELIVER_SOCKET;
     const dir = process.platform === 'win32' ? undefined : mkdtempSync(join(tmpdir(), 'happy-'));
     const socketPath = dir ? join(dir, 'deliver.sock') : '\\\\.\\pipe\\happy-' + randomUUID();
     const uploads = new Map<string, Promise<SessionEnvelope>>();
@@ -69,7 +70,8 @@ export function startImageDelivery(session: () => Runner) {
     server.listen(socketPath).unref();
     process.env.HAPPY_DELIVER_SOCKET = socketPath;
     process.once('exit', cleanup);
-    return () => { server.close(); process.off('exit', cleanup); cleanup(); };
+    const stop = () => { server.close(); process.off('exit', cleanup); cleanup(); };
+    return Object.assign(stop, { socketPath });
 }
 
 export async function deliverImage(args: string[]) {

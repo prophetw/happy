@@ -23,11 +23,13 @@ const record = entry => appendFileSync(process.env.AGY_TEST_JOURNAL || 'peer.jso
 const version = process.env.AGY_TEST_VERSION || '1.5.27';
 
 if (process.argv[2] === 'acp' && process.argv[3] === '--help') {
+  if (process.env.AGY_TEST_RECORD_ENV) record({ phase: 'help', deliverSocket: process.env.HAPPY_DELIVER_SOCKET ?? null });
   console.log('Usage: agy acp [flags]');
   if (!process.env.AGY_TEST_NO_BYPASS_FLAG) console.log('  --dangerously-skip-permissions    Auto-approve all tool permission requests');
   process.exit(0);
 }
 if (args[0] === 'conversations') {
+  if (process.env.AGY_TEST_RECORD_ENV) record({ phase: 'conversations', deliverSocket: process.env.HAPPY_DELIVER_SOCKET ?? null });
   console.log(acpId + ' fixture');
   process.exit(0);
 }
@@ -50,7 +52,9 @@ frames.on('line', line => {
   const { id, method, params, result } = JSON.parse(line);
   switch (method) {
     case 'initialize':
-      record(bypass ? { args } : { method });
+      record(process.env.AGY_TEST_RECORD_ENV
+        ? { phase: 'acp', deliverSocket: process.env.HAPPY_DELIVER_SOCKET ?? null, reconnectId: process.env.HAPPY_RECONNECT_SESSION_ID ?? null }
+        : bypass ? { args } : { method });
       reply(id, { protocolVersion: Number(process.env.AGY_TEST_PROTOCOL || 1), agentInfo: { name: 'AGY fixture', version },
         agentCapabilities: { loadSession: !process.env.AGY_TEST_NO_LOAD, promptCapabilities: { image: true } } });
       break;

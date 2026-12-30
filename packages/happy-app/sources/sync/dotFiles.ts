@@ -18,6 +18,9 @@ const fileItem = z.object({
     source: z.enum(['upload', 'chat']),
     sourceSessionId: z.string(),
     createdAt: z.string(),
+    taskId: id.optional(),
+    taskTitle: z.string().optional(),
+    origin: z.enum(['backfill']).optional(),
 });
 
 const deliveryItem = z.object({

@@ -253,4 +253,37 @@ describe.runIf(process.platform !== 'win32')('AGY ACP over stdio', () => {
     backend.setPermissionMode(mode);
     await expect(backend.startSession()).rejects.toThrow(`cannot enforce permission mode "${mode}"`);
   });
+
+  it('passes only its own deliverSocket to AGY ACP and never inherits ambient cross-session sockets', async () => {
+    vi.stubEnv('AGY_TEST_RECORD_ENV', '1');
+    vi.stubEnv('HAPPY_DELIVER_SOCKET', '/tmp/ambient-other-session.sock');
+    vi.stubEnv('HAPPY_RECONNECT_SESSION_ID', 'stale-reconnect-session');
+
+    // Without explicit deliverSocket, AGY ACP must not inherit ambient HAPPY_DELIVER_SOCKET.
+    const isolated = create();
+    await isolated.backend.startSession();
+    expect(await isolated.backend.hasSavedConversation(isolated.backend.getConversationId()!)).toBe(true);
+    await isolated.backend.dispose();
+
+    // With explicit deliverSocket, only the ACP process receives it; help/list probes stay sanitized.
+    const permission = vi.fn(async () => ({ decision: 'denied' as const }));
+    const scoped = new AgyAcpBackend({
+      cwd,
+      permissionMode: 'default',
+      permissionHandler: { handleToolCall: permission },
+      deliverSocket: '/tmp/current-agy-session.sock',
+    });
+    backends.push(scoped);
+    await scoped.startSession();
+    expect(await scoped.hasSavedConversation(scoped.getConversationId()!)).toBe(true);
+
+    expect(journal().filter(event => 'phase' in event)).toEqual([
+      { phase: 'help', deliverSocket: null },
+      { phase: 'acp', deliverSocket: null, reconnectId: null },
+      { phase: 'conversations', deliverSocket: null },
+      { phase: 'help', deliverSocket: null },
+      { phase: 'acp', deliverSocket: '/tmp/current-agy-session.sock', reconnectId: null },
+      { phase: 'conversations', deliverSocket: null },
+    ]);
+  });
 });

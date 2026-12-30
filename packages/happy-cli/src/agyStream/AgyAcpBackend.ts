@@ -58,6 +58,7 @@ type Options = {
   permissionHandler: AcpPermissionHandler;
   model?: string;
   effort?: string | null;
+  deliverSocket?: string;
 };
 
 export class AgyAcpBackend {
@@ -200,6 +201,9 @@ export class AgyAcpBackend {
         HAPPY_TASK_TITLE: process.env.HAPPY_TASK_TITLE,
         HAPPY_SESSION_SLEEP_GENERATION: process.env.HAPPY_SESSION_SLEEP_GENERATION,
       };
+      const spawnEnv = this.options.deliverSocket
+        ? { ...env, HAPPY_DELIVER_SOCKET: this.options.deliverSocket }
+        : env;
       const { stdout, stderr } = await promisify(execFile)(command, ['acp', '--help'], {
         cwd: this.options.cwd, env, timeout: 5000, maxBuffer: 64 * 1024,
       });
@@ -217,7 +221,7 @@ export class AgyAcpBackend {
         command,
         args,
         cwd: this.options.cwd,
-        spawnEnv: env,
+        spawnEnv,
         resumeSessionId: this.id,
         startupAttempts: 1,
         strictPermissions: true,
@@ -364,7 +368,7 @@ export class AgyAcpBackend {
   async hasSavedConversation(id: string): Promise<boolean> {
     if (this.id !== id || !/^[a-f0-9-]{36}$/i.test(id)) return false;
     const { stdout } = await promisify(execFile)(resolveAgyBin(), ['conversations', 'list', '--limit', '0'], {
-      cwd: this.options.cwd, timeout: 10_000, maxBuffer: 8 * 1024 * 1024,
+      cwd: this.options.cwd, env: sanitizeSessionEnvironment(), timeout: 10_000, maxBuffer: 8 * 1024 * 1024,
     });
     return stdout.split('\n').some(line => line.trim().split(/\s+/, 1)[0] === id);
   }

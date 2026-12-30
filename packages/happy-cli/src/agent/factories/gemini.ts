@@ -13,6 +13,7 @@ import type { AgentBackend, McpServerConfig, AgentFactoryOptions } from '../core
 import { agentRegistry } from '../core';
 import { geminiTransport } from '../transport';
 import { logger } from '@/ui/logger';
+import { sanitizeSessionEnvironment } from '@/daemon/sessionEnvironment';
 import { 
   GEMINI_API_KEY_ENV, 
   GOOGLE_API_KEY_ENV, 
@@ -127,7 +128,8 @@ export function createGeminiBackend(options: GeminiBackendOptions): GeminiBacken
     cwd: options.cwd,
     command: geminiCommand,
     args: geminiArgs,
-    env: {
+    spawnEnv: {
+      ...sanitizeSessionEnvironment(),
       ...options.env,
       ...(apiKey ? { [GEMINI_API_KEY_ENV]: apiKey, [GOOGLE_API_KEY_ENV]: apiKey } : {}),
       // Pass model via env var - gemini CLI reads GEMINI_MODEL automatically
