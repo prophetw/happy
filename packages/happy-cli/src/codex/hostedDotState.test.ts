@@ -116,7 +116,8 @@ it('links interleaved and late report blocks by native turn, preserves batches a
         const a = randomUUID(), b = randomUUID(), c = randomUUID();
         const one = 'task-' + '1'.repeat(64), two = 'task-' + '2'.repeat(64);
         const base = { origin: 'task-result', epoch: state.epoch, delivery: 'queue', status: 'completed', text: '同名调查' } as const;
-        state.inputs.push({ ...base, id: one, turnId: 'first', eventMeta: { eventKind: 'result', taskIds: [a,b,a] } },
+        const summaries = [{ id: a, title: '独立任务', projectID: 'project', at: new Date().toISOString() }];
+        state.inputs.push({ ...base, reportSummaries: summaries, id: one, turnId: 'first', eventMeta: { eventKind: 'result', taskIds: [a,b,a] } },
             { ...base, id: two, turnId: 'second', eventMeta: { eventKind: 'result', taskId: c } },
             { ...base, id: 'legacy', turnId: 'old' });
         for (const turn of ['second','first','old','chat']) {
@@ -125,7 +126,7 @@ it('links interleaved and late report blocks by native turn, preserves batches a
             expect(addOutput(state, envelope)).toBe(false);
         }
         expect(state.outputs.map(row => (row.envelope as any).ev.dotReport)).toEqual([
-            { eventId: two, taskIds: [c] }, { eventId: one, taskIds: [a,b] }, undefined, undefined,
+            { eventId: two, taskIds: [c] }, { eventId: one, taskIds: [a,b], summaries }, undefined, undefined,
         ]);
     } finally { rmSync(dir, { recursive: true, force: true }); }
 });

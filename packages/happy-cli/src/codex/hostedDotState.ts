@@ -2,7 +2,7 @@ import { existsSync, lstatSync, openSync, closeSync, fsyncSync, readFileSync, wr
 import { join } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { z } from 'zod';
-import { DotWorkReferenceSchema, DotConfirmationActionSchema, DotDispatchOverrideSchema, type SessionEnvelope } from '@slopus/happy-wire';
+import { DotReportSummariesSchema, DotWorkReferenceSchema, DotConfirmationActionSchema, DotDispatchOverrideSchema, type SessionEnvelope } from '@slopus/happy-wire';
 import { hostedAbsolutePathSchema, isHostedPrivateFileStat, readHostedProcessIdentity } from './hostedPlatform';
 import { readHostedStorage, hostedHistoryOutput, hostedStorageReadDirectory, assertHostedStorageReadyForStart, HOSTED_INPUT_MAX_ROWS, HOSTED_OUTPUT_MAX_ROWS } from './hostedDotStorage';
 
@@ -144,6 +144,7 @@ const Input = z.object({ epoch: z.number().int().nonnegative().default(0), deliv
     forwarded: z.literal(true).optional(),
     displayTextMismatch: z.literal(true).optional(),
     eventMeta: HostedTaskEventMeta.optional(),
+    reportSummaries: DotReportSummariesSchema.optional(),
     attachments: z.array(HostedAttachmentRef).max(HOSTED_MAX_ATTACHMENTS_PER_MESSAGE).optional(),
     droppedAttachments: z.number().int().positive().optional(),
     status: z.enum(['queued', 'dispatching', 'accepted', 'completed', 'interrupted', 'failed', 'unknown', 'rejected']),
@@ -410,7 +411,12 @@ export function addOutput(state: HostedState, envelope: SessionEnvelope): boolea
         const meta = row?.eventMeta;
         const ids = meta?.taskIds ?? (meta?.taskId ? [meta.taskId] : []);
         if (row && meta?.eventKind === 'result' && ids.length && (!meta.taskId || ids.includes(meta.taskId))) {
-            envelope = { ...envelope, ev: { ...ev, dotReport: { eventId: row.id, taskIds: [...new Set(ids)] } } };
+            // The first chunk and final snapshot can each start a transcript. Avoid
+            // repeating a batch of titles on every intermediate token.
+            if (!row.reportSummaries || !ev.textOffset || ev.textSnapshot) {
+                envelope = { ...envelope, ev: { ...ev, dotReport: { eventId: row.id, taskIds: [...new Set(ids)],
+                    ...(row.reportSummaries && { summaries: row.reportSummaries }) } } };
+            }
         }
     }
     state.outputs.push({ localId, envelope, sent: false });
@@ -427,6 +433,7 @@ export const HostedTaskEvent = z.strictObject({
     epoch: z.number().int().nonnegative(),
     createdAt: z.string().datetime(),
     text: z.string().min(1).max(18000),
+    reportSummaries: DotReportSummariesSchema.optional(),
     eventKind: HostedTaskEventKind.optional(),
     mandateId: z.string().uuid().optional(),
     taskId: z.string().uuid().optional(),

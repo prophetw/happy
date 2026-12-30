@@ -24,6 +24,7 @@ import { checkHostedAgyHome, hostedThreadHasDispatchedInput, isHostedDotRestart,
 import { attachHostedSessionHttp, createHttpHostedRelayReader, HostedRelayReadError, reconcileHostedRelaySequence, type HostedRelayExternalAnchor } from './hostedRelayReconcile';
 
 export const HOSTED_DOT_LIFECYCLE_VERSION = 1 as const;
+export const HOSTED_DOT_REPORT_SUMMARIES = true;
 const integer = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const Binding = z.strictObject({ directory: hostedAbsolutePathSchema, dotId: z.string().uuid(), sessionId: z.string().min(1) });
 export type HostedDotBinding = z.infer<typeof Binding>;

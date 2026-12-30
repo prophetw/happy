@@ -24,7 +24,13 @@ export const DotWorkReferenceSchema = z.object({
     id: z.string().uuid(), version: z.string().uuid(), label: z.string().min(1).max(240),
 });
 export type DotWorkReference = z.infer<typeof DotWorkReferenceSchema>;
+// Display only. Actions and the full report still require a workspace read.
+export const DotReportSummariesSchema = z.array(z.object({
+    id: z.string().uuid(), title: z.string().max(200), projectID: z.string().max(128),
+    at: z.string().datetime(), imageCount: z.number().int().min(0).max(128).optional(),
+})).max(16);
 export const DotReportSchema = z.object({
+    summaries: DotReportSummariesSchema.optional().catch(undefined),
     eventId: z.string().regex(/^task-[a-f0-9]{64}$/),
     taskIds: z.array(z.string().uuid()).min(1).max(64),
 });

@@ -106,6 +106,7 @@ export class HostedTaskInbox {
             };
             const row: HostedState['inputs'][number] = { id: event.id, epoch: event.epoch, origin: 'task-result',
                 delivery: 'queue', text: event.text, status: 'queued',
+                ...(event.reportSummaries && { reportSummaries: event.reportSummaries }),
                 ...(Object.keys(eventMeta).length ? { eventMeta } : {}) };
             const bytes = Buffer.byteLength(JSON.stringify(row)) + 1;
             if (state.inputs.length >= HOSTED_INPUT_MAX_ROWS || journalBytes + bytes >= availableBytes) { result.deferred++; continue; }
