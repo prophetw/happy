@@ -81,10 +81,13 @@ export function archiveSessionAttention(tx: Tx, userId: string, sessionId: strin
 export async function listSessionAttention(userId: string) {
     // Join the account KV keys to the session rows in one snapshot. Missing
     // sessions and archived/inactive ordinary sessions never contribute.
+    // Extract the ID from the prefix-filtered key so PGlite can probe the session
+    // primary key instead of scanning the account once per attention record.
     const records = await db.$queryRaw<Array<{ sessionId: string; active: boolean; value: Uint8Array }>>`
         SELECT s."id" AS "sessionId", s."active", k."value"
         FROM "UserKVStore" k
-        JOIN "Session" s ON s."accountId" = k."accountId" AND k."key" = ${SESSION_ATTENTION_PREFIX} || s."id"
+        JOIN "Session" s ON s."accountId" = k."accountId"
+            AND s."id" = substr(k."key", length(${SESSION_ATTENTION_PREFIX}::text) + 1)
         WHERE k."accountId" = ${userId} AND k."key" LIKE ${SESSION_ATTENTION_PREFIX + '%'} AND k."value" IS NOT NULL
     `;
     return records.flatMap(({ sessionId, active, value: raw }) => {
