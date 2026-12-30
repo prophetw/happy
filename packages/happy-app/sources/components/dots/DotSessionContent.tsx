@@ -3,6 +3,7 @@ import { DotInboxContext, disposition, workLabel, workReferenceLabel, type Inbox
 import type { InboxChange } from '@/sync/dotsWorkspaceCommand';
 import type { DotWorkReference } from '@slopus/happy-wire';
 import { DotSearch } from './DotSearch';
+import { dispatchReceiptText } from './dispatchReceiptText';
 import { speedLabel } from './CodexSpeedPicker';
 import { DotTaskTiming } from './DotTaskTiming';
 import { canSupplement, DotWorkSupplement } from './DotWorkSupplement';
@@ -104,17 +105,6 @@ function taskWorkspaceSummary(execution?: {
     if (execution.reclaimState === 'waiting' || execution.workspaceState === 'retiring') return '工作区正在自动收尾';
     return execution.reclaimPolicy === 'automatic' ? '工作区可自动回收' : '工作区回收方式待确认';
 }
-
-const dispatchSourceLabels: Record<string, string> = {
-    override: '本轮单次覆盖',
-    directive: '首行 /dispatch',
-    spoken: '自然语言指定',
-    pending: '待办延续选择',
-    defaults: '本机默认配置',
-    worker: '跟随 Worker 默认',
-    tool: '自动选择',
-    ambient: '既有授权上下文',
-};
 
 export type DotComposerDispatchBridge = {
     dispatchBar: React.ReactNode;
@@ -1259,19 +1249,16 @@ export function DotSessionContent({ session, metadata, active, children, search,
             {!workView.followTotal && !workView.currentTotal && !workView.attentionTotal && <Text style={muted}>暂无当前工作</Text>}
         </>}
     </>;
-    const taskDetails = !simple && selectedTask && (selectedTask.dispatchOptions || selectedTask.dispatchSource || selectedTask.projectID || selectedTask.execution || taskExecutionDirectory) && <>
+    const config = selectedTask?.dispatchOptions;
+    const selectionText = selectedTask && (selectedTask.dispatchSelection || !simple && (config || selectedTask.dispatchSource || selectedTask.createRequestID))
+        ? [dispatchReceiptText(selectedTask), [
+            config?.speed && `所选速度 ${speedLabel(config.speed)}`,
+            config?.permissionMode && dotPermissionModeLabel(config.agent, config.permissionMode),
+        ].filter(Boolean).join(' / ')].filter(Boolean).join('\n')
+        : undefined;
+    const taskDetails = !simple && selectedTask && (selectedTask.projectID || selectedTask.execution || taskExecutionDirectory) && <>
         {compactPanel && action(showTaskDetails ? '收起技术详情' : '查看技术详情', () => setShowTaskDetails(value => !value), false, true)}
         {(!compactPanel || showTaskDetails) && <>
-            {selectedTask.dispatchOptions && <Text style={muted}>{selectedTask.dispatchOptions.confirmed ? '执行回执' : '派活参数'}：{[
-                selectedTask.dispatchOptions.agent,
-                selectedTask.dispatchOptions.model,
-                selectedTask.dispatchOptions.effort,
-                selectedTask.dispatchOptions.speed && `所选速度 ${speedLabel(selectedTask.dispatchOptions.speed)}`,
-                selectedTask.dispatchOptions.permissionMode
-                    ? dotPermissionModeLabel(selectedTask.dispatchOptions.agent, selectedTask.dispatchOptions.permissionMode)
-                    : undefined,
-            ].filter(Boolean).join(' / ')}{selectedTask.dispatchSource ? `（来源：${dispatchSourceLabels[selectedTask.dispatchSource] ?? selectedTask.dispatchSource}）` : ''}{(!selectedTask.dispatchOptions.confirmed && (!selectedTask.dispatchOptions.model || !selectedTask.dispatchOptions.effort)) ? '（未指定项由执行机决定）' : ''}</Text>}
-            {!selectedTask.dispatchOptions && selectedTask.dispatchSource && <Text style={muted}>配置来源：{dispatchSourceLabels[selectedTask.dispatchSource] ?? selectedTask.dispatchSource}</Text>}
             {selectedTask.projectID && <Text style={muted}>项目：{selectedTask.projectID}</Text>}
             {taskExecutionDirectory && <Text selectable style={muted}>执行目录：{taskExecutionDirectory}</Text>}
             {selectedTask.execution && <>
@@ -1558,16 +1545,8 @@ export function DotSessionContent({ session, metadata, active, children, search,
             ) : null}
             {taskMachineID && <Text testID="dot-work-execution-machine" selectable style={muted}>执行机器 · {formatMachineLabel(taskMachineID, taskMachine?.metadata)}{isTaskController ? ' [主控机]' : ''}</Text>}
             {!simple && taskExecutionDirectory && <Text testID="dot-work-execution-directory" selectable style={muted}>执行目录 · {taskExecutionDirectory}</Text>}
-            {!simple && selectedTask.dispatchOptions && <Text testID="dot-work-execution-config" style={muted}>
-                {selectedTask.dispatchOptions.confirmed ? '实际执行配置（已确认）' : '派活配置'} · {[
-                    selectedTask.dispatchOptions.agent,
-                    selectedTask.dispatchOptions.model,
-                    selectedTask.dispatchOptions.effort,
-                    selectedTask.dispatchOptions.speed && `所选速度 ${speedLabel(selectedTask.dispatchOptions.speed)}`,
-                    selectedTask.dispatchOptions.permissionMode
-                        ? dotPermissionModeLabel(selectedTask.dispatchOptions.agent, selectedTask.dispatchOptions.permissionMode)
-                        : undefined,
-                ].filter(Boolean).join(' / ')}{selectedTask.dispatchSource ? ` · ${dispatchSourceLabels[selectedTask.dispatchSource] ?? selectedTask.dispatchSource}` : ''}
+            {selectionText && <Text testID="dot-work-execution-config" selectable style={muted}>
+                {selectionText}
             </Text>}
             {!selectedWorkspaceReleased && !ownerReleased && selectedTask.execution?.mode === 'worktree' &&
                 <Text style={muted}>{taskWorkspaceSummary(selectedTask.execution)}</Text>}

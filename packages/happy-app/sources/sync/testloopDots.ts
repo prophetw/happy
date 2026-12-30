@@ -106,6 +106,15 @@ export function dispatchModelEfforts(catalog: DispatchCatalog | null | undefined
     return { values: values ?? [], defaultEffort: defaultCodeBuddyEffort(values), known: values !== undefined };
 }
 
+const selectionFields = z.object({ agent: launchID.optional(), model: launchModel.optional(), effort: launchID.optional() });
+const fieldSource = z.enum(['single', 'pending', 'dot', 'machine', 'account', 'auto', 'fixed', 'worker', 'catalog', 'unknown']);
+const dispatchSelection = z.object({
+    suggestion: selectionFields, host: selectionFields, worker: selectionFields.optional(), mismatched: z.boolean().optional(),
+    sources: z.object({ agent: fieldSource, model: fieldSource, effort: fieldSource }),
+    filtered: z.enum(['fixed', 'agent']).optional(),
+    incompatibleEffort: fieldSource.optional(),
+    savedAgentScope: z.enum(['machine', 'account']).optional(),
+});
 const dispatchOptions = dotDispatchDefaults.partial().extend({ confirmed: z.boolean() });
 const dotAgentSchema = z.enum(['codex', 'claude', 'agy']);
 export type DotConversationAgent = z.infer<typeof dotAgentSchema>;
@@ -378,7 +387,7 @@ export const workDetail = workSummary.extend({
     canContinueInNewSession: z.boolean().optional(), continuationOfTaskId: uuid.optional(), continuation: continuation.optional(),
     createdAt: z.string().optional(), updatedAt: z.string().optional(),
     canRestore: z.boolean().optional(), workSection: z.enum(['attention', 'current', 'history', 'follow']).optional(),
-    dispatchOptions: dispatchOptions.optional(),
+    dispatchOptions: dispatchOptions.optional(), dispatchSelection: dispatchSelection.optional(),
     dispatchSource: z.enum(['override', 'directive', 'spoken', 'pending', 'defaults', 'worker', 'tool', 'ambient']).optional(),
     executionMachineID: dispatchTargetID.optional(),
     executionDirectory: z.string().max(4096).optional(),
