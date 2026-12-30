@@ -177,7 +177,7 @@ CLI、系统 Worker、Control、Owner、Relay、单机镜像和 TestLoop 宿主�
 
 一次交付只操作一个目标。统一顺序为 build → check → rehearse → publish → live → 业务验收 → accept。发布成功时先记录 `$O/published.json`，保留候选。仅在验收人核实实际交付和恢复能力后执行 accept。发布、回退和验收结束后通过 `.published` 唤醒 TestLoop 原有维护服务。业务验收与制品退役各自核验，维护不会代写 accept。
 
-`scripts/happy-release maintain` 只预演，追加 `apply` 执行。未发布、失败或中断的请求至少等待 24 小时。核查构建身份、发布锁、交付回执、引用和内容后才释放可再生制品。旧临时克隆仅核实并回收已推送干净检出的依赖，保留源码。已发布未验收的 Web、Windows 和 8989 重复副本保留至少 24 小时，再凭发布回执、交付清单等复查。Windows 与 8989 从实际在服入口沿交接记录回溯，缺失验收时独立核验可恢复性。8989 同时读取服务目录与进程工作目录。OTA 通过原项目和分支在线核对恢复组，远端不明则保留。每次操作输出分配块新增估计、回收量、净变动和整盘余量，异步回收明细以 `testloop-dot-releases/lifecycle-status.json` 为准。
+`scripts/happy-release maintain` 只预演，追加 `apply` 执行。有完整请求、源码和退出证据的终态失败构建默认立即回收无引用的 `artifact/`，保留诊断与回执。可用 `DOT_FAILED_RETENTION_HOURS` 或 `failedRetentionHours` 延长等待时间。中断或证据不足的构建仍至少等 24 小时。未发布的 8989 成功候选按可用空间默认保留最近 1 至 2 份，最长按原过期策略复查。核查构建身份、发布锁、交付回执、引用和内容后才释放可再生制品。旧临时克隆仅核实并回收已推送干净检出的依赖，保留源码。已发布未验收的 Web、Windows 和 8989 重复副本保留至少 24 小时，再凭发布回执、交付清单等复查。Windows 与 8989 从实际在服入口沿交接记录回溯，缺失验收时独立核验可恢复性。8989 同时读取服务目录与进程工作目录。已核验的 8989 固定目录和本地 OTA 导出默认保留当前及两个前版，超额无需等满 24 小时。OTA 通过原项目、分支和运行时在线核对恢复组，远端不明则保留。仅处理本地导出，不删除远端更新或下载包。每次操作输出分配块新增估计、回收量、净变动和整盘余量，异步回收明细以 `testloop-dot-releases/lifecycle-status.json` 为准。
 
 ### 登记验收
 
@@ -233,11 +233,11 @@ scripts/happy-release e2e gc
 scripts/happy-release containers gc
 ```
 
-- `scripts/happy-release maintain [apply]` 以分域容错方式统一覆盖 `web`、`8989`、`windows`、`android`、`ios`、`testflight`、失败/中断未发布构建（按 `build-status.json` 保留至少 24 小时后仅释 `artifact/` 并保留日志与状态）、`e2e`、`web-assets`（兼容 `web-retry*.json` 回执哈希）及一次性测试容器；单个目标锁忙或证据不全仅跳过该目标，不阻断其余目标。`web publish` 统一经 TestLoop `prepare-web` 暂存以防产生验收链空洞。
+- `scripts/happy-release maintain [apply]` 以分域容错方式统一覆盖 `web`、`8989`、`windows`、`android`、`ios`、`testflight`、失败/中断未发布构建（按 `build-status.json` 核验退出与归属后仅释 `artifact/` 并保留日志与状态）、`e2e`、`web-assets`（兼容 `web-retry*.json` 回执哈希）及一次性测试容器；单个目标锁忙或证据不全仅跳过该目标，不阻断其余目标。`web publish` 统一经 TestLoop `prepare-web` 暂存以防产生验收链空洞。
 - 低空间阈值可通过 `DOT_LOW_SPACE_WARN_GIB`（默认 100）与 `DOT_LOW_SPACE_CRIT_GIB`（默认 50）配置，仅写入维护输出，不向外发消息。
 
 - 建议每日盘点一次 E2E 与容器，每周盘点 Web 缓存。可以由现有调度器在已授权范围内执行，不自动安装定时任务。
-- Web 网关对 _expo 和 assets 使用一年 immutable 缓存。只考虑 TestLoop 已正式退役超过 **400 天**、文件也超过 400 天、无未退役或近期清单引用的 _expo/static/js/web 哈希 JS。再核对实际首页和连续两份冷备。保留其它静态资源、下载和未知文件。历史退役凭据矛盾会停止整批。
+- Web 网关对 _expo 和 assets 使用一年 immutable 缓存。只考虑 TestLoop 已正式退役超过保留期、文件也超过保留期（`DOT_WEB_ASSET_RETENTION_DAYS` 默认 30 天，最少 7 天）、无未退役或近期清单引用的 _expo/static/js/web 哈希 JS。再核对实际首页和连续两份冷备。保留其它静态资源、下载和未知文件。历史退役凭据矛盾会停止整批。
 - Happy 和 TestLoop 的 `.e2e-artifacts/happy-test-*` 仅供可丢弃的测试输出。测试负责人先把有效证据归档到独立保留位置。确认任务结束、无引用且不再需要目录内任何文件后，才在私有目录登记下列 finish。保留 **30 天**，内容变化后停止。其它历史目录没有自动过期权限。
 - 一次性测试容器在创建时指定 `--label com.prophetw.happy.disposable=e2e-v1` 和 `--name happy-test-唯一小写编号`。仅回收退出码 0、已退出 **7 天**、无挂载、无重启策略、无活动任务引用的容器，按完整 ID 再次核对并普通 rm。失败容器、未标记 Compose 项目、镜像、卷和网络保留。不要把标签加到业务容器上。
 

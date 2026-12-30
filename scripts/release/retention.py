@@ -285,7 +285,7 @@ def versions(target, current, remote=None, maintenance=False, now=None):
         require(commit not in seen, '恢复链重复版本')
         seen.add(commit)
         pins.append(proof)
-        recent = maintenance and not (out/'accepted.json').exists() and (
+        recent = maintenance and target != '8989' and not (out/'accepted.json').exists() and (
             (time.time() if now is None else now) - (out/'published.json').stat().st_mtime < s.DAY)
         if len(seen) <= keep or recent:
             s.emit(path=str(dest), retained=kept_label if len(seen) <= keep else '发布后保留 24 小时', sourceSHA=commit)
@@ -1016,7 +1016,8 @@ def redundant(target, now, skipped, request=None):
             if target == 'web':
                 require(not os.path.lexists(path.parent / '.keep'), '发布请求标记保留')
             accepted = target == '8989' and not aside and accepted_8989_copy(out, pub)
-            require(age >= s.DAY or accepted or (target == 'web' and age >= 3600 and accepted_web_copy(path, rec, pub, now)),
+            require(target.endswith('-ota') or age >= s.DAY or accepted or
+                    (target == 'web' and age >= 3600 and accepted_web_copy(path, rec, pub, now)),
                     '发布后保留 24 小时，已验收 Web 构建副本至少保留 1 小时' if target == 'web' else '发布后保留 24 小时')
             meta = sealed_build(out, target, seal)
             commit = meta['sourceSHA']
@@ -1201,7 +1202,7 @@ def _maintain(apply=False, now=None):
         except Exception as exc:
             summary['skipped'].append(dict(category=cat, reason=str(exc)))
 
-    # Failed / abandoned unpublished builds (>=24h retention), fault-isolated per build
+    # Confirmed failures release artifacts immediately. Ambiguous exits retain their grace.
     cat = 'failed-builds'
     summary['reclaimedByCategory'][cat] = 0
     summary['estimatedByCategory'][cat] = 0

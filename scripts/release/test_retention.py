@@ -311,7 +311,16 @@ class Rotation(unittest.TestCase):
                 if cmd[0] != 'git':
                     return real(cmd, **kw)
             with patch.object(p.subprocess, 'run', side_effect=run):
-                versions = [self.release(i,'8989') for i in range(1,6)]
+                versions = [self.release(i,'8989',accept=False) for i in range(1,6)]
+                jobs = lambda: r.versions('8989', versions[-1].request, None, True, time.time())
+                self.assertIn(s.FIXED/('2'*40), jobs())
+                self.assertGreater(s.collect(jobs, automatic=True), 0)
+                self.assertFalse(jobs())
+                for a in versions[2:]:
+                    self.rev = m.read(a.out/'release.json')['sourceSHA']
+                    r.confirm(a)
+                self.rev = '5'*40
+                r.collect(versions[4], True)
                 # 8989 retains current (5) and two verified predecessors.
                 self.assertTrue((s.FIXED/('5'*40)).exists())
                 self.assertTrue((s.FIXED/('4'*40)).exists())
@@ -425,6 +434,16 @@ class Rotation(unittest.TestCase):
             return d
 
         recent_fail = mk('fail-recent', {'state': 'failed', 'failedAt': now - 3600})
+        def failed(name, pid=99999999):
+            return mk(name, dict(target='windows', request=name, sourceSHA='a'*40, pid=pid,
+                                 state='failed', error='build error', failedAt=now-1))
+        terminal = failed('terminal')
+        live = failed('still-running', os.getpid())
+        pinned = failed('pinned')
+        (pinned/'.keep').touch()
+        with patch.dict(os.environ, {'DOT_FAILED_RETENTION_HOURS':'1'}):
+            self.assertNotIn(terminal/'artifact', s.failed_builds(['windows'],now=now)[0])
+        self.assertIn(terminal/'artifact', s.failed_builds(['windows'],now=now)[0])
         old_fail = mk('fail-old', {'state': 'failed', 'failedAt': now - 90000})
         running = mk('active-build', {'state': 'building', 'pid': os.getpid(), 'startedAt': now - 90000})
         interrupted = mk('dead-build', {'state': 'building', 'pid': 99999999, 'startedAt': now - 90000})
@@ -432,6 +451,11 @@ class Rotation(unittest.TestCase):
         with patch.object(s, 'output', return_value=''):
             res1 = r.maintain(apply=True, now=now)
         self.assertTrue((recent_fail / 'artifact').exists())
+        self.assertFalse((terminal/'artifact').exists())
+        self.assertEqual(m.read(terminal/'build-status.json')['error'], 'build error')
+        self.assertTrue((terminal/'build.log').exists())
+        self.assertTrue((live/'artifact').exists())
+        self.assertTrue((pinned/'artifact').exists())
         self.assertFalse((old_fail / 'artifact').exists())
         self.assertTrue((old_fail / 'build.log').exists())
         self.assertTrue((old_fail / 'build-status.json').exists())
@@ -648,6 +672,10 @@ class Rotation(unittest.TestCase):
             r.published(a,m.read(a.out/'release.json'))
             r.confirm(a)
             versions.append(a)
+        with patch.object(r, 'ota_history', return_value=['4','3','2','1']):
+            self.assertEqual(set(r.redundant('ios-ota',time.time(),[])), {versions[0].out/'artifact'})
+        with patch.object(r, 'ota_history', side_effect=ValueError('offline')):
+            self.assertFalse(r.redundant('ios-ota',time.time(),[]))
         a.remote = [group(4),group(3)]
         with self.assertRaisesRegex(ValueError, 'OTA'):
             r.collect(a, True)

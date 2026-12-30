@@ -86,13 +86,13 @@ def low_space_status(free_bytes=None):
     }
 
 
-def failed_retention_seconds():
+def failed_retention_seconds(*, terminal=False):
     cfg = _read_lifecycle_config()
     hours = _positive_number(
         os.environ.get('DOT_FAILED_RETENTION_HOURS') or os.environ.get('HAPPY_FAILED_RETENTION_HOURS') or cfg.get('failedRetentionHours'),
-        24.0,
+        0.0 if terminal else 24.0,
     )
-    return max(24.0, hours) * 3600.0
+    return (hours if terminal else max(24.0, hours)) * 3600.0
 
 
 def unpublished_8989_keep_count():
@@ -559,7 +559,7 @@ def _referenced_8989_commits():
 
 
 def failed_builds(targets, now=None, record_interrupted=False, only=None, quick_locked=False):
-    """Select artifact/ trees from failed or interrupted unpublished builds after >=24h."""
+    """Release terminal failed exports; interrupted or ambiguous builds retain their grace."""
     now = time.time() if now is None else now
     retention = failed_retention_seconds()
     jobs = {}
@@ -597,10 +597,6 @@ def failed_builds(targets, now=None, record_interrupted=False, only=None, quick_
                     cstate = crec.get('state')
                     if cstate == 'built' and crec.get('target') == '8989' and crec.get('request') == cand.name and isinstance(crec.get('finishedAt'), (int, float)):
                         ts = max(float(crec['finishedAt']), cand_status.stat().st_mtime)
-                        if now - ts < retention:
-                            ranked_8989.append((ts, cand.name))
-                    elif cstate == 'failed' and isinstance(crec.get('failedAt'), (int, float)):
-                        ts = float(crec['failedAt'])
                         if now - ts < retention:
                             ranked_8989.append((ts, cand.name))
                 except Exception:
@@ -786,12 +782,19 @@ def failed_builds(targets, now=None, record_interrupted=False, only=None, quick_
             if not isinstance(failed_at, (int, float)):
                 skipped.append({'target': target, 'path': str(d), 'reason': '失败记录缺少 failedAt 时间戳'})
                 continue
-            capped_failed_8989 = target == '8989' and d.name in excess_8989_names
-            if now - failed_at < retention and not capped_failed_8989:
-                remain_h = round((retention - (now - failed_at)) / 3600.0, 2)
-                skipped.append({'target': target, 'path': str(d), 'reason': f'失败构建保留未满 24 小时（剩余约 {remain_h}h）'})
+            if (_pid_alive(rec.get('pid')) or os.path.lexists(DOWNLOADS/target/d.name)
+                    or os.path.lexists(TESTLOOP/d.name)):
+                skipped.append(dict(target=target, path=str(d), reason='失败构建仍有进程或交付引用'))
                 continue
-            if capped_failed_8989:
+            terminal = (rec.get('state') == 'failed' and rec.get('error') != 'interrupted_process_exited'
+                        and rec.get('target') == target and rec.get('request') == d.name
+                        and re.fullmatch('[0-9a-f]{40}', str(rec.get('sourceSHA')))
+                        and isinstance(rec.get('pid'), int) and rec['pid'] > 0)
+            wait = failed_retention_seconds(terminal=True) if terminal else retention
+            if not 0 < failed_at <= now - wait:
+                skipped.append(dict(target=target, path=str(d), reason='失败时间异常或仍在保留期内'))
+                continue
+            if target == '8989':
                 if not quick_locked and _quick_release_lock_busy():
                     skipped.append({'target': target, 'path': str(d), 'reason': 'dot-quick-release 运行中，保留候选'})
                     continue
