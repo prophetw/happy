@@ -20,6 +20,25 @@ const base = '/happy-control/v1';
 const localOrigin = 'http://localhost:8989';
 const create = (r: any, grant: string, requestID = 'create1') => r.client.request('POST', '/tasks', { requestID, machineID: 'machineA', projectID: 'projectA' }, grant);
 
+it('publishes new sessions without scanning intents and still recovers older sessions on a miss', async () => {
+    const r = await setup(), grant = await r.connect();
+    await r.startWorker();
+    const old = (await create(r, grant, 'old')).data.sessionID;
+    await r.restartGateway();
+    await r.startWorker();
+    const list = vi.spyOn(r.gateway.store, 'list');
+    const historyReads = () => list.mock.calls.filter(([key]) => key === `intent:${grant}:`).length;
+    const status = (id: string) => r.client.request('GET', `/sessions/${id}/status?view=compact`, undefined, grant);
+    const fresh = (await create(r, grant, 'fresh')).data.sessionID;
+    expect((await status(fresh)).ok).toBe(true);
+    expect(historyReads()).toBe(0);
+    expect((await status(old)).ok).toBe(true);
+    expect((await status('foreign')).error.code).toBe('SCOPE_DENIED');
+    expect(historyReads()).toBe(1);
+    expect((await create(r, grant, 'old')).data.sessionID).toBe(old);
+    expect(r.spawnCount).toBe(2);
+});
+
 it('serves another session status and receipt while four reports and a status are stalled', async () => {
     const r = await setup({ timeoutMs: 2500, workerIntervalMs: 10 }), grant = await r.connect({ sessionIDs: ['existing'] });
     await r.startWorker();

@@ -228,15 +228,11 @@ export function createGateway(options: GatewayOptions) {
         const c = activeConnection(req, method);
         grants.checkMethod(c, method); return c;
     }
-    const createdSessions = new Map<string, Set<string>>();
+    const createdSessions = new Map<string, { ids: Set<string>; historyLoaded: boolean }>();
     const sessionsForGrant = (grantID: string) => {
         let known = createdSessions.get(grantID);
         if (!known) {
-            known = new Set<string>();
-            // After a restart the first operation may be a new create or a late receipt.
-            for (const item of store.list<Intent>(`intent:${grantID}:`)) {
-                if (item.method === 'tasks.create' && item.grantID === grantID && item.sessionID) known.add(item.sessionID);
-            }
+            known = { ids: new Set<string>(), historyLoaded: false };
             createdSessions.set(grantID, known);
         }
         return known;
@@ -244,7 +240,16 @@ export function createGateway(options: GatewayOptions) {
     const intentKey = (c: Connection, requestID: string) => `intent:${c.id}:${requestID}`;
     function target(c: Connection, sessionID: string) {
         if (c.sessionIDs.includes(sessionID)) return;
-        if (!sessionsForGrant(c.id).has(sessionID)) throw new ApiError('SCOPE_DENIED', 403);
+        const known = sessionsForGrant(c.id);
+        // A fresh receipt proves only its own session. Recover older sessions
+        // on the first miss, not while publishing a new receipt after restart.
+        if (!known.ids.has(sessionID) && !known.historyLoaded) {
+            for (const item of store.list<Intent>(`intent:${c.id}:`)) {
+                if (item.method === 'tasks.create' && item.grantID === c.id && item.sessionID) known.ids.add(item.sessionID);
+            }
+            known.historyLoaded = true;
+        }
+        if (!known.ids.has(sessionID)) throw new ApiError('SCOPE_DENIED', 403);
     }
     const pendingReceipt = (intent: Intent) => ({ requestID: intent.requestID, sessionID: intent.sessionID,
         state: 'pending', safeToRetrySameRequestID: true,
@@ -400,12 +405,11 @@ export function createGateway(options: GatewayOptions) {
                 return ok(pendingReceipt(record));
             }
             if (record && intent && record.claimID === intent.claimID) {
-                if (typeof result.data.sessionID === 'string') {
-                    record.sessionID = identifier.parse(result.data.sessionID);
-                    if (record.method === 'tasks.create') sessionsForGrant(c.id).add(record.sessionID);
-                }
+                const sessionID = typeof result.data.sessionID === 'string' ? identifier.parse(result.data.sessionID) : undefined;
+                if (sessionID) record.sessionID = sessionID;
                 record.state = typeof result.data.state === 'string' ? result.data.state : 'unknown';
                 store.set(intentKey(c, record.requestID), record);
+                if (record.method === 'tasks.create' && sessionID) sessionsForGrant(c.id).ids.add(sessionID);
             }
         }
         return result;
