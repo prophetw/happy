@@ -6,6 +6,7 @@ import type { ToolViewProps } from './_all';
 
 const mocks = vi.hoisted(() => ({
     image: { uri: null as string | null, loading: false, error: null as string | null },
+    platform: { OS: 'ios' },
     loadImage: vi.fn(),
     dismissKeyboard: vi.fn(),
 }));
@@ -14,7 +15,7 @@ vi.mock('react-native', async () => {
     const React = await import('react');
     const host = (name: string) => (props: any) => React.createElement(name, props, props.children);
     return {
-        Platform: { OS: 'ios' }, View: host('View'), Text: host('Text'), Pressable: host('Pressable'), Modal: host('Modal'),
+        Platform: mocks.platform, View: host('View'), Text: host('Text'), Pressable: host('Pressable'), Modal: host('Modal'),
         Keyboard: { dismiss: mocks.dismissKeyboard },
         StyleSheet: { create: (styles: any) => styles },
         useWindowDimensions: () => ({ width: 390, height: 844 }),
@@ -169,6 +170,29 @@ describe('sent image preview', () => {
         expect(tree.root.findAllByType('Modal')).toHaveLength(0);
         act(() => tree.root.findByType('Pressable').props.onPress());
         expect(tree.root.findAllByType('Modal')).toHaveLength(1);
+    });
+
+    it('consumes both Escape events during Web fade-in and releases them after closing', () => {
+        const target = new EventTarget();
+        vi.stubGlobal('window', target);
+        mocks.platform.OS = 'web';
+        try {
+            const tree = render();
+            act(() => tree.root.findByType('Pressable').props.onPress());
+            const back = vi.fn();
+            target.addEventListener('keydown', back);
+            target.addEventListener('keyup', back);
+            const escape = (type: string) => target.dispatchEvent(Object.assign(new Event(type), { key: 'Escape' }));
+            act(() => { escape('keydown'); escape('keyup'); });
+            expect(back).not.toHaveBeenCalled();
+            expect(tree.root.findAllByType('Modal')).toHaveLength(0);
+            escape('keydown');
+            expect(back).toHaveBeenCalledOnce();
+        } finally {
+            mocks.platform.OS = 'ios';
+            vi.unstubAllGlobals();
+            vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+        }
     });
 
     it('closes the preview when a chat row is reused for another attachment', () => {

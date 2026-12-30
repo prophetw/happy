@@ -31,19 +31,27 @@ export function AttachmentImagePreview({ uri, name, onClose, index = 0, count = 
         if (next >= 0 && next < count) onChange?.(next);
     }, [index, count, onChange]);
 
-    React.useEffect(() => {
+    React.useLayoutEffect(() => {
         if (Platform.OS !== 'web') return;
-        // RN Web closes the top Modal on Escape keyup. Swallow keydown before
-        // page navigation or the editor underneath can also handle it.
-        const keyDown = (event: KeyboardEvent) => {
+        // Navigation handles keydown, RN Web modals handle keyup, but only
+        // after their opening animation. Own both phases even during fade-in.
+        const handleKey = (event: KeyboardEvent) => {
             if (event.key !== 'Escape' && event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
             event.preventDefault();
             event.stopImmediatePropagation();
-            if (event.key !== 'Escape') move(event.key === 'ArrowLeft' ? -1 : 1);
+            if (event.key === 'Escape') {
+                if (event.type === 'keyup') onClose();
+            } else if (event.type === 'keydown') {
+                move(event.key === 'ArrowLeft' ? -1 : 1);
+            }
         };
-        window.addEventListener('keydown', keyDown, true);
-        return () => window.removeEventListener('keydown', keyDown, true);
-    }, [move]);
+        window.addEventListener('keydown', handleKey, { capture: true });
+        window.addEventListener('keyup', handleKey, { capture: true });
+        return () => {
+            window.removeEventListener('keydown', handleKey, { capture: true });
+            window.removeEventListener('keyup', handleKey, { capture: true });
+        };
+    }, [move, onClose]);
 
     const [saveError, setSaveError] = React.useState<number>();
     const save = async () => {
