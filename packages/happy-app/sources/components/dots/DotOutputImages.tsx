@@ -6,7 +6,7 @@ import { AttachmentImagePreview } from '@/components/AttachmentImagePreview';
 import { useAttachmentImage } from '@/hooks/useAttachmentImage';
 import type { OutputImage } from '@/sync/testloopDots';
 
-export function OutputTile({ sessionId, image, grid }: { sessionId: string; image: OutputImage; grid?: boolean }) {
+export function OutputTile({ sessionId, image, grid }: { sessionId: string; image: Pick<OutputImage, 'ref' | 'name'>; grid?: boolean }) {
     const { theme: { colors } } = useUnistyles();
     const [preview, setPreview] = React.useState(false);
     const [retry, setRetry] = React.useState(0);
@@ -14,18 +14,20 @@ export function OutputTile({ sessionId, image, grid }: { sessionId: string; imag
     const target = React.useRef<View>(null);
     React.useEffect(() => {
         if (Platform.OS !== 'web' || !target.current || typeof IntersectionObserver === 'undefined') return;
-        const observer = new IntersectionObserver(entries => setVisible(entries[0].isIntersecting));
+        const observer = new IntersectionObserver(entries => setVisible(entries.some(entry => entry.isIntersecting)));
         observer.observe(target.current as unknown as Element);
         return () => observer.disconnect();
     }, []);
     const ref = (visible || preview) && image.ref.startsWith(`sessions/${sessionId}/attachments/`) ? image.ref : undefined;
-    const { uri, error } = useAttachmentImage(sessionId, retry ? undefined : ref);
-    React.useEffect(() => { if (retry) setRetry(0); }, [retry]);
+    const { uri, error } = useAttachmentImage(sessionId, ref, retry);
     return <View ref={target} style={{ borderRadius: 10, overflow: 'hidden', aspectRatio: grid ? 1.35 : 1.5,
         width: '100%', backgroundColor: colors.surfaceHigh }}>
         <Pressable disabled={error === 'missing'} accessibilityRole="button" accessibilityLabel={error ? '重试加载图片' : '放大图片 ' + image.name}
             style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}
-            onPress={() => uri ? setPreview(true) : setRetry(1)}>
+            onPress={() => {
+                if (uri) setPreview(true);
+                else if (error && error !== 'missing') setRetry(count => count + 1);
+            }}>
             {uri ? <Image testID="dot-output-image" source={{ uri }} style={{ width: '100%', height: '100%' }}
                 contentFit={grid ? 'cover' : 'contain'} /> : error
                 ? <Text style={{ padding: 8, textAlign: 'center', fontSize: 13, color: colors.textSecondary }}>

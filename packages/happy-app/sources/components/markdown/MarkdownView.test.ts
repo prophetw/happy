@@ -3,12 +3,40 @@ import * as React from 'react';
 import { act, create } from 'react-test-renderer';
 import { afterEach, expect, it, vi } from 'vitest';
 
+const mocks = vi.hoisted(() => ({
+    useAttachmentImage: vi.fn((_sessionId: string, _ref: string | undefined, _attempt?: number) => ({
+        uri: null as string | null,
+        loading: false,
+        error: null as string | null,
+    })),
+}));
+
 vi.hoisted(() => vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true));
 vi.mock('react-native', async () => {
     const ReactModule = await import('react');
     const host = (name: string) => (props: any) => ReactModule.createElement(name, props, props.children);
-    return { View: host('View'), Text: host('Text'), Pressable: host('Pressable'), Image: host('Image'), ScrollView: host('ScrollView'),
-        Platform: { OS: 'web', select: (values: any) => values.web ?? values.default } };
+    return {
+        ActivityIndicator: host('ActivityIndicator'),
+        View: host('View'),
+        Text: host('Text'),
+        Pressable: host('Pressable'),
+        Image: host('Image'),
+        ScrollView: host('ScrollView'),
+        Platform: { OS: 'web', select: (values: any) => values.web ?? values.default },
+    };
+});
+vi.mock('expo-image', async () => {
+    const ReactModule = await import('react');
+    return { Image: (props: any) => ReactModule.createElement('ExpoImage', props) };
+});
+vi.mock('@/hooks/useAttachmentImage', () => ({
+    useAttachmentImage: mocks.useAttachmentImage,
+}));
+vi.mock('@/components/AttachmentImagePreview', async () => {
+    const ReactModule = await import('react');
+    return {
+        AttachmentImagePreview: (props: any) => ReactModule.createElement('AttachmentImagePreview', props),
+    };
 });
 vi.mock('react-native-unistyles', () => ({
     useUnistyles: () => ({ theme: { colors: {} } }),
@@ -37,7 +65,13 @@ function render(props: React.ComponentProps<typeof MarkdownView>) {
     renderers.push(renderer);
     return renderer;
 }
-afterEach(() => act(() => renderers.splice(0).forEach(renderer => renderer.unmount())));
+afterEach(() => {
+    act(() => renderers.splice(0).forEach(renderer => renderer.unmount()));
+    mocks.useAttachmentImage.mockReset();
+    mocks.useAttachmentImage.mockReturnValue({ uri: null, loading: false, error: null });
+    vi.unstubAllGlobals();
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+});
 
 it('does not expose a confirmation command or make it clickable as ordinary markdown', () => {
     const onOptionPress = vi.fn();
@@ -56,4 +90,66 @@ it.each(['继续查看', '确认工具 unknown', command + ' please'])('preserve
     expect(button.findByType('Text').props.children).toBe(value);
     act(() => button.props.onPress());
     expect(onOptionPress).toHaveBeenCalledWith({ title: value });
+});
+
+it('decrypts encrypted session attachment images via OutputTile and opens fullscreen preview on click', () => {
+    vi.stubGlobal('IntersectionObserver', undefined);
+    const ref = 'sessions/cmy9w043h3ceaql1p923pbqqz/attachments/e9929ebb-5c4b-4d9f-8e3f-b2e2dfdd220f.enc';
+    mocks.useAttachmentImage.mockReturnValue({
+        uri: 'data:image/png;base64,decrypted-selection',
+        loading: false,
+        error: null,
+    });
+
+    const renderer = render({ markdown: `![选文菜单](${ref})` });
+    expect(mocks.useAttachmentImage).toHaveBeenCalledWith('cmy9w043h3ceaql1p923pbqqz', ref, 0);
+    // Must never issue a raw <Image> request against the encrypted path.
+    expect(renderer.root.findAllByType('Image')).toHaveLength(0);
+    const expoImage = renderer.root.findByType('ExpoImage');
+    expect(expoImage.props.source).toEqual({ uri: 'data:image/png;base64,decrypted-selection' });
+
+    const button = renderer.root.findByProps({ accessibilityLabel: '放大图片 选文菜单' });
+    act(() => button.props.onPress());
+    const preview = renderer.root.findByType('AttachmentImagePreview');
+    expect(preview.props.uri).toBe('data:image/png;base64,decrypted-selection');
+    expect(preview.props.name).toBe('选文菜单');
+
+    act(() => preview.props.onClose());
+    expect(renderer.root.findAllByType('AttachmentImagePreview')).toHaveLength(0);
+});
+
+it('supports retry on transient attachment load failure and stops retrying when session is missing', () => {
+    vi.stubGlobal('IntersectionObserver', undefined);
+    const ref = 'sessions/cmy9w043h3ceaql1p923pbqqz/attachments/43f20b38-4cec-4095-8f33-d0a3ea3dc238.enc';
+    mocks.useAttachmentImage.mockImplementation((_sessionId, _ref, attempt) => (
+        attempt && attempt > 0
+            ? { uri: 'data:image/png;base64,recovered', loading: false, error: null }
+            : { uri: null, loading: false, error: 'decrypt_failed' }
+    ));
+
+    const renderer = render({ markdown: `![收件箱](${ref})` });
+    const retryButton = renderer.root.findByProps({ accessibilityLabel: '重试加载图片' });
+    expect(retryButton.props.disabled).toBe(false);
+    act(() => retryButton.props.onPress());
+    expect(mocks.useAttachmentImage).toHaveBeenLastCalledWith('cmy9w043h3ceaql1p923pbqqz', ref, 1);
+    expect(renderer.root.findByType('ExpoImage').props.source).toEqual({ uri: 'data:image/png;base64,recovered' });
+
+    mocks.useAttachmentImage.mockReturnValue({ uri: null, loading: false, error: 'missing' });
+    const missingRenderer = render({ markdown: `![已删会话图](${ref})` });
+    const missingButton = missingRenderer.root.findByProps({ accessibilityLabel: '重试加载图片' });
+    expect(missingButton.props.disabled).toBe(true);
+    expect(JSON.stringify(missingRenderer.toJSON())).toContain('原执行会话已删除');
+});
+
+it('blocks malformed encrypted attachment paths without requesting them and preserves ordinary image URLs', () => {
+    const blocked = render({ markdown: '![越界](sessions/../other/attachments/e9929ebb-5c4b-4d9f-8e3f-b2e2dfdd220f.enc)' });
+    expect(mocks.useAttachmentImage).not.toHaveBeenCalled();
+    expect(blocked.root.findAllByType('Image')).toHaveLength(0);
+    expect(blocked.root.findAllByType('ExpoImage')).toHaveLength(0);
+    expect(blocked.root.findByProps({ testID: 'markdown-invalid-attachment-image' })).toBeTruthy();
+
+    const external = render({ markdown: '![普通图](https://example.com/normal.png)' });
+    expect(mocks.useAttachmentImage).not.toHaveBeenCalled();
+    const img = external.root.findByType('Image');
+    expect(img.props.source).toEqual({ uri: 'https://example.com/normal.png' });
 });

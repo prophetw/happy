@@ -60,6 +60,29 @@ describe('parseMarkdown', () => {
         ]);
     });
 
+    it('parses attachment images in bullet lists, numbered lists, and paragraphs while preserving inline code', () => {
+        const refA = 'sessions/cmy9w043h3ceaql1p923pbqqz/attachments/e9929ebb-5c4b-4d9f-8e3f-b2e2dfdd220f.enc';
+        const refB = 'sessions/cmy9w043h3ceaql1p923pbqqz/attachments/43f20b38-4cec-4095-8f33-d0a3ea3dc238.enc';
+        const blocks = parseMarkdown([
+            `- ![选文菜单](${refA})`,
+            `1. 收件箱：![收件箱](${refB})`,
+            `示例语法：\`![选文菜单](${refA})\``,
+        ].join('\n'));
+
+        expect(blocks).toEqual([
+            { type: 'image', alt: '选文菜单', url: refA },
+            { type: 'numbered-list', items: [{ number: 1, depth: 0, spans: [{ styles: [], text: '收件箱：', url: null }] }] },
+            { type: 'image', alt: '收件箱', url: refB },
+            {
+                type: 'text',
+                content: [
+                    { styles: [], text: '示例语法：', url: null },
+                    { styles: ['code'], text: `![选文菜单](${refA})`, url: null },
+                ],
+            },
+        ]);
+    });
+
     it('auto-linkifies bare URLs in text blocks', () => {
         const blocks = parseMarkdown('Visit https://example.com/docs for more.');
 

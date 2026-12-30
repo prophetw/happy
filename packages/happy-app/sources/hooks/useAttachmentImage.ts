@@ -148,33 +148,34 @@ export type AttachmentImageState = {
     error: string | null;
 };
 
-export function useAttachmentImage(sessionId: string, ref: string | undefined): AttachmentImageState {
-    const key = JSON.stringify([getServerUrl(), sync.encryption?.anonID, sessionId, ref]);
+export function useAttachmentImage(sessionId: string, ref: string | undefined, attempt = 0): AttachmentImageState {
+    const cacheKey = JSON.stringify([getServerUrl(), sync.encryption?.anonID, sessionId, ref]);
+    const stateKey = attempt > 0 ? `${cacheKey}#${attempt}` : cacheKey;
     const [result, setResult] = React.useState<{ key: string; state: AttachmentImageState }>();
     React.useEffect(() => {
         if (!ref) return;
-        const cached = cache.get(key);
+        const cached = cache.get(cacheKey);
         if (cached && sync.encryption?.getSessionBlobKey(sessionId)) {
-            rememberInCache(key, cached);
-            setResult({ key, state: { uri: cached, loading: false, error: null } });
+            rememberInCache(cacheKey, cached);
+            setResult({ key: stateKey, state: { uri: cached, loading: false, error: null } });
             return;
         }
         let cancelled = false;
-        let promise = inFlight.get(key);
+        let promise = inFlight.get(cacheKey);
         if (!promise) {
             const account = sync.encryption;
             promise = limitAttachmentImageLoad(async () => account === sync.encryption ? loadAttachmentDataUri(sessionId, ref) : null)
-                .finally(() => { inFlight.delete(key); });
-            inFlight.set(key, promise);
+                .finally(() => { inFlight.delete(cacheKey); });
+            inFlight.set(cacheKey, promise);
         }
         promise.then(uri => {
             if (cancelled) return;
-            if (uri) rememberInCache(key, uri);
-            setResult({ key, state: { uri, loading: false, error: uri ? null : 'decrypt_failed' } });
+            if (uri) rememberInCache(cacheKey, uri);
+            setResult({ key: stateKey, state: { uri, loading: false, error: uri ? null : 'decrypt_failed' } });
         }).catch(err => {
-            if (!cancelled) setResult({ key, state: { uri: null, loading: false, error: err instanceof Error ? err.message : 'unknown' } });
+            if (!cancelled) setResult({ key: stateKey, state: { uri: null, loading: false, error: err instanceof Error ? err.message : 'unknown' } });
         });
         return () => { cancelled = true; };
-    }, [key, sessionId, ref]);
-    return result?.key === key ? result.state : { uri: null, loading: !!ref, error: null };
+    }, [cacheKey, stateKey, sessionId, ref]);
+    return result?.key === stateKey ? result.state : { uri: null, loading: !!ref, error: null };
 }

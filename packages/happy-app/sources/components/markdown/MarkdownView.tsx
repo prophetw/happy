@@ -16,6 +16,8 @@ import * as WebBrowser from 'expo-web-browser';
 import { MermaidRenderer } from './MermaidRenderer';
 import { t } from '@/text';
 import { isHttpMarkdownLink, markdownSessionId } from './linkUtils';
+import { classifyMarkdownImageUrl } from './attachmentImageRef';
+import { OutputTile } from '../dots/DotOutputImages';
 import { openExternalUrl } from '@/utils/openExternalUrl';
 import { useNavigateToSession } from '@/hooks/useNavigateToSession';
 import { isToolConfirmationCommand } from '../toolConfirmation';
@@ -242,12 +244,40 @@ function RenderCodeBlock(props: { content: string, language: string | null, firs
 }
 
 function RenderImageBlock(props: { url: string, alt: string, first: boolean, last: boolean }) {
-    const accessibleLabel = props.alt || 'Markdown image';
+    const target = classifyMarkdownImageUrl(props.url);
+    const accessibleLabel = props.alt || (target.kind === 'attachment' ? target.fileName : 'Markdown image');
+
+    if (target.kind === 'attachment') {
+        return (
+            <View style={[style.imageBlock, props.first && style.first, props.last && style.last]}>
+                <OutputTile
+                    sessionId={target.sessionId}
+                    image={{ ref: target.ref, name: props.alt || target.fileName }}
+                />
+                {props.alt ? (
+                    <Text style={style.imageCaption}>{props.alt}</Text>
+                ) : null}
+            </View>
+        );
+    }
+
+    if (target.kind === 'invalid-attachment') {
+        return (
+            <View style={[style.imageBlock, props.first && style.first, props.last && style.last]}>
+                <View testID="markdown-invalid-attachment-image" style={style.invalidImageBox}>
+                    <Text style={style.invalidImageText}>图片引用无效，无法加载</Text>
+                </View>
+                {props.alt ? (
+                    <Text style={style.imageCaption}>{props.alt}</Text>
+                ) : null}
+            </View>
+        );
+    }
 
     return (
         <View style={[style.imageBlock, props.first && style.first, props.last && style.last]}>
             <Image
-                source={{ uri: props.url }}
+                source={{ uri: target.url }}
                 style={style.image}
                 accessibilityLabel={accessibleLabel}
                 resizeMode="contain"
@@ -593,6 +623,22 @@ const style = StyleSheet.create((theme) => ({
         fontSize: 14,
         lineHeight: 20,
         color: theme.colors.textSecondary,
+    },
+    invalidImageBox: {
+        width: '100%',
+        minHeight: 120,
+        borderRadius: 10,
+        padding: 16,
+        alignItems: 'center',
+        justifyContent: 'center',
+        backgroundColor: theme.colors.surfaceHigh,
+    },
+    invalidImageText: {
+        ...Typography.default(),
+        fontSize: 13,
+        lineHeight: 18,
+        color: theme.colors.textSecondary,
+        textAlign: 'center',
     },
     copyButtonContainer: {
         position: 'absolute',

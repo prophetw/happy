@@ -2219,7 +2219,7 @@ it('forwards mandate wakeup events as task-result turns without status-notice su
             developerInstructions: expect.stringMatching(/按目标一次授权.*省略 budget.*不得复活.*发送未决.*自主排障.*交互桌面.*重连原通道.*核实目标窗口.*不空转/),
         }));
         expect(h.start).toHaveBeenCalledWith(expect.objectContaining({
-            developerInstructions: expect.stringMatching(/普通非授权后台结果作为宿主只读事件回来[\s\S]*dot_mandate_start[\s\S]*分别用各自 mandateId[\s\S]*等待依赖保持 active[\s\S]*dot_mandate_finish.*evidenceTaskId/),
+            developerInstructions: expect.stringMatching(/普通非授权后台结果作为宿主只读事件回来[\s\S]*outputImages[\s\S]*sessions\/<sessionID>\/attachments\/<uuid>\.enc[\s\S]*无需图床[\s\S]*dot_mandate_start[\s\S]*分别用各自 mandateId[\s\S]*等待依赖保持 active[\s\S]*dot_mandate_finish.*evidenceTaskId/),
         }));
     } finally { await f.stop(); }
 });

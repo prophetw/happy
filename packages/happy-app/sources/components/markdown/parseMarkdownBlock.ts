@@ -65,6 +65,61 @@ function parseTable(lines: string[], startIndex: number): { table: MarkdownBlock
     return { table, nextIndex: index };
 }
 
+// Split a non-code line on Markdown images outside inline backtick spans.
+type LinePart = { type: 'text'; text: string } | { type: 'image'; alt: string; url: string };
+
+function splitLineImages(line: string): LinePart[] | null {
+    if (!line.includes('![')) return null;
+    const parts: LinePart[] = [];
+    let cursor = 0;
+    let index = 0;
+    let found = false;
+
+    while (index < line.length) {
+        if (line[index] === '`') {
+            const closing = line.indexOf('`', index + 1);
+            if (closing === -1) break;
+            index = closing + 1;
+            continue;
+        }
+        if (line[index] === '!' && line[index + 1] === '[') {
+            const altEnd = line.indexOf(']', index + 2);
+            if (altEnd !== -1 && line[altEnd + 1] === '(') {
+                const urlEnd = line.indexOf(')', altEnd + 2);
+                if (urlEnd !== -1) {
+                    const url = line.slice(altEnd + 2, urlEnd).trim();
+                    if (url.length > 0) {
+                        const before = line.slice(cursor, index);
+                        if (before.trim().length > 0) {
+                            parts.push({ type: 'text', text: before });
+                        }
+                        parts.push({ type: 'image', alt: line.slice(index + 2, altEnd), url });
+                        found = true;
+                        cursor = urlEnd + 1;
+                        index = cursor;
+                        continue;
+                    }
+                }
+            }
+        }
+        index++;
+    }
+
+    if (!found) return null;
+    const after = line.slice(cursor);
+    if (after.trim().length > 0) {
+        parts.push({ type: 'text', text: after });
+    }
+    return parts;
+}
+
+function matchStandaloneImage(text: string): { alt: string; url: string } | null {
+    const match = text.match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
+    if (!match) return null;
+    const url = match[2].trim();
+    return url ? { alt: match[1], url } : null;
+}
+
 export function parseMarkdownBlock(markdown: string, preserveWhitespace = false) {
     const blocks: MarkdownBlock[] = [];
     const lines = markdown.split('\n');
@@ -137,24 +192,39 @@ export function parseMarkdownBlock(markdown: string, preserveWhitespace = false)
         }
 
         // Image block
-        const imageMatch = trimmed.match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
+        const imageMatch = matchStandaloneImage(trimmed);
         if (imageMatch) {
-            blocks.push({ type: 'image', alt: imageMatch[1], url: imageMatch[2].trim() });
+            blocks.push({ type: 'image', alt: imageMatch.alt, url: imageMatch.url });
             continue;
         }
 
         // If it is a numbered list
         const numberedListMatch = trimmed.match(/^(\d+)\.\s+/);
         if (numberedListMatch) {
+            const firstContent = trimmed.slice(numberedListMatch[0].length);
+            const firstParts = splitLineImages(firstContent);
+            if (firstParts) {
+                const number = parseInt(numberedListMatch[1]);
+                for (const part of firstParts) {
+                    if (part.type === 'image') {
+                        blocks.push({ type: 'image', alt: part.alt, url: part.url });
+                    } else {
+                        blocks.push({ type: 'numbered-list', items: [{ number, depth: 0, spans: parseMarkdownSpans(part.text.trim(), false) }] });
+                    }
+                }
+                continue;
+            }
             const indent = line.length - line.trimStart().length;
-            let allLines = [{ number: parseInt(numberedListMatch[1]), indent, content: trimmed.slice(numberedListMatch[0].length) }];
+            let allLines = [{ number: parseInt(numberedListMatch[1]), indent, content: firstContent }];
             while (index < lines.length) {
                 const nextRaw = lines[index];
                 const nextTrimmed = nextRaw.trim();
                 const nextMatch = nextTrimmed.match(/^(\d+)\.\s+/);
                 if (!nextMatch) break;
+                const nextContent = nextTrimmed.slice(nextMatch[0].length);
+                if (splitLineImages(nextContent)) break;
                 const nextIndent = nextRaw.length - nextRaw.trimStart().length;
-                allLines.push({ number: parseInt(nextMatch[1]), indent: nextIndent, content: nextTrimmed.slice(nextMatch[0].length) });
+                allLines.push({ number: parseInt(nextMatch[1]), indent: nextIndent, content: nextContent });
                 index++;
             }
             const baseIndent = allLines[0].indent;
@@ -165,15 +235,29 @@ export function parseMarkdownBlock(markdown: string, preserveWhitespace = false)
         // If it is a list
         const listMatch = trimmed.match(/^([-*+])\s+/);
         if (listMatch) {
+            const firstContent = trimmed.slice(listMatch[0].length);
+            const firstParts = splitLineImages(firstContent);
+            if (firstParts) {
+                for (const part of firstParts) {
+                    if (part.type === 'image') {
+                        blocks.push({ type: 'image', alt: part.alt, url: part.url });
+                    } else {
+                        blocks.push({ type: 'list', items: [{ depth: 0, spans: parseMarkdownSpans(part.text.trim(), false) }] });
+                    }
+                }
+                continue;
+            }
             const indent = line.length - line.trimStart().length;
-            let allLines = [{ indent, content: trimmed.slice(listMatch[0].length) }];
+            let allLines = [{ indent, content: firstContent }];
             while (index < lines.length) {
                 const nextRaw = lines[index];
                 const nextTrimmed = nextRaw.trim();
                 const nextMatch = nextTrimmed.match(/^([-*+])\s+/);
                 if (!nextMatch) break;
+                const nextContent = nextTrimmed.slice(nextMatch[0].length);
+                if (splitLineImages(nextContent)) break;
                 const nextIndent = nextRaw.length - nextRaw.trimStart().length;
-                allLines.push({ indent: nextIndent, content: nextTrimmed.slice(nextMatch[0].length) });
+                allLines.push({ indent: nextIndent, content: nextContent });
                 index++;
             }
             const baseIndent = allLines[0].indent;
@@ -193,6 +277,18 @@ export function parseMarkdownBlock(markdown: string, preserveWhitespace = false)
 
         // Fallback
         if (trimmed.length > 0) {
+            const inlineParts = splitLineImages(preserveWhitespace ? line : trimmed);
+            if (inlineParts) {
+                for (const part of inlineParts) {
+                    if (part.type === 'image') {
+                        blocks.push({ type: 'image', alt: part.alt, url: part.url });
+                    } else {
+                        blocks.push({ type: 'text', content: parseMarkdownSpans(preserveWhitespace ? part.text : part.text.trim(), false) });
+                    }
+                }
+                lastTextLine = -2;
+                continue;
+            }
             const content = parseMarkdownSpans(preserveWhitespace ? line : trimmed, false);
             const previous = blocks.at(-1);
             if (preserveWhitespace && previous?.type === 'text' && lastTextLine === index - 2) {

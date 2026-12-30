@@ -27,7 +27,11 @@ export function AttachmentImagePreview({ uri, name, onClose }: {
             const { triggerFileDownload } = await import('@/utils/downloadAttachment');
             const { decodeBase64 } = await import('@/encryption/base64');
             const comma = uri.indexOf(',');
-            await triggerFileDownload(name, decodeBase64(uri.slice(comma + 1)), uri.slice(5, uri.indexOf(';')));
+            const mime = uri.slice(5, uri.indexOf(';'));
+            const extMap: Record<string, string> = { 'image/png': '.png', 'image/jpeg': '.jpg', 'image/gif': '.gif', 'image/webp': '.webp' };
+            const ext = extMap[mime];
+            const downloadName = ext && !/\.(?:png|jpe?g|gif|webp)$/i.test(name) ? `${name}${ext}` : name;
+            await triggerFileDownload(downloadName, decodeBase64(uri.slice(comma + 1)), mime);
             setSaveError(false);
         } catch { setSaveError(true); }
     };
