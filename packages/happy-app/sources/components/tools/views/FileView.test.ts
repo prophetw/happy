@@ -14,7 +14,7 @@ vi.mock('react-native', async () => {
     const React = await import('react');
     const host = (name: string) => (props: any) => React.createElement(name, props, props.children);
     return {
-        View: host('View'), Text: host('Text'), Pressable: host('Pressable'), Modal: host('Modal'),
+        Platform: { OS: 'ios' }, View: host('View'), Text: host('Text'), Pressable: host('Pressable'), Modal: host('Modal'),
         Keyboard: { dismiss: mocks.dismissKeyboard },
         StyleSheet: { create: (styles: any) => styles },
         useWindowDimensions: () => ({ width: 390, height: 844 }),
@@ -36,21 +36,26 @@ vi.mock('react-native-gesture-handler', async () => {
     const React = await import('react');
     const gesture = () => {
         const builder: any = { handlers: {} };
-        for (const method of ['onStart', 'onUpdate', 'onEnd', 'numberOfTaps', 'maxPointers']) {
+        for (const method of ['onStart', 'onUpdate', 'onEnd', 'numberOfTaps', 'maxPointers', 'minDistance', 'maxDistance', 'maxDelay', 'onBegin', 'onFinalize']) {
             builder[method] = (value: unknown) => { builder.handlers[method] = value; return builder; };
         }
         return builder;
     };
     return {
-        Gesture: { Pinch: gesture, Pan: gesture, Tap: gesture, Simultaneous: (...items: any[]) => items },
+        Gesture: { Pinch: gesture, Pan: gesture, Tap: gesture, Race: (...items: any[]) => items, Exclusive: (...items: any[]) => items, Simultaneous: (...items: any[]) => items },
         GestureDetector: (props: any) => React.createElement('GestureDetector', props, props.children),
         GestureHandlerRootView: (props: any) => React.createElement('GestureHandlerRootView', props, props.children),
     };
 });
+vi.mock('react-native-worklets', () => ({ runOnJS: (fn: unknown) => fn }));
 vi.mock('react-native-reanimated', async () => {
     const React = await import('react');
     return {
         default: { View: (props: any) => React.createElement('AnimatedView', props, props.children) },
+        withTiming: (value: number, _: unknown, done?: (finished: boolean) => void) => {
+            done?.(true);
+            return value;
+        },
         useSharedValue: (value: number) => React.useRef({ value }).current,
         useAnimatedStyle: (callback: () => { transform: unknown }) => ({ get transform() { return callback().transform; } }),
     };
@@ -105,7 +110,7 @@ describe('sent image preview', () => {
         act(() => thumbnail.props.onPress());
         expect(mocks.dismissKeyboard).toHaveBeenCalledOnce();
         const modal = tree.root.findByType('Modal');
-        expect(modal.props).toMatchObject({ visible: true, presentationStyle: 'fullScreen' });
+        expect(modal.props).toMatchObject({ visible: true, transparent: true, presentationStyle: 'overFullScreen' });
         expect(modal.findByType('Image').props).toMatchObject({
             source: { uri: mocks.image.uri }, contentFit: 'contain',
         });
@@ -188,9 +193,9 @@ describe('sent image preview', () => {
             nativeEvent: { layout: { width: 390, height: 700 } },
         }));
         act(() => tree.root.findByType('Modal').findByType('Image').props.onLoad({ source: { width: 1170, height: 4000 } }));
-        const gestures = tree.root.findByType('GestureDetector').props.gesture;
-        const transform = () => tree.root.findByType('AnimatedView').props.style[1].transform;
-        return { tree, gestures, transform };
+        const [motion, taps] = tree.root.findByType('GestureDetector').props.gesture;
+        const transform = () => tree.root.findByProps({ testID: 'preview-image' }).props.style[1].transform;
+        return { tree, gestures: [...motion, ...taps], transform };
     }
 
     it('zooms and pans a long screenshot within its bounds, then resets on double tap', () => {
@@ -198,12 +203,37 @@ describe('sent image preview', () => {
         pinch.handlers.onStart();
         pinch.handlers.onUpdate({ scale: 3 });
         expect(transform()[2]).toEqual({ scale: 3 });
+        pan.handlers.onBegin();
         pan.handlers.onStart();
         pan.handlers.onUpdate({ translationX: 10000, translationY: -10000 });
         expect(transform()[0].translateX).toBeCloseTo(112.125);
         expect(transform()[1]).toEqual({ translateY: -700 });
         doubleTap.handlers.onEnd({ x: 195, y: 350 }, true);
         expect(transform()).toEqual([{ translateX: 0 }, { translateY: 0 }, { scale: 1 }]);
+    });
+
+    it('keeps a pinch and short drag open, then follows a downward drag to dismiss', () => {
+        const { tree, gestures: [pinch, pan], transform } = openMeasuredPreview();
+        const drag = { translationX: 1, translationY: 180 };
+        pan.handlers.onBegin();
+        pinch.handlers.onStart();
+        pan.handlers.onUpdate(drag);
+        act(() => pan.handlers.onFinalize(drag, true));
+        expect(tree.root.findAllByType('Modal')).toHaveLength(1);
+        pan.handlers.onBegin();
+        pan.handlers.onUpdate({ translationX: 0, translationY: 0 });
+        pan.handlers.onUpdate({ translationX: -50, translationY: 0 });
+        expect(transform()[0].translateX).toBeCloseTo(-7.5);
+        act(() => pan.handlers.onFinalize(drag, false));
+        pan.handlers.onBegin();
+        pan.handlers.onUpdate({ ...drag, translationY: 32 });
+        expect(transform()[1].translateY).toBe(32);
+        act(() => pan.handlers.onFinalize(drag, true));
+        expect(transform()[1].translateY).toBe(0);
+        pan.handlers.onBegin();
+        pan.handlers.onUpdate(drag);
+        act(() => pan.handlers.onFinalize(drag, true));
+        expect(tree.root.findAllByType('Modal')).toHaveLength(0);
     });
 
     it('limits pinch zoom and zooms towards a double-tapped point', () => {

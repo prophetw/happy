@@ -17,7 +17,7 @@ import { MermaidRenderer } from './MermaidRenderer';
 import { t } from '@/text';
 import { isHttpMarkdownLink, markdownSessionId } from './linkUtils';
 import { classifyMarkdownImageUrl } from './attachmentImageRef';
-import { OutputTile } from '../dots/DotOutputImages';
+import { OutputTile, type PreviewItem } from '../dots/DotOutputImages';
 import { openExternalUrl } from '@/utils/openExternalUrl';
 import { useNavigateToSession } from '@/hooks/useNavigateToSession';
 import { isToolConfirmationCommand } from '../toolConfirmation';
@@ -88,6 +88,16 @@ export const MarkdownView = React.memo((props: {
         }
     }, [props.markdown, router]);
     const renderBlocks = () => {
+        const gallery: PreviewItem[] = [];
+        const targets = blocks.map(block => {
+            if (block.type !== 'image') return;
+            const target = classifyMarkdownImageUrl(block.url);
+            const index = gallery.length;
+            if (target.kind === 'attachment') {
+                gallery.push({ sessionId: target.sessionId, ref: target.ref, name: block.alt || target.fileName });
+            }
+            return { target, index };
+        });
         return (
             <View style={{ width: '100%' }}>
                 {blocks.map((block, index) => {
@@ -110,7 +120,7 @@ export const MarkdownView = React.memo((props: {
                     } else if (block.type === 'table') {
                         return <RenderTableBlock headers={block.headers} rows={block.rows} onLinkPress={handleLinkPress} selectable={selectable} key={index} first={index === 0} last={index === blocks.length - 1} />;
                     } else if (block.type === 'image') {
-                        return <RenderImageBlock url={block.url} alt={block.alt} key={index} first={index === 0} last={index === blocks.length - 1} />;
+                        return <RenderImageBlock {...targets[index]!} gallery={gallery} alt={block.alt} key={index} first={index === 0} last={index === blocks.length - 1} />;
                     } else {
                         return null;
                     }
@@ -243,8 +253,11 @@ function RenderCodeBlock(props: { content: string, language: string | null, firs
     );
 }
 
-function RenderImageBlock(props: { url: string, alt: string, first: boolean, last: boolean }) {
-    const target = classifyMarkdownImageUrl(props.url);
+function RenderImageBlock(props: {
+    target: ReturnType<typeof classifyMarkdownImageUrl>; gallery: PreviewItem[]; index: number;
+    alt: string; first: boolean; last: boolean;
+}) {
+    const { target } = props;
     const accessibleLabel = props.alt || (target.kind === 'attachment' ? target.fileName : 'Markdown image');
 
     if (target.kind === 'attachment') {
@@ -252,7 +265,7 @@ function RenderImageBlock(props: { url: string, alt: string, first: boolean, las
             <View style={[style.imageBlock, props.first && style.first, props.last && style.last]}>
                 <OutputTile
                     sessionId={target.sessionId}
-                    image={{ ref: target.ref, name: props.alt || target.fileName }}
+                    image={props.gallery[props.index]} gallery={props.gallery} index={props.index}
                 />
                 {props.alt ? (
                     <Text style={style.imageCaption}>{props.alt}</Text>

@@ -153,3 +153,47 @@ it('blocks malformed encrypted attachment paths without requesting them and pres
     const img = external.root.findByType('Image');
     expect(img.props.source).toEqual({ uri: 'https://example.com/normal.png' });
 });
+
+it('uses occurrence order within one reply and retries only the selected attachment', () => {
+    vi.stubGlobal('IntersectionObserver', undefined);
+    const ref = 'sessions/a/attachments/first.enc';
+    const other = 'sessions/b/attachments/second.enc';
+    let failing = false;
+    mocks.useAttachmentImage.mockImplementation((_, key, attempt) => {
+        const error = failing && key === other && !attempt ? 'decrypt_failed' : null;
+        return { uri: error ? null : key ?? null, error, loading: false };
+    });
+    render({ markdown: `![别条](${other})` });
+    const tree = render({ markdown: [
+        `![开头](${ref})`, '![外链](https://example.com/a.png)', '![无效](../bad.enc)',
+        `- ![中间](${other})`, `![重复](${ref})`,
+    ].join('\n\n') });
+    act(() => tree.root.findByProps({ accessibilityLabel: '放大图片 重复' }).props.onPress());
+    const preview = () => tree.root.findByType('AttachmentImagePreview').props;
+    expect(preview()).toMatchObject({ index: 2, count: 3, name: '重复', uri: ref });
+    failing = true;
+    act(() => preview().onChange(1));
+    expect(preview()).toMatchObject({ name: '中间', uri: null, error: 'decrypt_failed' });
+    act(() => preview().onRetry());
+    expect(mocks.useAttachmentImage).toHaveBeenLastCalledWith('b', other, 1);
+    expect(preview().uri).toBe(other);
+    act(() => preview().onChange(0));
+    expect(preview()).toMatchObject({ name: '开头', uri: ref });
+});
+
+it('opens a single pending tile and follows its loading and retry state', () => {
+    vi.stubGlobal('IntersectionObserver', undefined);
+    const markdown = '![单图](sessions/a/attachments/one.enc)';
+    mocks.useAttachmentImage.mockReturnValue({ uri: null, loading: true, error: null });
+    const tree = render({ markdown });
+    act(() => tree.root.findByProps({ accessibilityLabel: '放大图片 单图' }).props.onPress());
+    const preview = () => tree.root.findByType('AttachmentImagePreview').props;
+    expect(preview()).toMatchObject({ count: 1, uri: null, error: null });
+    mocks.useAttachmentImage.mockImplementation((_, key, attempt) => ({
+        uri: attempt ? key ?? null : null, loading: false, error: attempt ? null : 'decrypt_failed',
+    }));
+    act(() => tree.update(React.createElement(MarkdownView, { markdown: markdown + '\n' })));
+    expect(preview().error).toBe('decrypt_failed');
+    act(() => preview().onRetry());
+    expect(preview().uri).toBe('sessions/a/attachments/one.enc');
+});
