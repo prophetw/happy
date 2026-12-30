@@ -223,9 +223,9 @@ describe('DotMachinesAndDispatchPanel', () => {
 
         const text = allText(renderer.root);
         expect(text).toContain('主控机');
-        expect(text).toContain('默认使用：Codex · High');
-        expect(text).toContain('当前默认：gpt-5');
-        expect(text).toContain('当前默认：High');
+        expect(text).toContain('默认使用：Codex · 自动选择（推荐）');
+        expect(text).toContain('执行器默认值：gpt-5');
+        expect(text).toContain('执行器默认值：High');
         expect(text).not.toContain('跟随 Worker');
         expect(text).toContain('在线 · 可接单');
         expect(text).toContain('在线 · 派活受阻（目录隔离拦截）');
@@ -324,6 +324,8 @@ describe('DotMachinesAndDispatchPanel', () => {
             renderer = create(React.createElement(DotMachinesAndDispatchPanel, { dotId: config.dotId, editor }));
         });
         const picker = () => renderer.root.findAllByProps({ title: '默认权限' })[0]!;
+        expect(allText(renderer.root)).toContain('默认模型 · 用户指定');
+        expect(allText(renderer.root)).toContain('默认推理强度 · 用户指定');
         expect(picker().props.label).toBe('使用默认权限');
         expect(picker().props.choices.map((c: any) => c.label)).toEqual([
             '使用默认权限',
@@ -354,8 +356,8 @@ describe('DotMachinesAndDispatchPanel', () => {
         });
         const agentPicker = () => renderer2.root.findAllByProps({ title: '默认执行器' })[0]!;
         await act(async () => { agentPicker().props.onSelect('claude'); });
-        expect(allText(renderer2.root)).toContain('当前默认：claude-sonnet');
-        expect(allText(renderer2.root)).not.toContain('当前默认：gpt-5');
+        expect(allText(renderer2.root)).toContain('执行器默认值：claude-sonnet');
+        expect(allText(renderer2.root)).not.toContain('执行器默认值：gpt-5');
         const claudePermission = () => renderer2.root.findAllByProps({ title: '默认权限' })[0]!;
         expect(claudePermission().props.label).toBe('使用默认权限');
         expect(claudePermission().props.choices.map((c: any) => c.label)).toEqual([

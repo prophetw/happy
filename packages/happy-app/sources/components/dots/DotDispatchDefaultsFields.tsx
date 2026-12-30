@@ -85,14 +85,16 @@ export function DotDispatchDefaultsFields({ value, onChange, options, disabled, 
     const agentChoices = toChoices(catalog?.agents.map(option => option.agent) ?? []);
     const models = toChoices(agent?.models ?? []);
     const modelSummary = agent ? `${agent.agent} · ${models.length} 个模型 · 默认 ${agent.defaultModel}` : undefined;
-    const modelDefault = agent ? inherited(agent.defaultModel) : '请先选择执行器';
+    const automatic = (fallback?: string) => catalog?.fixedAgent ? inherited(fallback ?? '固定')
+        : '自动选择（推荐）' + (fallback ? ' · 执行器默认 ' + fallback : '');
+    const modelDefault = agent ? automatic(agent.defaultModel) : '请先选择执行器';
     const modelState = optionState(value?.model, models, modelDefault, !!agent);
     const reasoning = dispatchModelEfforts(catalog, modelState.invalid ? undefined : agent, value?.model);
     const efforts = toChoices(reasoning.values);
     const agentDefault = defaultAgent ? inherited(defaultAgent.agent) : '默认执行器未获授权，请选择';
     const agentState = optionState(value?.agent, catalog?.fixedAgent ? [] : agentChoices, agentDefault, !!catalog);
-    const effortDefault = !reasoning.known ? (reasoning.defaultEffort ? inherited(reasoning.defaultEffort) : '此模型的推理档位未确认')
-        : reasoning.defaultEffort ? inherited(reasoning.defaultEffort) : efforts.length ? '继承 · 不指定档位' : '无可选推理强度';
+    const effortDefault = !reasoning.known ? (reasoning.defaultEffort ? automatic(reasoning.defaultEffort) : '此模型的推理档位未确认')
+        : reasoning.defaultEffort ? automatic(reasoning.defaultEffort) : efforts.length ? automatic() : '无可选推理强度';
     const effortState = value?.effort && !reasoning.known
         ? { label: `未确认 · ${value.effort}`, invalid: true }
         : optionState(value?.effort, efforts, effortDefault, !!agent);
@@ -131,7 +133,7 @@ export function DotDispatchDefaultsFields({ value, onChange, options, disabled, 
         onChange({ ...(value ?? {}), agent: agent.agent, permissionMode: id });
     };
     const changeModel = !!(agent && (models.length || value?.model)) && !locked;
-    const source = legacy ? '继承旧设置' : '显式设置';
+    const source = legacy ? '继承旧设置' : '用户指定';
     const nativeModel = agent?.agent === 'codebuddy' && (value?.model ?? agent.defaultModel) === 'default'
         ? catalog?.codebuddy?.currentModel : undefined;
     const filtered = models.filter(option => option.label.toLowerCase().includes(search.trim().toLowerCase()));

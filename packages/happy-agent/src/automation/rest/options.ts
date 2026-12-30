@@ -540,6 +540,11 @@ export function resolveTaskOptions(requested: TaskOptions, workerPolicy: LaunchO
         if (resolvedRequest.status !== 'matched') throw new OptionsDenied('MODEL_UNAVAILABLE');
         requestedModel = resolvedRequest.model;
     }
+    const saved = dotDispatchModelsAgent(dispatchPolicy, agent);
+    if (!requestedModel && saved?.defaultModel) {
+        const chosen = canonicalizeCatalogModel(c, saved.defaultModel);
+        if (chosen.status !== 'matched' || chosen.model !== defaultModel) throw new OptionsDenied('MODEL_UNAVAILABLE');
+    }
     const model = requestedModel ?? defaultModel;
     if (model === undefined) throw new OptionsDenied('MODEL_UNAVAILABLE');
     if (requested.speed && (agent !== 'codex' || (requested.speed === 'fast'
@@ -547,6 +552,15 @@ export function resolveTaskOptions(requested: TaskOptions, workerPolicy: LaunchO
     const resolved: ResolvedTaskOptions = { agent, model, ...(requested.speed ? { speed: requested.speed } : {}),
         permissionMode: requested.permissionMode ?? defaultPermission,
         effort: requested.effort ?? ambientDispatchEffort(dispatchPolicy, c, model, defaultModel) };
+    if (!requested.effort && saved?.defaultEffort) {
+        // A higher-priority model may displace an incompatible level, but a
+        // stale saved pair must not silently resolve to an unrelated default.
+        if (exposedDispatchEfforts(dispatchPolicy, c, model)?.includes(saved.defaultEffort)) {
+            resolved.effort = saved.defaultEffort;
+        } else if (!requestedModel || requestedModel === defaultModel) {
+            throw new OptionsDenied('EFFORT_UNSUPPORTED');
+        }
+    }
     // A stream-only AGY has no implicit approval mode. Only a permitted explicit
     // choice or an owner-selected default can use its advertised mode.
     if (agent === 'agy' && !c.permissionModes.includes(resolved.permissionMode)) throw new OptionsDenied('PERMISSION_UNAUTHORIZED');

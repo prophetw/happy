@@ -102,7 +102,7 @@ export function DotComposerDispatchBar({
     const speed = activeOverride?.speed ?? matchingDefaults?.speed;
     const permission = oncePermission ?? matchingDefaults?.permissionMode;
     const permissionText = permission && dotPermissionModeLabel(agent ?? agentEntry?.agent, permission);
-    const executor = agent ? executorLabel(agent) : selectedMachine && !model ? '跟随 Worker' : '';
+    const executor = agent ? executorLabel(agent) : selectedMachine && !model ? (catalog?.fixedAgent ? '跟随 Worker' : '自动选择') : '';
     const machineID = activeOverride?.machineID ?? selectedMachine?.machineID;
     const machine = machineID ? machineLabel(machineID, selectedMachine?.name) : '';
     const target = selectedMachine?.isController ? `${machine} [主控]` : machine;

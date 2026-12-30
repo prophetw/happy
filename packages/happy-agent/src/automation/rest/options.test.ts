@@ -17,6 +17,16 @@ const resolve = (requested: Parameters<typeof resolveTaskOptions>[0], grant?: Pa
     resolveTaskOptions(requested, policy, grant, 'codex', catalog);
 
 describe('machine-sourced dynamic model policy', () => {
+    it('keeps compatible owner fields independently and refuses unavailable picks', () => {
+        const run = (saved: { defaultModel?: string; defaultEffort?: string }, options = {}) =>
+            resolveTaskOptions(options, policy, undefined, 'codex', catalog, { version: 1,
+                agents: [{ agent: 'codex', hiddenModels: [], hiddenEfforts: {}, ...saved }] });
+        expect(run({ defaultEffort: 'low' }, { model: 'gpt-6-sol' })).toMatchObject({ model: 'gpt-6-sol', effort: 'low', permissionMode: 'default' });
+        expect(run({ defaultModel: 'gpt-6-sol' }, { effort: 'high' })).toMatchObject({ model: 'gpt-6-sol', effort: 'high' });
+        expect(() => run({ defaultModel: 'gone' })).toThrow(OptionsDenied);
+        expect(() => run({ defaultEffort: 'gone' })).toThrow(OptionsDenied);
+        expect(run({ defaultModel: 'gone' }, { model: 'gpt-6-sol' }).model).toBe('gpt-6-sol');
+    });
     const dynamic = { version: 1 as const, agents: [{ agent: 'codex' as const, modelSource: 'machine' as const,
         models: [], permissionModes: ['read-only'] }] };
     it('does not infer missing model capabilities or an unauthorized inherited executor', () => {
@@ -222,8 +232,8 @@ describe('owner account dispatch visibility policy', () => {
         expect(resolve({ agent: 'codebuddy', model: 'machine-default' }, policy).effort).toBe('low');
         expect(resolve({ agent: 'codebuddy', effort: 'high' }, policy).effort).toBe('high');
         expect(resolve({ agent: 'codebuddy', model: 'allowed-model' }, policy).effort).toBe('max');
-        expect(resolve({ agent: 'codebuddy' }, { ...policy, agents: [{ ...row, defaultModel: 'allowed-model', defaultEffort: 'low' }] }))
-            .toMatchObject({ model: 'allowed-model', effort: 'max' });
+        expect(() => resolve({ agent: 'codebuddy' }, { ...policy, agents: [{ ...row, defaultModel: 'allowed-model', defaultEffort: 'low' }] }))
+            .toThrow(OptionsDenied);
         expect(resolve({ agent: 'codebuddy' }, { version: 1, agents: [] }).effort).toBe('');
         expect(filterCatalogForDispatchPolicy(view(entries), policy, entries).agents.find(entry => entry.agent === 'codebuddy')?.defaultEffort).toBe('low');
     });
@@ -691,6 +701,11 @@ describe('REST option discovery and allowlisted task creation', () => {
             const options = await r.client.request('GET', '/options?machineID=machineA', undefined, grant);
             expect(options.data.agents[0]).toMatchObject({ defaultModel: model, defaultPermissionMode: permissionMode });
             const created = await create(r, grant, 'inherit');
+            if (grant === restricted) {
+                expect(created.error.code).toBe('OPTION_DENIED');
+                expect(r.launches).toHaveLength(0);
+                continue;
+            }
             expect(created.data.options).toMatchObject({ agent: 'codex', model, permissionMode });
             expect(r.launches.at(-1).options).toEqual(created.data.options);
         }

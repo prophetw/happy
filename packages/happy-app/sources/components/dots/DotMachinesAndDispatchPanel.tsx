@@ -652,11 +652,13 @@ export function DotMachinesAndDispatchPanel({
                         const matchesAgent = selectedAgentEntry && selectedAgentEntry.agent === displayedAgent;
                         const defaultModel = matchesAgent && dispatchModelLabel(selectedAgentEntry, selectedAgentEntry.defaultModel);
                         const defaultEffort = matchesAgent && reasoning.defaultEffort;
-                        const effort = machineDefault?.effort || defaultEffort;
+                        const fixed = machine.rawCatalog?.fixedAgent;
                         const summary = [
                             displayedAgent && executorLabel(displayedAgent),
-                            machineDefault?.model && dispatchModelLabel(matchesAgent ? selectedAgentEntry : undefined, machineDefault.model),
-                            effort && effortLabel(effort),
+                            machineDefault?.model ? dispatchModelLabel(matchesAgent ? selectedAgentEntry : undefined, machineDefault.model)
+                                : fixed ? defaultModel : t('workspaces.useModel'),
+                            machineDefault?.effort ? '强度 ' + effortLabel(machineDefault.effort)
+                                : fixed ? defaultEffort : machineDefault?.model ? '强度自动选择' : undefined,
                         ].filter(Boolean).join(' · ') || t('workspaces.unavailableDefault');
                         const savedPermission = machineDefault?.permissionMode;
                         const savedPermissionLabel = savedPermission && selectedAgentEntry
@@ -866,6 +868,7 @@ export function DotMachinesAndDispatchPanel({
 
                                             {usableAgents.length > 0 && !machine.rawCatalog?.fixedAgent ? (
                                                 <>
+                                                    <Text style={muted}>{t('workspaces.dispatchAutoHint')}</Text>
                                                     <Text style={muted}>{t('workspaces.defaultAgent')}</Text>
                                                     <View style={[styles.field, { borderColor: colors.divider }]}>
                                                         <DotChoicePicker
@@ -882,7 +885,7 @@ export function DotMachinesAndDispatchPanel({
                                                             disabled={busy || !enabled}
                                                             onSelect={agentKey => {
                                                                 if (!agentKey) updateMachineDispatch(machine.machineID, null);
-                                                                else updateMachineDispatch(machine.machineID, { agent: agentKey });
+                                                                else if (agentKey !== machineDefault?.agent) updateMachineDispatch(machine.machineID, { agent: agentKey });
                                                             }}
                                                         />
                                                     </View>
@@ -892,7 +895,7 @@ export function DotMachinesAndDispatchPanel({
 
                                                     {selectedAgentEntry && (
                                                         <>
-                                                            <Text style={muted}>{t('workspaces.defaultModel')}</Text>
+                                                            <Text style={muted}>{t('workspaces.defaultModel')}{machineDefault?.model ? ' · ' + t('workspaces.dispatchPicked') : ''}</Text>
                                                             <Pressable
                                                                 testID={`dot-machine-model-btn-${machine.machineID}`}
                                                                 accessibilityRole="button"
@@ -912,7 +915,7 @@ export function DotMachinesAndDispatchPanel({
                                                                 <Text style={muted}>选择 ▾</Text>
                                                             </Pressable>
                                                             {!machineDefault?.model && defaultModel ? (
-                                                                <Text style={muted}>{t('workspaces.currentDefault')}{defaultModel}</Text>
+                                                                <Text style={muted}>{t('workspaces.dispatchFallback')}{defaultModel}</Text>
                                                             ) : null}
                                                             {machineDefault?.model && resolveDispatchCatalogModel(selectedAgentEntry, machineDefault.model).status !== 'matched' && (
                                                                 <Text accessibilityRole="alert" style={{ color: colors.textDestructive, fontSize: 12, lineHeight: 18 }}>
@@ -920,7 +923,7 @@ export function DotMachinesAndDispatchPanel({
                                                                 </Text>
                                                             )}
 
-                                                            <Text style={muted}>{t('workspaces.defaultEffort')}</Text>
+                                                            <Text style={muted}>{t('workspaces.defaultEffort')}{machineDefault?.effort ? ' · ' + t('workspaces.dispatchPicked') : ''}</Text>
                                                             <View style={[styles.field, { borderColor: colors.divider }]}>
                                                                 <DotChoicePicker
                                                                     title={t('workspaces.defaultEffort')}
@@ -948,7 +951,7 @@ export function DotMachinesAndDispatchPanel({
                                                                 />
                                                             </View>
                                                             {!machineDefault?.effort && defaultEffort ? (
-                                                                <Text style={muted}>{t('workspaces.currentDefault')}{effortLabel(defaultEffort)}</Text>
+                                                                <Text style={muted}>{t('workspaces.dispatchFallback')}{effortLabel(defaultEffort)}</Text>
                                                             ) : null}
 
                                                             <CodexSpeedPicker title="默认派活速度" disabled={busy || !enabled}

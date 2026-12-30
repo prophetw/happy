@@ -112,7 +112,7 @@ const dispatchSourceLabels: Record<string, string> = {
     pending: '待办延续选择',
     defaults: '本机默认配置',
     worker: '跟随 Worker 默认',
-    tool: '工具参数',
+    tool: '自动选择',
     ambient: '既有授权上下文',
 };
 

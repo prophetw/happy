@@ -309,11 +309,11 @@ export function DotAboutPanel({ simple = false, machinesOpen, setMachinesOpen, c
                 </View>
                 <View style={{ flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', columnGap: 12, rowGap: 2 }}>
                     <Text style={muted}>模型</Text>
-                    <Text style={value?.model ? valueText : muted}>{value ? (value.model ?? '沿用执行器默认模型') : '沿用执行端默认'}</Text>
+                    <Text style={value?.model ? valueText : muted}>{value?.model ?? '自动选择（推荐）'}</Text>
                 </View>
                 <View style={{ flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', columnGap: 12, rowGap: 2 }}>
                     <Text style={muted}>推理强度</Text>
-                    <Text style={value?.effort ? valueText : muted}>{value ? (value.effort ?? '沿用执行器默认推理强度') : '沿用执行端默认'}</Text>
+                    <Text style={value?.effort ? valueText : muted}>{value?.effort ?? '自动选择（推荐）'}</Text>
                     {value?.speed && <Text style={valueText}>{value.speed === 'fast' ? '⚡ Fast' : '标准'}</Text>}
                 </View>
                 <View style={{ flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', columnGap: 12, rowGap: 2 }}>
@@ -450,9 +450,9 @@ export function DotAboutPanel({ simple = false, machinesOpen, setMachinesOpen, c
     const effort = defaults?.effort ?? reasoning.defaultEffort;
     const summary = machine ? [
         machineSummary,
-        model ? model + (machine.explicitDefaultDispatch?.model ? '' : '（继承）') : '继承默认模型',
-        effort ? '强度 ' + effort + (machine.explicitDefaultDispatch?.effort ? '' : '（继承）')
-            : reasoning.known && !reasoning.values.length ? null : '强度待确认',
+        defaults?.model || catalog?.fixedAgent ? model : '模型自动选择',
+        defaults?.effort || catalog?.fixedAgent ? effort && '强度 ' + effort
+            : reasoning.known && !reasoning.values.length ? null : '强度自动选择',
     ].filter(Boolean).join(' · ') : machineSummary;
     const current = workerDraft ? entries.worker : reading && reading !== 'duty' ? entries[reading] : null;
 

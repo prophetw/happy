@@ -246,7 +246,8 @@ function Editor({ server, token, machineID, account, api, machine, editing, targ
     const effectiveModel = savedModel ?? systemModel;
     const efforts = effectiveModel?.efforts ?? [];
     const savedEffort = efforts.find(e => e.key === agentRow?.defaultEffort && (!agentRow.defaultModel || savedModel));
-    const systemLabel = systemModel ? `跟随系统 · ${systemModel.label}` : '跟随系统';
+    const automatic = '自动选择（推荐）';
+    const systemLabel = systemModel ? `${automatic} · 默认 ${systemModel.label}` : automatic;
     const executorLabel = (item: DotDispatchAgentCatalog) => item === preferred ? `${item.label}（默认执行器）` : item.label;
     return <View style={styles.stack}>
         <Card>
@@ -260,9 +261,10 @@ function Editor({ server, token, machineID, account, api, machine, editing, targ
                 onSelect={setExecutor} />
             {!preferred && <Text style={caption}>默认执行器未获共同授权。可在「本 Dot → 执行机器与模型」指定执行器。</Text>}
             {agentRow?.disabled && <Text style={caption}>此执行器已停用，可在下方恢复派发。</Text>}
-            <Text style={caption}>默认模型</Text>
+            <Text style={caption}>指定模型或强度后，自动派活会遵守该选择。本次指定和本 Dot 的指定值优先。自动项按职责和全局分工选择，无策略时沿用系统默认。</Text>
+            <Text style={caption}>默认模型{agentRow?.defaultModel ? ' · 用户指定' : ''}</Text>
             <DotChoicePicker title={`${agent.label} 默认模型`} value={savedModel?.model ?? FOLLOW_SYSTEM}
-                label={savedModel?.label ?? systemLabel} disabled={!models.length}
+                label={savedModel?.label ?? (agentRow?.defaultModel ? '不可用 · ' + agentRow.defaultModel : systemLabel)} disabled={!models.length && !agentRow?.defaultModel}
                 choices={[{ key: FOLLOW_SYSTEM, label: systemLabel }, ...models.map(m => ({ key: m.model, label: m.label }))]}
                 onSelect={key => {
                     const next = key === FOLLOW_SYSTEM ? systemModel : models.find(m => m.model === key);
@@ -270,11 +272,11 @@ function Editor({ server, token, machineID, account, api, machine, editing, targ
                         next?.efforts.some(e => e.key === agentRow?.defaultEffort) ? agentRow?.defaultEffort : undefined, agent.modelIdentities));
                 }} />
             {!models.length && <Text style={caption}>暂无可选模型，请检查授权和下方的模型可见性。</Text>}
-            <Text style={caption}>推理强度</Text>
+            <Text style={caption}>推理强度{agentRow?.defaultEffort ? ' · 用户指定' : ''}</Text>
             <DotChoicePicker title={`${agent.label} 默认推理强度`} value={savedEffort?.key ?? FOLLOW_SYSTEM}
-                label={savedEffort?.label ?? (efforts.length ? '跟随系统' : '当前模型暂无可选档位')} disabled={!efforts.length}
-                choices={[{ key: FOLLOW_SYSTEM, label: '跟随系统' }, ...efforts]}
-                onSelect={key => update(withDispatchModelDefaults(policy, agent.agent, savedModel?.model,
+                label={savedEffort?.label ?? (agentRow?.defaultEffort ? '不可用 · ' + agentRow.defaultEffort : automatic)} disabled={!efforts.length && !agentRow?.defaultEffort}
+                choices={[{ key: FOLLOW_SYSTEM, label: automatic }, ...efforts]}
+                onSelect={key => update(withDispatchModelDefaults(policy, agent.agent, agentRow?.defaultModel,
                     key === FOLLOW_SYSTEM ? undefined : key, agent.modelIdentities))} />
             <Text style={caption}>权限模式</Text>
             <DotChoicePicker title={`${agent.label} 默认权限`} value={savedMode?.key ?? FOLLOW_SYSTEM}
