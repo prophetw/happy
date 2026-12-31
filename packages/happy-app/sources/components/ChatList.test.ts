@@ -322,6 +322,28 @@ describe('ChatList automatic history', () => {
             renderer.root.findByType('FlashList').props.onScroll({ nativeEvent: { contentOffset: { y: offset }, contentSize: { height: content }, layoutMeasurement: { height: viewport } } });
         });
     }
+    it('fills a short dispatch visit, retries one edge, and aborts on return without paging the live chat', async () => {
+        state.session = { id: 'dot', metadata: null, thinking: false, agentState: { requests: {} } };
+        state.hasMoreOlder = true;
+        const load = vi.fn().mockRejectedValueOnce(new Error('timeout')).mockImplementation(() => new Promise(() => {}));
+        const value = { sessionId: 'dot', input: { inputId: 'm', inputSeq: 1, epoch: 1, kind: 'user' as const },
+            history: { messages: [userMessage('m', 1)], older: false, newer: true, load } };
+        let renderer!: ReturnType<typeof create>;
+        act(() => { renderer = create(React.createElement(DotDispatchContext.Provider, { value },
+            React.createElement(ChatList, { session: state.session }))); });
+        await act(async () => layout(renderer, { content: 180 }));
+        expect(load).toHaveBeenCalledTimes(1);
+        expect(load.mock.calls[0][0]).toBe('newer');
+        const header = renderer.root.findByType('FlashList').props.ListHeaderComponent;
+        expect(header.props.status).toBe('error');
+        act(() => header.props.onAction());
+        scroll(renderer, 0);
+        expect(load).toHaveBeenCalledTimes(2);
+        expect(sync.loadOlderMessages).not.toHaveBeenCalled();
+        act(() => renderer.unmount());
+        expect(load.mock.calls[1][1].aborted).toBe(true);
+    });
+
     // Mimics sync.loadOlderMessages: a call while a page is in flight is a
     // synchronous no-op, and the store's loading flag stays up until the page
     // settles. Each started page gets its own promise; finish/fail act on the

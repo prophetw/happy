@@ -61,7 +61,8 @@ function setup(rows: ReturnType<typeof record>[], archived = false) {
         const backward = query.has('before_seq');
         const cursor = Number(query.get(backward ? 'before_seq' : 'after_seq'));
         const matching = rows.filter(m => backward ? m.seq < cursor : m.seq > cursor).sort((a, b) => backward ? b.seq - a.seq : a.seq - b.seq);
-        return { ok: true, status: 200, json: async () => ({ messages: matching.slice(0, 100), hasMore: matching.length > 100 }) };
+        const limit = Number(query.get('limit') ?? 100);
+        return { ok: true, status: 200, json: async () => ({ messages: matching.slice(0, limit), hasMore: matching.length > limit }) };
     });
     const Harness = compile(`class Sync { ${methods.join('\n')} }; return Sync;`, {
         isMeaningfulSessionMessage, mergeActivityTimestamp, normalizeActivityTimestamp, testloopDotsKind: () => undefined,
@@ -151,7 +152,7 @@ describe('history transport with production store adapters', () => {
         const result = await locate('m101', 101);
         expect(h.request.mock.calls.map(([path]) => path)).toEqual(['/v3/sessions/session/messages?after_seq=80&limit=41']);
         expect(stage.mock.calls.flat()).toEqual(['reading', 'decrypting']);
-        expect(result.messages).toContainEqual(expect.objectContaining({ kind: 'user-text', serverId: 'm101', seq: 101 }));
+        expect(result.history.messages).toContainEqual(expect.objectContaining({ kind: 'user-text', serverId: 'm101', seq: 101 }));
         expect(h.messages()).toBeUndefined();
         await h.sync.fetchMessages('session');
         expect(await locate('m2400', 2400)).toEqual({});
@@ -162,6 +163,39 @@ describe('history transport with production store adapters', () => {
         expect(h.sync.sessionOldestSeq.get('session')).toBe(2301);
         expect(h.sync.sessionLastSeq.get('session')).toBe(2400);
         expect(h.messages().messages).toHaveLength(100);
+    });
+
+    it('pages across both raw boundaries, including invisible records, without moving live cursors', async () => {
+        const h = setup(Array.from({ length: 199 }, (_, i) => record(i + 1, ![80, 120].includes(i + 1))));
+        const signal = new AbortController().signal;
+        const { history } = await h.sync.locateDispatchMessage('session', 'm100', 100, signal, vi.fn());
+        const target = history.messages.find((m: any) => m.seq === 100);
+        await history.load('older', signal);
+        await history.load('newer', signal);
+        expect(h.request.mock.calls.slice(1).map(([url]) => url.split('?')[1])).toEqual(['before_seq=80&limit=41', 'after_seq=120&limit=41']);
+        await history.load('newer', signal);
+        await history.load('older', signal);
+        expect(history.messages.map((m: any) => m.seq)).toEqual(Array.from({ length: 199 }, (_, i) => 199 - i).filter(n => n !== 80 && n !== 120));
+        expect(history.messages.find((m: any) => m.seq === 100)).toBe(target);
+        await history.load('newer', signal);
+        await history.load('older', signal);
+        expect(h.request).toHaveBeenCalledTimes(5);
+        expect(h.sync.sessionLastSeq.size + h.sync.sessionOldestSeq.size).toBe(0);
+        expect(h.messages()).toBeUndefined();
+    });
+
+    it('retries a failed page at the same raw boundary and rejects cancelled loads', async () => {
+        const h = setup(Array.from({ length: 88 }, (_, i) => record(i + 1, true)));
+        const signal = new AbortController().signal;
+        const { history } = await h.sync.locateDispatchMessage('session', 'm1', 1, signal, vi.fn());
+        h.encryption.decryptMessages.mockResolvedValueOnce([]);
+        await expect(history.load('newer', signal)).rejects.toThrow(/decryption/);
+        expect(history.messages).toHaveLength(41);
+        await expect(history.load('newer', AbortSignal.abort())).rejects.toThrow(/cancelled/);
+        await history.load('newer', signal);
+        expect(h.request.mock.calls[1][0]).toEqual(h.request.mock.calls[2][0]);
+        expect(history.messages).toHaveLength(82);
+        expect(history.older).toBe(false);
     });
 
     it('restarts exactly at the target when ciphertext limits truncate context and rejects a non-user row', async () => {

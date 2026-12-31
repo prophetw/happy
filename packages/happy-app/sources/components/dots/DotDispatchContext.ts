@@ -1,5 +1,5 @@
 import * as React from 'react';
-import type { Message } from '@/sync/typesMessage';
+import type { DispatchHistory } from '@/sync/sync';
 import type { TestloopDotWork } from '@/sync/testloopDots';
 
 export type DispatchInput = Exclude<TestloopDotWork['dispatchContext'], 'cleared' | undefined>;
@@ -8,7 +8,7 @@ export type DispatchInput = Exclude<TestloopDotWork['dispatchContext'], 'cleared
 export const DotDispatchContext = React.createContext<{
     sessionId: string;
     input: DispatchInput;
-    messages?: Message[];
+    history?: DispatchHistory;
     located?: () => void;
     latest?: () => void;
 } | null>(null);

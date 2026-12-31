@@ -1,4 +1,4 @@
-import type { Message } from '@/sync/typesMessage';
+import type { DispatchHistory } from '@/sync/sync';
 import { DotDispatchDetail } from './DotDispatchDetail';
 import { DotDispatchContext, type DispatchInput } from './DotDispatchContext';
 import { ChatNoteScope } from './NoteReferences';
@@ -134,7 +134,7 @@ export type DotComposerFilesBridge = {
 // the first frame until the hidden conversation has also finished rendering.
 function DispatchLookup({ sessionId, input, current, onFound, onError, error }: {
     sessionId: string; input: DispatchInput; current: () => boolean;
-    onFound: (messages?: Message[]) => void; onError: (error: string) => void; error?: string;
+    onFound: (history?: DispatchHistory) => void; onError: (error: string) => void; error?: string;
 }) {
     const { theme } = useUnistyles();
     const colors = theme.colors;
@@ -149,7 +149,7 @@ function DispatchLookup({ sessionId, input, current, onFound, onError, error }: 
         try {
             const found = await sync.locateDispatchMessage(sessionId, input.inputId, input.inputSeq, controller.signal, setStage);
             if (controller.signal.aborted || !current()) return;
-            if (found) onFound(found.messages);
+            if (found) onFound(found.history);
             else onError('未找到本次派发的用户消息，原消息可能已删除或关联已失效。');
         } catch {
             if (!controller.signal.aborted && current()) onError('暂时无法读取原消息，请检查网络后重试。');
@@ -198,7 +198,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
     const [showHistory, setShowHistory] = React.useState(false);
     const [workFilter, setWorkFilter] = React.useState('');
     const [reference, setReference] = React.useState<DotWorkReference>();
-    const [visit, setVisit] = React.useState<{ input: DispatchInput; messages?: Message[]; phase: 'locating' | 'found' | 'failed' }>();
+    const [visit, setVisit] = React.useState<{ input: DispatchInput; history?: DispatchHistory; phase: 'locating' | 'found' | 'failed' }>();
     const [lookup, setLookup] = React.useState<string>();
     const workScroll = React.useRef<ScrollView>(null);
     const workOffset = React.useRef(0);
@@ -641,7 +641,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
             if (!found) return '未找到本次派发的用户消息，原消息可能已删除或关联已失效。';
             returnOffset.current = panelTab === 'work' ? workOffset.current : 0;
             setLookup(undefined);
-            setVisit({ input, messages: found.messages, phase: 'locating' });
+            setVisit({ input, history: found.history, phase: 'locating' });
             closeWorkTask();
             search?.close();
             returnToDot?.();
@@ -655,7 +655,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
     }, [active, data.ready, ownedDot?.conversationEpoch, session.id, taskId, panelTab]);
     const target = React.useMemo(() => {
         if (!visit || !active || !own || visit.input.epoch !== (ownedDot?.conversationEpoch ?? 0)) return null;
-        return { sessionId: session.id, input: visit.input, messages: visit.messages, latest: () => setVisit(undefined),
+        return { sessionId: session.id, input: visit.input, history: visit.history, latest: () => setVisit(undefined),
             located: visit.phase === 'locating' ? () => setVisit(v => v === visit ? { ...v, phase: 'found' } : v) : undefined };
     }, [visit, active, own, session.id, ownedDot?.conversationEpoch]);
     React.useEffect(() => {
@@ -1546,7 +1546,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
                             : visit.input.kind === 'recovery' ? '自动续派 · 已定位原始指令' : '已定位本次派发消息'}
                     </Text>
                     {visit.phase === 'failed' ? action('重试定位', () => setVisit({ ...visit, phase: 'locating' }))
-                        : visit.messages && action('回到最新', () => setVisit(undefined))}
+                        : visit.history && action('回到最新', () => setVisit(undefined))}
                 </View>}
                 <DotDispatchContext.Provider value={target}>
                 <ChatContentWidthContext.Provider value={contentWidth}>
@@ -1695,9 +1695,9 @@ export function DotSessionContent({ session, metadata, active, children, search,
                     <DispatchLookup key={JSON.stringify([selectedTask.id, available.epoch, available.inputId, available.inputSeq])}
                         sessionId={session.id} input={available} error={lookup} onError={setLookup}
                         current={() => selectedWorkId.current === selectedTask.id && !!memoryIsCurrent()}
-                        onFound={messages => {
+                        onFound={history => {
                             returnOffset.current = panelTab === 'work' ? workOffset.current : 0;
-                            setVisit({ input: available, messages, phase: 'locating' });
+                            setVisit({ input: available, history, phase: 'locating' });
                             closeWorkTask();
                             search?.close();
                             returnToDot?.();

@@ -173,6 +173,13 @@ function avatarDescriptorKey(descriptor: NonNullable<DecryptedProjectRecord['ava
     return `${descriptor.ref}:${descriptor.version}`;
 }
 
+export type DispatchHistory = {
+    messages: Message[];
+    older: boolean;
+    newer: boolean;
+    load: (direction: 'older' | 'newer', signal: AbortSignal) => Promise<void>;
+};
+
 class Sync {
     /** Also used for missed offline deletion events after authoritative Dot rotation. */
     forgetDeletedDotSession(sessionId: string): void {
@@ -3429,47 +3436,78 @@ class Sync {
     // Dispatch positions belong to the Dot, not the execution session. A discontinuous
     // history window must never move the live cursors or replay old events into the store.
     locateDispatchMessage = async (sessionId: string, messageId: string, inputSeq: number, parent: AbortSignal,
-        progress: (stage: 'reading' | 'decrypting') => void): Promise<{ messages?: Message[] } | null> => {
+        progress: (stage: 'reading' | 'decrypting') => void): Promise<{ history?: DispatchHistory } | null> => {
         const matches = (m: Message) => m.kind === 'user-text' && m.serverId === messageId
             && (m.seq === undefined || m.seq === inputSeq);
-        // A live acknowledgement may bind the server id before the sequence arrives.
         if (storage.getState().sessionMessages[sessionId]?.messages.some(matches)) return {};
         const key = this.encryption.getSessionEncryption(sessionId);
         if (!key) throw new Error('Session encryption unavailable');
-        return readWithDeadline(async signal => {
+
+        // One reducer per visit, as in the live store. Adjacent pages can update
+        // existing rows (deltas, receipts, tool results) without changing row keys.
+        const state = createReducer();
+        const byId = new Map<string, Message>();
+        let first = inputSeq, last = inputSeq;
+        const history: DispatchHistory = {
+            messages: [], older: false, newer: false,
+            load: async (direction, signal) => {
+                if (history[direction]) await readWithDeadline(child => read(direction, child), signal);
+            },
+        };
+        const read = async (direction: 'initial' | 'older' | 'newer', signal: AbortSignal) => {
             const check = () => {
                 if (signal.aborted || key !== this.encryption.getSessionEncryption(sessionId)
                     || !storage.getState().sessions[sessionId]) throw new Error('Session changed');
             };
-            const read = async (after: number) => {
-                const response = await apiSocket.request(`/v3/sessions/${sessionId}/messages?after_seq=${after}&limit=41`, { signal });
+            const fetchPage = async (cursor: string) => {
+                check();
+                const response = await apiSocket.request(`/v3/sessions/${sessionId}/messages?${cursor}&limit=41`, { signal });
                 if (!response.ok) throw new Error(`History unavailable: ${response.status}`);
                 const page = await response.json() as V3GetSessionMessagesResponse;
                 check();
                 if (!Array.isArray(page.messages)) throw new Error('Invalid history page');
                 return page;
             };
-            progress('reading');
-            let page = await read(Math.max(0, inputSeq - 21));
-            // Relay also caps ciphertext bytes. Jump directly to the target if the
-            // preceding rows filled that budget, even for a single very large row.
-            if (page.hasMore && page.messages[page.messages.length - 1]?.seq < inputSeq) page = await read(inputSeq - 1);
-            if (!page.messages.some(m => m.seq === inputSeq && m.id === messageId)) return null;
-            progress('decrypting');
-            const rows = await key.decryptMessages(page.messages);
+            const initial = direction === 'initial';
+            const before = direction === 'older';
+            let page = await fetchPage(before ? `before_seq=${first}` : `after_seq=${initial ? Math.max(0, inputSeq - 21) : last}`);
+            if (initial) {
+                // Ciphertext byte caps can truncate even the first 20 records.
+                if (page.hasMore && page.messages[page.messages.length - 1]?.seq < inputSeq) page = await fetchPage(`after_seq=${inputSeq - 1}`);
+                if (!page.messages.some(m => m.seq === inputSeq && m.id === messageId)) return;
+                progress('decrypting');
+            }
+            // Raw sequence bounds include protocol-only records that never render.
+            const records = page.messages.filter(m => initial || (before ? m.seq < first : m.seq > last))
+                .sort((a, b) => a.seq - b.seq);
+            if (!records.length) {
+                if (!initial) history[direction] = false;
+                return;
+            }
+            const rows = await key.decryptMessages(records);
             check();
             const normalized: NormalizedMessage[] = [];
-            for (const [index, row] of rows.entries()) {
-                if (!row?.content) {
-                    if (page.messages[index].id === messageId) throw new Error('Message decryption failed');
-                    continue;
-                }
+            for (let i = 0; i < records.length; i++) {
+                const row = rows[i];
+                if (!row?.content) throw new Error('Message decryption failed');
                 const message = normalizeRawMessage(row.id, row.localId, row.createdAt, row.content, row.seq ?? undefined);
                 if (message) normalized.push(message);
             }
-            const { messages } = reducer(createReducer(), normalized, null, { trackHostedInputStatus: true });
-            return messages.some(matches) ? { messages: messages.sort(compareMessagesDesc) } : null;
-        }, parent, 8000);
+            const { messages } = reducer(state, normalized, null, { trackHostedInputStatus: true });
+            for (const message of messages) byId.set(message.id, message);
+            if (messages.length) history.messages = Array.from(byId.values()).sort(compareMessagesDesc);
+            if (initial || before) {
+                first = records[0].seq;
+                history.older = first > 1 && (initial || page.hasMore);
+            }
+            if (!before) {
+                last = records[records.length - 1].seq;
+                history.newer = page.hasMore;
+            }
+        };
+        progress('reading');
+        await readWithDeadline(signal => read('initial', signal), parent);
+        return history.messages.some(matches) ? { history } : null;
     };
 
     /** Resolve a deep-linked message without forcing full history on ordinary chat visits. */

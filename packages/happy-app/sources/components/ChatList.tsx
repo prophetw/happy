@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { useSession, useSessionMessages, useSetting } from "@/sync/storage";
-import { sync } from '@/sync/sync';
+import { sync, type DispatchHistory } from '@/sync/sync';
 import { ActivityIndicator, AppState, NativeScrollEvent, NativeSyntheticEvent, Platform, Pressable, View } from 'react-native';
 import { useCallback } from 'react';
 import { FlashList, FlashListRef, type ListRenderItemInfo } from '@shopify/flash-list';
@@ -186,16 +186,17 @@ export const ChatList = React.memo((props: {
 }) => {
     const { messages, hasMoreOlder, isLoadingOlder } = useSessionMessages(props.session.id);
     const dispatch = React.useContext(DotDispatchContext);
-    const context = dispatch?.sessionId === props.session.id ? dispatch.messages : undefined;
+    const context = dispatch?.sessionId === props.session.id ? dispatch.history : undefined;
     const history = React.useMemo(() => props.pinnedInputErrorId === undefined ? messages
         : messages.filter(message => message.id !== props.pinnedInputErrorId), [messages, props.pinnedInputErrorId]);
     return (
         <ChatListInternal
-            key={context ? dispatch!.input.inputId : 'live'}
+            key={context ? JSON.stringify([props.session.id, dispatch!.input.epoch, dispatch!.input.inputId]) : 'live'}
             metadata={props.session.metadata}
             sessionId={props.session.id}
             active={props.active ?? true}
-            messages={context ?? history}
+            messages={history}
+            context={context}
             hasMoreOlder={!context && hasMoreOlder}
             isLoadingOlder={!context && isLoadingOlder}
             topContentInset={props.topContentInset}
@@ -248,11 +249,82 @@ const NewerEnd = React.memo((props: { sessionId: string }) => {
     )
 });
 
+type Direction = 'older' | 'newer';
+
+// Isolated history has two real edges. Keep the live list's own pagination
+// dormant and let FlashList anchor the same row when newer items prepend.
+function useDispatchPaging(history: DispatchHistory | undefined, ready: boolean,
+    metrics: React.RefObject<{ contentHeight: number; viewportHeight: number; offsetY: number }>) {
+    const pending = React.useRef<AbortController | null>(null);
+    const [loading, setLoading] = React.useState<Direction>();
+    const [blocked, setBlocked] = React.useState<Partial<Record<Direction, 'error' | 'load-more'>>>({});
+    const invisible = React.useRef({ older: 0, newer: 0 });
+    React.useLayoutEffect(() => () => {
+        pending.current?.abort();
+        pending.current = null;
+    }, [history, ready]);
+
+    const load = async (side: Direction) => {
+        if (!ready || !history?.[side] || pending.current) return;
+        const controller = new AbortController();
+        pending.current = controller;
+        setLoading(side);
+        const count = history.messages.length;
+        try {
+            await history.load(side, controller.signal);
+            if (controller.signal.aborted) return;
+            invisible.current[side] = history.messages.length === count ? invisible.current[side] + 1 : 0;
+            if (history[side] && invisible.current[side] >= MAX_INVISIBLE_OLDER_PAGES) {
+                setBlocked(prev => ({ ...prev, [side]: 'load-more' }));
+            }
+        } catch {
+            if (!controller.signal.aborted) setBlocked(prev => ({ ...prev, [side]: 'error' }));
+        } finally {
+            if (!controller.signal.aborted) {
+                pending.current = null;
+                setLoading(undefined);
+            }
+        }
+    };
+    const check = (movement = 0, settled = false) => {
+        if (!history || !ready) return;
+        const { contentHeight, viewportHeight, offsetY } = metrics.current;
+        if (viewportHeight <= 0 || contentHeight <= 0) return;
+        if (loading || pending.current) return;
+        const short = contentHeight <= viewportHeight + 2;
+        const near = Math.min(160, viewportHeight / 3);
+        const olderDistance = contentHeight - viewportHeight - offsetY;
+        if (history.older && !blocked.older && olderDistance <= near
+            && (short || movement > 0 || (settled && olderDistance <= 2))) void load('older');
+        else if (history.newer && !blocked.newer && offsetY <= near
+            && (short || movement < 0 || (settled && offsetY <= 2))) void load('newer');
+    };
+    // During insertion the new content size can arrive before the corrected
+    // offset. A stationary reader needs another page only after layout settles.
+    const latest = React.useRef(check);
+    latest.current = check;
+    React.useEffect(() => {
+        if (!history || !ready || loading) return;
+        const timer = setTimeout(() => latest.current(0, true), 180);
+        return () => clearTimeout(timer);
+    }, [history, ready, loading, blocked]);
+    const end = (side: Direction, inset: number | undefined) => (
+        <OlderEnd status={loading === side ? 'loading' : blocked[side] ?? 'idle'} topContentInset={inset}
+            onAction={() => {
+                invisible.current[side] = 0;
+                setBlocked(prev => ({ ...prev, [side]: undefined }));
+                void load(side);
+            }} />
+    );
+    return { check, end };
+}
+
 const ChatListInternal = React.memo((props: {
     metadata: Metadata | null,
     sessionId: string,
     active: boolean,
     messages: Message[],
+    context?: DispatchHistory,
     hasMoreOlder: boolean,
     isLoadingOlder: boolean,
     topContentInset?: number,
@@ -319,7 +391,8 @@ const ChatListInternal = React.memo((props: {
     const sessionInForeground = props.active && appState !== 'background';
     const currentTurnComplete = session?.thinking !== true
         && !hasPendingPermission;
-    const toolStates = React.useMemo(() => previewStates(props.messages), [props.messages]);
+    const messages = props.context?.messages ?? props.messages;
+    const toolStates = React.useMemo(() => previewStates(messages), [messages]);
     // A new contender invalidates an already visible button, even when it arrived out of order.
     const previewRevision = Array.from(toolStates).filter(([, state]) => state === 'check').map(([id]) => id).join(',');
     const groupingOptions = React.useMemo(() => ({ collapseCurrentTurn: currentTurnComplete }), [currentTurnComplete]);
@@ -329,9 +402,9 @@ const ChatListInternal = React.memo((props: {
     // it. The previous array is returned whenever the window's contents are
     // unchanged: without that, every background page would hand the list a new
     // array and re-render every mounted row for content that did not move.
-    const messages = props.messages;
     const dispatch = React.useContext(DotDispatchContext);
     const focus = dispatch?.sessionId === props.sessionId && props.active && dispatch.located ? dispatch : null;
+    const paging = useDispatchPaging(props.context, props.active && !focus, scrollMetricsRef);
     const [highlight, setHighlight] = React.useState<string>();
     React.useEffect(() => {
         if (!highlight) return;
@@ -340,6 +413,7 @@ const ChatListInternal = React.memo((props: {
     }, [highlight]);
     const windowRef = React.useRef<Message[]>(EMPTY_MESSAGES);
     const windowedMessages = React.useMemo(() => {
+        if (props.context) return messages;
         if (messages.length === 0) return EMPTY_MESSAGES;
         let desiredEnd = INITIAL_WINDOW;
         if (oldestRenderedId !== null) {
@@ -353,7 +427,7 @@ const ChatListInternal = React.memo((props: {
         }
         windowRef.current = next;
         return next;
-    }, [messages, oldestRenderedId]);
+    }, [messages, oldestRenderedId, props.context]);
 
     // Pin the window's oldest message once history is available, so a new
     // message extends the window rather than pushing the oldest rendered one
@@ -682,6 +756,7 @@ const ChatListInternal = React.memo((props: {
     const handleScroll = useCallback((e: NativeSyntheticEvent<NativeScrollEvent>) => {
         const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
         const distanceFromNewest = Math.max(0, contentOffset.y);
+        const movement = distanceFromNewest - scrollMetricsRef.current.offsetY;
         scrollMetricsRef.current.offsetY = distanceFromNewest;
         if (contentSize.height > 0) {
             scrollMetricsRef.current.contentHeight = contentSize.height;
@@ -689,7 +764,7 @@ const ChatListInternal = React.memo((props: {
         if (layoutMeasurement.height > 0) {
             scrollMetricsRef.current.viewportHeight = layoutMeasurement.height;
         }
-        fillOlderRef.current();
+        fillOlderRef.current(movement);
         updateHeaderBackdropVisibility();
         updateBottomDockVisibility(distanceFromNewest);
         const next = distanceFromNewest > SCROLL_THRESHOLD;
@@ -841,13 +916,13 @@ const ChatListInternal = React.memo((props: {
             },
         );
     }, [sessionId]);
-    const fillOlderRef = React.useRef(fillOlder);
-    fillOlderRef.current = fillOlder;
+    const fillOlderRef = React.useRef<(movement?: number) => void>(fillOlder);
+    fillOlderRef.current = props.context ? paging.check : fillOlder;
     // A page landing, or the window growing, is checked without waiting for a
     // scroll event: a reader parked at the oldest message is holding still.
     React.useEffect(() => {
-        fillOlder();
-    }, [fillOlder, messages, windowedMessages, props.isLoadingOlder, props.hasMoreOlder, props.active, olderBlocked, olderSettled]);
+        if (!props.context) fillOlder();
+    }, [fillOlder, props.context, messages, windowedMessages, props.isLoadingOlder, props.hasMoreOlder, props.active, olderBlocked, olderSettled]);
     const retryOlder = useCallback(() => {
         pendingOlderRef.current = null;
         setOlderBlocked(null);
@@ -882,7 +957,7 @@ const ChatListInternal = React.memo((props: {
                 inverted
                 keyExtractor={keyExtractor}
                 getItemType={getItemType}
-                maintainVisibleContentPosition={focus || highlight ? {} : MAINTAIN_VISIBLE_CONTENT_POSITION}
+                maintainVisibleContentPosition={props.context || focus || highlight ? {} : MAINTAIN_VISIBLE_CONTENT_POSITION}
                 keyboardShouldPersistTaps="handled"
                 keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'none'}
                 // The measured dock inset lets the newest message scroll above
@@ -905,8 +980,8 @@ const ChatListInternal = React.memo((props: {
                 onContentSizeChange={handleContentSizeChange}
                 // Swapped: the list's header sits at item 0, which an inverted
                 // list draws at the bottom of the screen.
-                ListHeaderComponent={dispatch?.messages && dispatch.sessionId === props.sessionId ? null : <NewerEnd sessionId={props.sessionId} />}
-                ListFooterComponent={(
+                ListHeaderComponent={props.context ? paging.end('newer', 0) : <NewerEnd sessionId={props.sessionId} />}
+                ListFooterComponent={props.context ? paging.end('older', props.topContentInset) : (
                     <OlderEnd
                         // The store's flag also pulses on background pages the
                         // reader never sees; only a fetch this list waits on
@@ -933,7 +1008,7 @@ const ChatListInternal = React.memo((props: {
                             pressed ? styles.scrollButtonPressed : styles.scrollButtonDefault
                         ]}
                         accessibilityRole="button" accessibilityLabel="滚动到最新消息"
-                        onPress={dispatch?.messages && dispatch.sessionId === props.sessionId ? dispatch.latest : scrollToBottom}
+                        onPress={props.context ? dispatch?.latest : scrollToBottom}
                     >
                         <Octicons name="arrow-down" size={14} color={theme.colors.text} />
                     </Pressable>
