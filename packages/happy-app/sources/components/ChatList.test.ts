@@ -15,6 +15,7 @@ const state = vi.hoisted(() => ({
     scrollNode: null as any,
     scrollToOffset: vi.fn(),
     scrollToIndex: vi.fn(),
+    absoluteOffset: vi.fn(),
     visible: vi.fn(),
 }));
 vi.hoisted(() => {
@@ -56,6 +57,7 @@ vi.mock('@shopify/flash-list', async () => {
                 getScrollableNode: () => node,
                 scrollToOffset: state.scrollToOffset,
                 scrollToIndex: state.scrollToIndex,
+                getAbsoluteLastScrollOffset: state.absoluteOffset,
                 computeVisibleIndices: state.visible,
                 getWindowSize: () => ({ width: 390, height: 600 }),
             }), [node]);
@@ -342,6 +344,31 @@ describe('ChatList automatic history', () => {
         expect(sync.loadOlderMessages).not.toHaveBeenCalled();
         act(() => renderer.unmount());
         expect(load.mock.calls[1][1].aborted).toBe(true);
+    });
+
+    it('does not fetch another newer page while FlashList suppresses the corrected scroll event', async () => {
+        vi.useFakeTimers();
+        try {
+            state.session = { id: 'dot', metadata: null, thinking: false, agentState: { requests: {} } };
+            const load = vi.fn(async () => { state.absoluteOffset.mockReturnValue(1800); });
+            const value = { sessionId: 'dot', input: { inputId: 'm', inputSeq: 1, epoch: 1, kind: 'user' as const },
+                history: { messages: [userMessage('m', 1)], older: false, newer: true, load } };
+            let renderer!: ReturnType<typeof create>;
+            act(() => { renderer = create(React.createElement(DotDispatchContext.Provider, { value },
+                React.createElement(ChatList, { session: state.session }))); });
+            renderers.push(renderer);
+            layout(renderer, { content: 1600, offset: 500 });
+            await act(async () => scroll(renderer, 0, 1600));
+            act(() => renderer.root.findByType('FlashList').props.onContentSizeChange(0, 3400));
+            await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+            expect(load).toHaveBeenCalledTimes(1);
+            // A single large wheel gesture can land right back at zero.
+            await act(async () => scroll(renderer, 0, 3400));
+            expect(load).toHaveBeenCalledTimes(2);
+        } finally {
+            state.absoluteOffset.mockReset();
+            vi.useRealTimers();
+        }
     });
 
     // Mimics sync.loadOlderMessages: a call while a page is in flight is a

@@ -253,7 +253,7 @@ type Direction = 'older' | 'newer';
 
 // Isolated history has two real edges. Keep the live list's own pagination
 // dormant and let FlashList anchor the same row when newer items prepend.
-function useDispatchPaging(history: DispatchHistory | undefined, ready: boolean,
+function useDispatchPaging(history: DispatchHistory | undefined, ready: boolean, list: React.RefObject<FlashListRef<ListItem> | null>,
     metrics: React.RefObject<{ contentHeight: number; viewportHeight: number; offsetY: number }>) {
     const pending = React.useRef<AbortController | null>(null);
     const [loading, setLoading] = React.useState<Direction>();
@@ -288,7 +288,11 @@ function useDispatchPaging(history: DispatchHistory | undefined, ready: boolean,
     };
     const check = (movement = 0, settled = false) => {
         if (!history || !ready) return;
-        const { contentHeight, viewportHeight, offsetY } = metrics.current;
+        const { contentHeight, viewportHeight } = metrics.current;
+        // FlashList suppresses onScroll while correcting prepended rows.
+        // Its own offset already includes the correction during that gap.
+        if (settled && list.current) metrics.current.offsetY = list.current.getAbsoluteLastScrollOffset();
+        const { offsetY } = metrics.current;
         if (viewportHeight <= 0 || contentHeight <= 0) return;
         if (loading || pending.current) return;
         const short = contentHeight <= viewportHeight + 2;
@@ -404,7 +408,7 @@ const ChatListInternal = React.memo((props: {
     // array and re-render every mounted row for content that did not move.
     const dispatch = React.useContext(DotDispatchContext);
     const focus = dispatch?.sessionId === props.sessionId && props.active && dispatch.located ? dispatch : null;
-    const paging = useDispatchPaging(props.context, props.active && !focus, scrollMetricsRef);
+    const paging = useDispatchPaging(props.context, props.active && !focus, listRef, scrollMetricsRef);
     const [highlight, setHighlight] = React.useState<string>();
     React.useEffect(() => {
         if (!highlight) return;
