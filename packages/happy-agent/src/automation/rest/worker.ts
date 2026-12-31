@@ -10,7 +10,7 @@ import { TurnSteering } from './turnSteer';
 import { DotFileInvalidError, hasDotFileReference, sweepDotFiles } from './dotFile';
 import { TaskScheduler, candidateError, type Dispatch, type Observation } from './taskScheduler';
 import { prepareWorkspace, workspaceGit, workspaceLock, releaseWorkspaceLock, verifyWorkspace, workspaceResources, workspaceResult, canonicalRepository, withWorkspaceAccess,
-    verifyReviewCandidate, checkoutVersion, candidateInstruction, preserveCheckoutInstruction, appendTaskCloseoutInstruction, workspaceReportInstruction, finishTestCheckout } from './taskWorkspaces';
+    verifyReviewCandidate, checkoutVersion, candidateInstruction, executionIdentity, preserveCheckoutInstruction, appendTaskCloseoutInstruction, workspaceReportInstruction, finishTestCheckout } from './taskWorkspaces';
 import { retiredExecutionError, retiredExecutionModeError, restrictedExecution, type TestEvidence } from './execution';
 import { closeSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
@@ -1611,7 +1611,7 @@ export class ScopedWorker {
                     w.sessionID === id && w.cwd === path && projects.some(p => p.id === w.projectID && p.directory === w.root)))
                     throw new ApiError('SCOPE_DENIED', 403);
                 return session;
-            }, () => this.checking(), validateContinuationModel);
+            }, () => this.checking(), validateContinuationModel, this.registration.name);
         if (job.workerID !== this.registration.id || job.deadline < this.now()) throw new ApiError('JOB_UNAVAILABLE', 403);
         if (method === 'options.list' && job.command.ownerCatalog === true) {
             if (job.command.machineID !== live.machineID) throw new ApiError('SCOPE_DENIED', 403);
@@ -1830,12 +1830,13 @@ export class ScopedWorker {
                         ? '\n\n【主干交付】如果本单获授权提交并推送主干，须先在原仓实际检出的本地主干安全合入，再从该主干普通推送并回读。禁止从任务 HEAD 或临时克隆直推远端主干。主检出受阻时保留候选并报告。按原授权处理仅提交、仅推任务分支或 PR。若本单仅部署已提交或封存制品、不向主干合入新代码，请直接使用指定封存制品或独立发布检出，无需操作或合入原仓本地主干。'
                         : '';
                 const localID = remoteID(id);
+                const identity = executionIdentity(this.registration.name || this.registration.machineID, w?.cwd ?? String(obj(s.metadata).path));
                 const rawBody = text + (w ? candidateInstruction(w) : '') + instruction + delivery + (w?.permanentReclaim ? workspaceReportInstruction : '');
                 const body = appendTaskCloseoutInstruction(rawBody, {
                     skip: Boolean(w?.permanentReclaim || w?.execution.candidate || (w && !['legacy', 'worktree'].includes(w.execution.mode))),
                 });
                 const send = () => launch.dispatch(() => traceJob(hash(id).slice(0, 16), undefined, () =>
-                    this.transport.send(s, localID, body, undefined, this.queue.turnSpeed(live.id, id, w)), 'send'));
+                    this.transport.send(s, localID, body + identity, undefined, this.queue.turnSpeed(live.id, id, w)), 'send'));
                 return w ? withWorkspaceAccess(this.queue,w.id,send) : send();
             },
             rpc: async (m, input) => {

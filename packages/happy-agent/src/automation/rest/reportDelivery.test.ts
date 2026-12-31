@@ -162,6 +162,11 @@ describe('unified closeout prompt injection', () => {
             const delivered = receivedBySession.get(sid)![0]!;
             expect(delivered).toContain(`执行器 ${agent} 任务`);
             expect(delivered).toContain(TASK_CLOSEOUT_INSTRUCTION_HEADER);
+            expect(delivered.split('【Worker 执行环境】')).toHaveLength(2);
+            expect(delivered).toContain(JSON.stringify(rig.registration.name));
+            expect(delivered).toContain(JSON.stringify(rig.project));
+            expect(delivered).toContain('运行环境');
+            expect(delivered).toContain('禁工具或仅凭已有信息时不查随记');
             // Only appended once even if caller already included the header.
             expect(delivered.split(TASK_CLOSEOUT_INSTRUCTION_HEADER).length).toBe(2);
         }

@@ -1285,6 +1285,9 @@ it('mounts the dedicated memory gateway on an existing thread without replacing 
         expect(instructions).toContain('dot_memory_');
         expect(instructions).toContain('happy_host_task 在原目录调查');
         expect(instructions).toContain('普通问答不派活');
+        expect(instructions).toMatch(/仅回答、只读、禁 Shell、禁修改.*不擅加.*禁所有工具.*仅凭已有信息.*原样保留/);
+        expect(instructions).toMatch(/dot_dispatch_context.*勿复制.*按需用 dot_plan_read/);
+        expect(instructions).toMatch(/重新派一次.*原用户消息.*新的稳定 requestID.*不继承.*同一请求重放保留原 ID 与载荷/);
         expect(instructions).toMatch(/普通派活的权限.*省略 options.permissionMode.*不为权限追问.*firstMessage.*不推断 read-only/);
         expect(instructions).toMatch(/持续授权（仅当.*纯文本调研、文档答复必须使用实际 read-only 权限/);
         expect(instructions).toMatch(/happy_host_task、happy_create_task.*happy_send.*title.*用户明确指定.*本次交办.*重新派.*本轮目标.*标题不授权.*可省略/);

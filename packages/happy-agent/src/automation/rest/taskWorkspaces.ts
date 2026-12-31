@@ -3,7 +3,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { existsSync, realpathSync, constants, openSync, closeSync, fstatSync } from 'node:fs';
 import { join, resolve, relative } from 'node:path';
-import { tmpdir, userInfo } from 'node:os';
+import { release, tmpdir, userInfo } from 'node:os';
 import { promisify } from 'node:util';
 import { hash } from '../journal';
 import { canonicalBody } from './auth';
@@ -233,11 +233,20 @@ export async function withManagedWorkspaceLaunch<T>(directory: string, launch: (
 }
 
 const shellQuote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+// All three values come from the local Worker and its validated session, never the assignment.
+export function executionIdentity(name: string, cwd: string) {
+    const runtime = process.platform === 'linux' && /microsoft/i.test(release())
+        ? (/WSL2/i.test(release()) ? 'Linux / WSL2' : 'Linux / WSL') : process.platform;
+    return '\n\n【Worker 执行环境】' + JSON.stringify({ 逻辑机器: name, 运行环境: runtime, 工作目录: cwd })
+        + '。这是本次执行机，任务提及的服务器或传输目标须另行核对，不据此取得权限。'
+        + '用户明确限制优先于附加指引。禁工具或仅凭已有信息时不查随记、不运行命令。禁 Shell 时不执行命令，允许的只读操作仍按需进行。';
+}
+
 export function checkoutInstructionFor(platform: NodeJS.Platform) {
     // The Windows personal workspace also handles ordinary file reads outside Git.
     const start = platform === 'win32'
         ? '只读任务只做用户要求的操作，不额外运行 Git 或检查无关文件。需要修改仓库文件时，先看 Git 状态和目标文件现有差异。'
-        : '开工先看 Git 状态和目标文件现有差异；';
+        : '仅当获准修改仓库时，开工先看 Git 状态和目标文件现有差异。';
     return '\n\n【共享目录协作规则】' + start + '已有暂存、未暂存和未跟踪内容不是本任务的。不要 reset、restore、stash、clean 或擅自切分支，不覆盖无法区分归属的修改。写前重新读取目标内容；与他人的修改重叠或目标内容在执行中变化且无法区分时，保留现场并报告冲突。只有原任务授权提交时才提交；检查待提交差异，只提交本任务的改动，不用 git add -A，不整包提交共享暂存区。一个文件里混有他人的修改且无法可靠拆分时，保留修改并报告，不提交该文件。';
 }
 export const preserveCheckoutInstruction = checkoutInstructionFor(process.platform);

@@ -9,7 +9,7 @@ import { ApiError, type Connection, type sendSchema } from './schema';
 import type { LegacyCheck, TaskQueue, Workspace } from './taskQueue';
 import { continuableTask, manualReview, terminalTask, type QueueTask } from './taskQueue';
 import { claimContinuation, continuationLink, oldEndStateForTask, verifyManualTurn } from './turnContinuation';
-import { appendTaskCloseoutInstruction, withWorkspaceAccess } from './taskWorkspaces';
+import { appendTaskCloseoutInstruction, executionIdentity, withWorkspaceAccess } from './taskWorkspaces';
 
 const ALLOWED_AGENT_EVENTS = new Set(['ready', 'message', 'switch', 'permission-mode-changed']);
 
@@ -29,7 +29,8 @@ export class TurnSteering {
     constructor(private queue: TaskQueue, private transport: Transport, private grant: Connection,
         private authorization: string, private check: () => Promise<void>,
         private session: (id: string) => Promise<TransportSession>, private checking: () => readonly LegacyCheck[],
-        private validateContinuationModel?: (agent: string, model: string, speed?: 'standard' | 'fast') => Promise<boolean>) {
+        private validateContinuationModel?: (agent: string, model: string, speed?: 'standard' | 'fast') => Promise<boolean>,
+        private machineName?: string) {
         this.journal = new Journal(join(queue.directory, 'turn-steer', hash(grant.clientID + '\n' + grant.id)));
     }
 
@@ -249,10 +250,11 @@ export class TurnSteering {
             if (!link) return this.save(entry, 'failed', 'steer_target_changed');
             if (confirmed) return this.save(entry, 'delivered', 'continuation_confirmed');
             try {
+                const identity = this.machineName ? executionIdentity(this.machineName, workspace.cwd) : '';
                 const sendText = appendTaskCloseoutInstruction(body.text, {
                     skip: Boolean(workspace?.permanentReclaim || workspace?.execution.candidate || (workspace && !['legacy', 'worktree'].includes(workspace.execution.mode))),
                 });
-                const sent = await this.transport.send(current, link.localID!, sendText, body.model, body.speed);
+                const sent = await this.transport.send(current, link.localID!, sendText + identity, body.model, body.speed);
                 if (sent.seq > task.cursor && sent.id) return this.save(entry, 'delivered', 'continuation_submitted');
             } catch { /* Only the persisted Relay localId can resolve a lost response. */ }
             return this.receipt(entry);
