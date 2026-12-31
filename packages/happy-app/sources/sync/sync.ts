@@ -3426,10 +3426,22 @@ class Sync {
     }
 
     /** Resolve a deep-linked message without forcing full history on ordinary chat visits. */
-    ensureSessionMessage = async (sessionId: string, messageId: string): Promise<boolean> => {
+    ensureSessionMessage = async (sessionId: string, messageId: string,
+        dispatch?: { inputSeq: number; current: () => boolean }): Promise<boolean> => {
+        if (dispatch && !storage.getState().sessionMessages[sessionId]?.isLoaded) {
+            const messages = this.getMessagesSync(sessionId);
+            messages.invalidateIfIdle();
+            await messages.awaitQueue();
+        }
         for (let page = 0; page < 10000; page++) {
             const session = storage.getState().sessionMessages[sessionId];
-            if (session?.messagesMap[messageId]
+            if (dispatch) {
+                if (!dispatch.current()) return false;
+                // A live acknowledgement can bind serverId before its seq arrives.
+                if (session?.messages.some(m => m.kind === 'user-text' && m.serverId === messageId
+                    && (m.seq === undefined || m.seq === dispatch.inputSeq))) return true;
+                if ((this.sessionOldestSeq.get(sessionId) ?? Infinity) <= dispatch.inputSeq) return false;
+            } else if (session?.messagesMap[messageId]
                 || session?.messages.some(message => message.kind === 'tool-call' ? message.realID === messageId
                 : (message.kind === 'agent-text' || message.kind === 'user-text') && message.serverId === messageId)) return true;
             if (!session?.isLoaded || !session.hasMoreOlder) return false;

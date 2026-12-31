@@ -6,6 +6,7 @@ import { normalizeRawMessage, RawRecordSchema } from './typesRaw';
 import { compareMessagesDesc, messageSortKey } from './typesMessage';
 import { messagePlanMode } from './messagePlanMode';
 import { readWithDeadline } from './sessionRead';
+import { isMeaningfulSessionMessage, mergeActivityTimestamp, normalizeActivityTimestamp } from '@slopus/happy-wire';
 import { AsyncLock } from '@/utils/lock';
 
 // Like sync.receipts.spec.ts, extract the real transport/store adapters without
@@ -63,6 +64,7 @@ function setup(rows: ReturnType<typeof record>[], archived = false) {
         return { ok: true, status: 200, json: async () => ({ messages: matching.slice(0, 100), hasMore: matching.length > 100 }) };
     });
     const Harness = compile(`class Sync { ${methods.join('\n')} }; return Sync;`, {
+        isMeaningfulSessionMessage, mergeActivityTimestamp, normalizeActivityTimestamp, testloopDotsKind: () => undefined,
         storage, readWithDeadline, apiSocket: { request }, normalizeRawMessage, SEQ_BACKWARD_INITIAL_SENTINEL: 2147483647,
         log: { log() {} }, setTimeout: (resolve: () => void) => resolve(),
     });
@@ -73,7 +75,7 @@ function setup(rows: ReturnType<typeof record>[], archived = false) {
         sessionLastSeq: new Map(), sessionOldestSeq: new Map(), olderMessagesPrefetchAttempts: new Map(),
         encryption: { getSessionEncryption: () => encryption }, getSessionMessageLock: () => lock,
         messagePreloader: { take: () => null }, prefetchOlderMessagesInBackground() {},
-        applyMessages: (...args: any[]) => state.applyMessages(...args),
+        applySessions: vi.fn(), applyMessages: (...args: any[]) => state.applyMessages(...args),
     });
     return { sync, encryption, request, storage, messages: () => state.sessionMessages.session };
 }
@@ -138,6 +140,22 @@ describe('history transport with production store adapters', () => {
         await missing.sync.fetchMessages('session');
         expect(await missing.sync.ensureSessionMessage('session', 'missing')).toBe(false);
         expect(missing.messages().hasMoreOlder).toBe(false);
+    });
+
+    it('pages by dispatch sequence and accepts only the Relay user id, ignoring internal and tool collisions', async () => {
+        const h = setup([record(1, true), ...Array.from({ length: 698 }, (_, i) => record(i + 2, true)), toolRecord(700, 'tool-only')]);
+        h.storage.getState().sessions.session.metadata = { testloopDots: { kind: 'dot' } };
+        await h.sync.fetchMessages('session');
+        const target = { inputSeq: 101, current: () => true };
+        h.messages().messagesMap.m101 = h.messages().messages[0];
+        expect(await h.sync.ensureSessionMessage('session', 'm101', target)).toBe(true);
+        expect(await h.sync.ensureSessionMessage('session', 'tool-only', target)).toBe(false);
+        expect(h.request).toHaveBeenCalledTimes(6);
+        expect(h.messages().messages.some((m: any) => m.kind === 'user-text' && m.serverId === 'm101' && m.seq === 101)).toBe(true);
+        expect(await h.sync.ensureSessionMessage('session', 'm102', target)).toBe(false);
+        expect(await h.sync.ensureSessionMessage('session', 'missing', target)).toBe(false);
+        expect(await h.sync.ensureSessionMessage('session', 'm1', { inputSeq: 1, current: () => false })).toBe(false);
+        expect(h.request).toHaveBeenCalledTimes(6);
     });
 
     it('replays a descending latest page in sequence order so late tool output stays newest', async () => {

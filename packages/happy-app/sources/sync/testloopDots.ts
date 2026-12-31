@@ -347,6 +347,10 @@ export const manualFollowups = z.array(z.object({
 export const workDetail = workSummary.extend({
     outputImages: z.array(outputImage).optional(),
     inbox: workInbox.optional(), previousId: uuid.optional(),
+    dispatchContext: z.union([z.literal('cleared'), z.object({
+        kind: z.enum(['user', 'authorization', 'recovery']), epoch: z.number().int().nonnegative(),
+        inputId: z.string().regex(/^[A-Za-z0-9_-]{1,256}$/), inputSeq: z.number().int().positive(),
+    })]).optional(),
     resultPreview: z.string().max(72).optional(), originalTitle: z.string().max(200).optional(),
     mandateStatus: z.string().max(80).optional(),
     workspaceCreation: workspaceCreationScopeSchema.optional(), workspaceCardTarget:workspaceCardTargetSchema.optional(),

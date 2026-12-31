@@ -5,7 +5,7 @@ import * as React from 'react';
 // @ts-expect-error react-test-renderer has no declarations in this workspace.
 import { act, create } from 'react-test-renderer';
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from 'vitest';
-const mocks = vi.hoisted(() => ({ navigate: vi.fn(), push: vi.fn(), platform: 'web', visibility: vi.fn(), confirm: vi.fn(), nativeAlert: vi.fn(), submit: vi.fn(), actOnWork: vi.fn(), ready: vi.fn(), rpc: vi.fn(), loadDispatchOptions: vi.fn(), data: null as any,
+const mocks = vi.hoisted(() => ({ locate: vi.fn(), navigate: vi.fn(), push: vi.fn(), platform: 'web', visibility: vi.fn(), confirm: vi.fn(), nativeAlert: vi.fn(), submit: vi.fn(), actOnWork: vi.fn(), ready: vi.fn(), rpc: vi.fn(), loadDispatchOptions: vi.fn(), data: null as any,
     credentials: { token: 'account', secret: 'secret' }, server: 'https://relay.example', authenticated: true,
     workerInstructions: { text: '账号接单默认\n  保留接单缩进', version: 2 } as { text: string; version: number } | null | undefined,
     modalMounts: 0, modalUnmounts: 0, selectWorkTask: vi.fn(), sessions: {} as Record<string, unknown> }));
@@ -59,7 +59,7 @@ vi.mock('@/components/PickerSheet', async () => {
         PickerSheetOption: (props: any) => module.createElement('PickerSheetOption', props),
     };
 });
-vi.mock('@/sync/sync', () => ({ sync: { ensureSessionReady: mocks.ready, getCredentials: () => mocks.credentials } }));
+vi.mock('@/sync/sync', () => ({ sync: { ensureSessionMessage: mocks.locate, ensureSessionReady: mocks.ready, getCredentials: () => mocks.credentials } }));
 vi.mock('@/sync/apiSocket', () => ({ apiSocket: { sessionRPC: mocks.rpc } }));
 vi.mock('@/auth/AuthContext', () => ({ useAuth: () => ({ credentials: mocks.credentials, isAuthenticated: mocks.authenticated }) }));
 vi.mock('@/sync/serverConfig', () => ({ getServerUrl: () => mocks.server, isLocalDotWeb: () => false }));
@@ -126,7 +126,7 @@ beforeEach(() => {
     mocks.modalMounts = 0; mocks.modalUnmounts = 0; mocks.selectWorkTask.mockReset();
     mocks.workerInstructions = { text: '账号接单默认\n  保留接单缩进', version: 2 };
     mocks.credentials = { token: 'account', secret: 'secret' }; mocks.server = 'https://relay.example'; mocks.authenticated = true;
-    mocks.ready.mockReset(); mocks.ready.mockResolvedValue(undefined);
+    mocks.locate.mockReset(); mocks.ready.mockReset(); mocks.ready.mockResolvedValue(undefined);
     mocks.rpc.mockReset(); mocks.rpc.mockImplementation(async (_session, _method, request) => {
         if (_method === 'testloop-dot-observation') return { ok: false, error: 'observation_memory_not_found' };
         return { ok: true, data: {
@@ -1889,5 +1889,42 @@ it('keeps blocked deliveries actionable, hides internal identifiers and limits p
     expect(text()).not.toMatch(/打开执行会话|查看回报/);
     await pressControl(renderer, '查看原文');
     expect(mocks.push).toHaveBeenCalledWith(expect.objectContaining({ params: { id: 'dot-session', messageId: 'original' } }));
+    await act(async () => renderer.unmount());
+});
+
+it.each(['cleared', 'unknown', 'missing', 'closed', 'found'])('handles dispatch context on narrow iOS without changing work (%s)', async scenario => {
+    mocks.platform = 'ios';
+    const dotId = '22222222-2222-4222-8222-222222222222';
+    const input = { kind: 'user', inputId: 'relay', inputSeq: 103, epoch: 4 };
+    const task = { id: 'item', steps: [], title: '核对续办', workSection: 'follow', status: 'completed', executionSessionId: 'actual-session',
+        inbox: { state: 'open', version: 'unchanged' }, dispatchContext: scenario === 'cleared' ? 'cleared' : scenario === 'unknown' ? undefined : input };
+    const data = { dotId, tasks: [task], selectedTask: task, workView: { followTotal: 1, currentTotal: 0, attentionTotal: 0 } };
+    mocks.data = { projection: { snapshot: { dots: [{ id: dotId, sessionId: 'dot-session', conversationEpoch: 4 }] },
+        details: { [dotId]: { data } } } };
+    let renderer!: ReturnType<typeof create>;
+    await act(async () => { renderer = create(React.createElement(DotSessionContent, {
+        session: { id: 'dot-session', presence: 'online' }, active: true,
+        metadata: { schemaVersion: 1, kind: 'dot', workspaceId: '11111111-1111-4111-8111-111111111111', workspaceSessionId: 'workspace', dotId },
+        children: () => null,
+    })); });
+    await pressControl(renderer, '工作');
+    await pressControl(renderer, '查看工作项：核对续办');
+    for (const label of ['关闭', '以此继续', '已处理', '查看执行会话']) expect(panelControl(renderer, label)).toBeTruthy();
+    if (scenario === 'unknown' || scenario === 'cleared') {
+        expect(panelControl(renderer, '查看派发上下文').props.disabled).toBe(true);
+        expect(JSON.stringify(renderer.toJSON())).toContain(scenario === 'cleared' ? '对话已清空' : '无法可靠关联');
+        expect(mocks.locate).not.toHaveBeenCalled();
+    } else {
+        let finish!: (found: boolean) => void;
+        mocks.locate.mockReturnValue(new Promise<boolean>(resolve => { finish = resolve; }));
+        await pressControl(renderer, '查看派发上下文');
+        expect(mocks.locate).toHaveBeenCalledWith('dot-session', 'relay', expect.objectContaining({ inputSeq: 103 }));
+        if (scenario === 'closed') await pressControl(renderer, '关闭');
+        await act(async () => finish(scenario !== 'missing'));
+        if (scenario === 'missing') expect(JSON.stringify(renderer.toJSON())).toContain('未找到本次派发');
+        expect(Boolean(panelControl(renderer, '返回待继续'))).toBe(scenario === 'found');
+    }
+    expect(mocks.push).not.toHaveBeenCalled();
+    expect(mocks.actOnWork).not.toHaveBeenCalled();
     await act(async () => renderer.unmount());
 });

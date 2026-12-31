@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { DotDispatchContext } from './dots/DotDispatchContext';
 // @ts-expect-error react-test-renderer has no declarations in this workspace.
 import { act, create } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -13,6 +14,8 @@ const state = vi.hoisted(() => ({
     platform: 'ios',
     scrollNode: null as any,
     scrollToOffset: vi.fn(),
+    scrollToIndex: vi.fn(),
+    visible: vi.fn(),
 }));
 vi.hoisted(() => {
     vi.stubGlobal('__DEV__', false);
@@ -52,6 +55,9 @@ vi.mock('@shopify/flash-list', async () => {
             ReactModule.useImperativeHandle(props.ref, () => ({
                 getScrollableNode: () => node,
                 scrollToOffset: state.scrollToOffset,
+                scrollToIndex: state.scrollToIndex,
+                computeVisibleIndices: state.visible,
+                getWindowSize: () => ({ width: 390, height: 600 }),
             }), [node]);
             return ReactModule.createElement(
             'FlashList',
@@ -967,4 +973,31 @@ describe('ChatList work-group folding', () => {
             .find((node: any) => node.props.accessibilityLabel === '滚动到最新消息');
         expect(afterClickButton).toBeUndefined();
     });
+});
+
+it.each(['ios', 'web'])('locates a distant user row after measurement and releases the highlight on %s', async platform => {
+    vi.useFakeTimers();
+    try {
+        state.platform = platform;
+        state.session = { id: 'dot', metadata: null, thinking: false, agentState: { requests: {} } };
+        state.messages = Array.from({ length: 240 }, (_, i) => ({
+            ...userMessage(i === 1 ? 'relay' : 'internal-' + i, 240 - i), seq: 240 - i, serverId: i === 188 ? 'relay' : 'm' + i,
+        }));
+        state.visible.mockReturnValueOnce({ startIndex: 0, endIndex: 6 }).mockReturnValue({ startIndex: 186, endIndex: 191 });
+        state.scrollToIndex.mockClear();
+        const located = vi.fn();
+        const value = { sessionId: 'dot', input: { inputId: 'relay', inputSeq: 52, epoch: 1, kind: 'user' as const }, located };
+        let renderer!: ReturnType<typeof create>;
+        act(() => { renderer = create(React.createElement(DotDispatchContext.Provider, { value },
+            React.createElement(ChatList, { session: state.session }))); });
+        renderers.push(renderer);
+        await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+        expect(state.scrollToIndex).toHaveBeenCalledTimes(2);
+        expect(state.scrollToIndex).toHaveBeenLastCalledWith({ index: 188, animated: false, viewPosition: 0.5 });
+        expect(located).toHaveBeenCalledOnce();
+        const match = () => renderer.root.findAllByProps({ testID: 'dot-dispatch-highlight' });
+        expect(match()[0].findByType('MessageView').props.id).toBe('internal-188');
+        await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+        expect(match()).toHaveLength(0);
+    } finally { vi.useRealTimers(); }
 });

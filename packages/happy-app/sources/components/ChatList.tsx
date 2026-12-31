@@ -6,6 +6,7 @@ import { useCallback } from 'react';
 import { FlashList, FlashListRef, type ListRenderItemInfo } from '@shopify/flash-list';
 import { useHeaderHeight } from '@/utils/responsive';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { DotDispatchContext } from './dots/DotDispatchContext';
 import { MessageView } from './MessageView';
 import { previewStates } from './toolConfirmation';
 import { AgentWorkGroupHeader } from './AgentWorkGroupHeader';
@@ -326,6 +327,14 @@ const ChatListInternal = React.memo((props: {
     // unchanged: without that, every background page would hand the list a new
     // array and re-render every mounted row for content that did not move.
     const messages = props.messages;
+    const dispatch = React.useContext(DotDispatchContext);
+    const focus = dispatch?.sessionId === props.sessionId && props.active ? dispatch : null;
+    const [highlight, setHighlight] = React.useState<string>();
+    React.useEffect(() => {
+        if (!highlight) return;
+        const timer = setTimeout(() => setHighlight(undefined), 2600);
+        return () => clearTimeout(timer);
+    }, [highlight]);
     const windowRef = React.useRef<Message[]>(EMPTY_MESSAGES);
     const windowedMessages = React.useMemo(() => {
         if (messages.length === 0) return EMPTY_MESSAGES;
@@ -357,6 +366,17 @@ const ChatListInternal = React.memo((props: {
         setOldestRenderedId(null);
         setOlderBlocked(null);
     }, [props.sessionId]);
+
+    React.useEffect(() => {
+        if (!focus) return;
+        setHighlight(undefined);
+        const index = messages.findIndex(m => m.kind === 'user-text' && m.serverId === focus.input.inputId
+            && (m.seq === undefined || m.seq === focus.input.inputSeq));
+        if (index >= windowedMessages.length) {
+            // Admit a page above the target as well, keeping normal paging in both directions.
+            setOldestRenderedId(messages[Math.min(messages.length, index + WINDOW_PAGE) - 1].id);
+        }
+    }, [focus, messages, windowedMessages.length]);
 
     const displayItems = useGroupedMessages(windowedMessages, groupToolCalls, groupingOptions);
     const agentTurnDurationByMessageId = React.useMemo(
@@ -508,6 +528,36 @@ const ChatListInternal = React.memo((props: {
     }, [displayItems, isGroupExpanded]);
     const listItemsRef = React.useRef(listItems);
     listItemsRef.current = listItems;
+    React.useEffect(() => {
+        if (!focus) return;
+        let cancelled = false;
+        let timer: ReturnType<typeof setTimeout>;
+        const locate = async () => {
+            const list = listRef.current;
+            const index = listItemsRef.current.findIndex(row => row.type === 'message' && row.message.kind === 'user-text'
+                && row.message.serverId === focus.input.inputId
+                && (row.message.seq === undefined || row.message.seq === focus.input.inputSeq));
+            // Narrow screens reveal a previously hidden list. Wait for layout and
+            // re-resolve the grouped row if live arrivals move it during measurement.
+            if (list && index >= 0 && list.getWindowSize().height > 0) {
+                const row = listItemsRef.current[index];
+                await list.scrollToIndex({ index, animated: false, viewPosition: 0.5 });
+                if (cancelled) return;
+                const { startIndex, endIndex } = list.computeVisibleIndices();
+                if (listItemsRef.current[index]?.id === row.id && startIndex <= index && index <= endIndex) {
+                    setHighlight(row.id);
+                    focus.located();
+                    return;
+                }
+            }
+            if (!cancelled) timer = setTimeout(run, 100);
+        };
+        const run = () => { void locate().catch(() => {
+            if (!cancelled) timer = setTimeout(run, 150);
+        }); };
+        timer = setTimeout(run, 50);
+        return () => { cancelled = true; clearTimeout(timer); };
+    }, [focus]);
     useCommitPerf(`ChatList ${props.sessionId}`, `items=${listItems.length} window=${windowedMessages.length}/${messages.length}`, 30, props.sessionId);
     React.useLayoutEffect(() => {
         perfSince(`session-open:${props.sessionId}`, `ChatList ${props.sessionId} mounted items=${listItemsRef.current.length}`);
@@ -606,20 +656,23 @@ const ChatListInternal = React.memo((props: {
                 />
             );
         }
+        const message = <MessageView
+                message={item.message}
+                metadata={props.metadata}
+                sessionId={props.sessionId}
+                durationMs={agentTurnDurationByMessageId.get(item.message.id)?.durationMs}
+                turnCompletedAt={agentTurnDurationByMessageId.get(item.message.id)?.completedAt}
+                key={toolStates.has(item.message.id) ? previewRevision : undefined}
+                previewState={sessionInForeground ? toolStates.get(item.message.id) : undefined}
+            />;
         return (
             <DiffSyntaxCell key={item.message.id} viewport={syntaxViewport} itemKey={item.id} enabled={target !== 'Measurement'}>
-                <MessageView
-                    message={item.message}
-                    metadata={props.metadata}
-                    sessionId={props.sessionId}
-                    durationMs={agentTurnDurationByMessageId.get(item.message.id)?.durationMs}
-                    turnCompletedAt={agentTurnDurationByMessageId.get(item.message.id)?.completedAt}
-                    key={toolStates.has(item.message.id) ? previewRevision : undefined}
-                    previewState={sessionInForeground ? toolStates.get(item.message.id) : undefined}
-                />
+                {highlight === item.id ? <View testID="dot-dispatch-highlight" style={{ backgroundColor: 'rgba(32,165,212,0.24)', borderRadius: 10 }}>
+                    {message}
+                </View> : message}
             </DiffSyntaxCell>
         );
-    }, [agentTurnDurationByMessageId, props.metadata, props.sessionId, sessionInForeground, toolStates, previewRevision, syntaxViewport, isGroupExpanded, handleToggleGroup]);
+    }, [highlight, agentTurnDurationByMessageId, props.metadata, props.sessionId, sessionInForeground, toolStates, previewRevision, syntaxViewport, isGroupExpanded, handleToggleGroup]);
 
     // The list is inverted, so offset 0 is the newest message and growing
     // offsets walk back through history.
@@ -826,7 +879,7 @@ const ChatListInternal = React.memo((props: {
                 inverted
                 keyExtractor={keyExtractor}
                 getItemType={getItemType}
-                maintainVisibleContentPosition={MAINTAIN_VISIBLE_CONTENT_POSITION}
+                maintainVisibleContentPosition={focus || highlight ? {} : MAINTAIN_VISIBLE_CONTENT_POSITION}
                 keyboardShouldPersistTaps="handled"
                 keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'none'}
                 // The measured dock inset lets the newest message scroll above

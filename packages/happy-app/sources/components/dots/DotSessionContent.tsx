@@ -1,3 +1,4 @@
+import { DotDispatchContext, type DispatchInput } from './DotDispatchContext';
 import { DotOutputImages } from './DotOutputImages';
 import { DotInboxContext, disposition, workLabel, workReferenceLabel, type InboxWork } from './DotInbox';
 import type { InboxChange } from '@/sync/dotsWorkspaceCommand';
@@ -148,6 +149,11 @@ export function DotSessionContent({ session, metadata, active, children, search,
     const [showHistory, setShowHistory] = React.useState(false);
     const [workFilter, setWorkFilter] = React.useState('');
     const [reference, setReference] = React.useState<DotWorkReference>();
+    const [visit, setVisit] = React.useState<{ input: DispatchInput; phase: 'locating' | 'found' | 'failed' }>();
+    const [lookup, setLookup] = React.useState<{ task: string; error?: string }>();
+    const workScroll = React.useRef<ScrollView>(null);
+    const workOffset = React.useRef(0);
+    const returnOffset = React.useRef(0);
     const [inboxRevision, setInboxRevision] = React.useState(0);
     const [followExpanded, setFollowExpanded] = React.useState(false);
     const [menuId, setMenuId] = React.useState<string>();
@@ -213,7 +219,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
             setDiagnosticMode(null);
         }
     }, [simple]);
-    const workVisible = !retired && Boolean(taskId || (wide ? expanded && !toolOpen && sideTab === 'work' : tab === 'work'));
+    const workVisible = !retired && Boolean(visit || taskId || (wide ? expanded && !toolOpen && sideTab === 'work' : tab === 'work'));
     const data = useDotsWorkspace(metadata.workspaceSessionId, metadata.workspaceId, active, metadata.dotId, workVisible);
     const loadDispatchConfig = typeof data.loadDispatchConfig === 'function' ? data.loadDispatchConfig : undefined;
     const pending = data.pendingFor(metadata.dotId);
@@ -556,9 +562,58 @@ export function DotSessionContent({ session, metadata, active, children, search,
             {taskModal ? <SafeAreaProvider>{body}</SafeAreaProvider> : body}
         </Modal>;
     };
-    const panelTab = wide ? sideTab : tab;
+    // Keep the filtered ScrollView mounted while narrow screens show the conversation.
+    const panelTab = wide ? sideTab : visit && tab === 'chat' ? 'work' : tab;
+    const dispatchInput = selectedTask?.dispatchContext;
+    const canLocate = selectedTask?.workSection === 'follow' && selectedTask.inbox?.state === 'open' && !selectedTask.inbox.message;
+    const cleared = dispatchInput === 'cleared' || (dispatchInput && dispatchInput.epoch < (ownedDot?.conversationEpoch ?? 0));
+    const available = canLocate && dispatchInput && dispatchInput !== 'cleared'
+        && dispatchInput.epoch === (ownedDot?.conversationEpoch ?? 0) ? dispatchInput : undefined;
+    const looking = lookup?.task === taskId && !lookup?.error;
+    React.useEffect(() => {
+        if (!looking || !taskId || !available || !active || !data.ready) return;
+        const input = available;
+        let cancelled = false;
+        const current = () => !cancelled && selectedWorkId.current === taskId && !!memoryIsCurrent();
+        const fail = (error: string) => {
+            if (current()) setLookup({ task: taskId, error });
+            cancelled = true;
+        };
+        const failed = () => fail('暂时无法加载派发上下文，请重试。');
+        const timer = setTimeout(failed, 30000);
+        void sync.ensureSessionMessage(session.id, input.inputId, { inputSeq: input.inputSeq, current }).then(found => {
+            if (!current()) return;
+            if (!found) return fail('未找到本次派发的用户消息，原消息可能已删除。');
+            returnOffset.current = panelTab === 'work' ? workOffset.current : 0;
+            setLookup(undefined);
+            setVisit({ input, phase: 'locating' });
+            closeWorkTask();
+            search?.close();
+            returnToDot?.();
+            setTab('chat');
+        }, failed);
+        return () => { cancelled = true; clearTimeout(timer); };
+    }, [looking, taskId, active, data.ready, memoryBinding, available?.inputId, available?.epoch, available?.inputSeq]);
+    React.useEffect(() => { setLookup(undefined); }, [taskId, memoryBinding, active]);
+    const target = React.useMemo(() => {
+        if (visit?.phase !== 'locating' || !active || !own || visit.input.epoch !== (ownedDot?.conversationEpoch ?? 0)) return null;
+        return { sessionId: session.id, input: visit.input,
+            located: () => setVisit(v => v === visit ? { ...v, phase: 'found' } : v) };
+    }, [visit, active, own, session.id, ownedDot?.conversationEpoch]);
+    React.useEffect(() => {
+        if (visit?.phase !== 'locating') return;
+        const timer = setTimeout(() => setVisit(v => v === visit ? { ...v, phase: 'failed' } : v), 8000);
+        return () => clearTimeout(timer);
+    }, [visit]);
+    const backToWork = () => {
+        setVisit(undefined);
+        setTab('work'); setSideTab('work'); setExpanded(true);
+        requestAnimationFrame(() => workScroll.current?.scrollTo({ y: returnOffset.current, animated: false }));
+    };
     const sideTabs: SideTab[] = ['work', 'note', 'files', 'memory', 'about'];
     const selectTab = (item: Tab) => {
+        if (visit && item === 'work') return backToWork();
+        if (item !== 'chat') setVisit(undefined);
         setShowMachines(false);
         if (wide && item !== 'chat') setSideTab(item);
         else setTab(item);
@@ -1294,7 +1349,9 @@ export function DotSessionContent({ session, metadata, active, children, search,
             {!compactPanel && tools}
             {compactPanel && showTools && <View style={{ width: '100%', flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>{tools}</View>}
         </View>}
-        {filesSelected ? filesPanel : <ScrollView key={workSelected && workView ? JSON.stringify([panelTab, historyPage?.offset, filter?.section, filter?.query])
+        {filesSelected ? filesPanel : <ScrollView ref={workSelected ? workScroll : undefined}
+            onScroll={workSelected ? e => { workOffset.current = e.nativeEvent.contentOffset.y; } : undefined}
+            scrollEventThrottle={16} key={workSelected && workView ? JSON.stringify([panelTab, historyPage?.offset, filter?.section, filter?.query])
             : compactPanel || aboutSelected ? panelTab : 'panel'} keyboardShouldPersistTaps={noteSelected || aboutSelected ? 'handled' : undefined} contentContainerStyle={{ padding: compactPanel ? 12 : 16, gap: compactPanel ? 10 : 14 }}>
             {!aboutSelected && !noteSelected && <>
                 {data.refreshing && !workView && (!compactPanel || workSelected && detail) && <Text accessibilityLiveRegion="polite" style={muted}>{compactPanel ? '正在刷新工作…' : '正在刷新工作与记忆…'}</Text>}
@@ -1406,6 +1463,15 @@ export function DotSessionContent({ session, metadata, active, children, search,
         <View style={{ flex: 1, minHeight: 0, flexDirection: 'row' }}>
             <View testID="dot-conversation" style={{ flex: 1, display: wide || tab === 'chat' ? 'flex' : 'none', minWidth: 0 }}>
                 <DotRecoveryNotice key={session.id} workspaceId={metadata.workspaceId} dotId={metadata.dotId} sessionId={session.id} online={session.presence === 'online'} />
+                {visit && <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 12, paddingVertical: 4 }}>
+                    {action('返回待继续', backToWork)}
+                    <Text style={[muted, { flex: 1 }]} accessibilityLiveRegion="polite">
+                        {visit.phase === 'failed' ? '未能定位派发消息，请返回重试。' : visit.phase === 'locating' ? '正在定位派发消息…'
+                            : visit.input.kind === 'authorization' ? '按授权派发 · 已定位授权消息'
+                            : visit.input.kind === 'recovery' ? '自动续派 · 已定位原始指令' : '已定位本次派发消息'}
+                    </Text>
+                </View>}
+                <DotDispatchContext.Provider value={target}>
                 <ChatContentWidthContext.Provider value={contentWidth}>
                     <DotInboxContext.Provider value={!retired && (own || !snapshot) ? { scope, pending: !own,
                         retryWorkspace: !own && data.error ? data.refresh : undefined,
@@ -1456,6 +1522,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
                     </DotNoteSaveContext.Provider>
                     </DotInboxContext.Provider>
                 </ChatContentWidthContext.Provider>
+                </DotDispatchContext.Provider>
                 {toolOpen && desktopTools.overlay}
             </View>
             <View testID="dot-work-column" style={{ width: wide ? SIDE_WIDTH : '100%', display: columnVisible ? 'flex' : 'none',
@@ -1534,12 +1601,17 @@ export function DotSessionContent({ session, metadata, active, children, search,
             {staleWorkNotice}
             <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
                 {inboxActions(selectedTask)}
+                {canLocate && action('查看派发上下文', () => setLookup({ task: selectedTask.id }), !available || looking || !data.ready)}
                 {selectedTask.inbox?.message && action('查看原文', () => openTaskRoute({
                     pathname: '/session/[id]/message/[messageId]', params: { id: session.id, messageId: selectedTask.inbox!.message!.id },
                 }))}
                 {selectedTask.inbox?.nextId && action('查看后续工作', () => openInboxTask(selectedTask.inbox!.nextId!))}
                 {selectedTask.previousId && action('查看前项', () => openInboxTask(selectedTask.previousId!))}
             </View>
+            {canLocate && (!available || lookup?.task === taskId) && <Text accessibilityLiveRegion="polite" style={muted}>
+                {cleared ? '原 Dot 对话已清空，无法查看派发上下文。' : !available ? '无法可靠关联本次派发的用户消息。'
+                    : lookup?.error ?? '正在加载派发上下文…'}
+            </Text>}
             {!!selectedTask.manualFollowups?.length && <View testID="dot-work-manual-followups" style={{ gap: 10, padding: 12, borderRadius: 10, backgroundColor: colors.surfaceHigh }}>
                 <Text accessibilityRole="header" style={heading}>执行会话内手动续办</Text>
                 {selectedTask.manualFollowups.slice().reverse().map(turn => <View key={turn.turnID} style={{ gap: 4 }}>
