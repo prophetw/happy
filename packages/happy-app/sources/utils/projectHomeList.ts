@@ -105,7 +105,7 @@ export interface WorktreeToggle {
 }
 
 export type ProjectHomeRow =
-    | { type: 'dots'; sessions: SessionRowData[] }
+    | Extract<SessionListViewItem, { type: 'dots' }>
     | { type: 'section'; id: string; label: string }
     /**
      * The computer everything below it runs on, down to the next one of these.

@@ -69,3 +69,11 @@ it('opens the built-in workspace from the header and renders only assistants as 
     expect(renderer.root.findAllByType('FlatSessionRow')).toHaveLength(1);
     act(() => renderer.unmount());
 });
+
+it('leaves the count unknown until discovery can hydrate older assistants', () => {
+    let renderer: any;
+    act(() => { renderer = create(React.createElement(DotsSessionsGroup, {})); });
+    expect(JSON.stringify(renderer.toJSON())).not.toContain('0 个助理');
+    expect(renderer.root.findByType('Pressable').props.accessibilityLabel).toBe('工作台');
+    act(() => renderer.unmount());
+});

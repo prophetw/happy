@@ -282,7 +282,7 @@ function buildSessionRowData(
 
 // Unified list item type for SessionsList component
 export type SessionListViewItem =
-    | { type: 'dots'; sessions: SessionRowData[] }
+    | { type: 'dots'; sessions: SessionRowData[]; unresolved?: boolean }
     | { type: 'bots'; sessions: SessionRowData[] }
     | { type: 'header'; title: string }
     | { type: 'active-sessions'; sessions: SessionRowData[] }

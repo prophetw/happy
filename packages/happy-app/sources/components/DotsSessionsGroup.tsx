@@ -10,13 +10,13 @@ import { useIsTablet } from '@/utils/responsive';
 import type { SessionRowData } from '@/sync/storage';
 
 /** A standing assistant is a direct conversation, with no machine presence implied. */
-export const DotsSessionsGroup = React.memo(({ sessions }: { sessions: readonly SessionRowData[] }) => {
+export const DotsSessionsGroup = React.memo(({ sessions }: { sessions?: readonly SessionRowData[] }) => {
     const { theme } = useUnistyles();
     const pathname = usePathname();
     const isTablet = useIsTablet();
     const selected = isTablet && pathname.startsWith('/session/') ? pathname.split('/')[2] : undefined;
     const router = useRouter();
-    const dots = sessions.filter(session => session.testloopDotsKind === 'dot');
+    const dots = sessions?.filter(session => session.testloopDotsKind === 'dot');
     const styles = React.useMemo(() => StyleSheet.create({
         group: { marginHorizontal: 8, marginTop: 8, marginBottom: 16, overflow: 'hidden', borderRadius: 14,
             borderWidth: 1, borderColor: theme.colors.divider, backgroundColor: theme.colors.surface },
@@ -30,14 +30,14 @@ export const DotsSessionsGroup = React.memo(({ sessions }: { sessions: readonly 
         <View style={styles.header}>
             <Ionicons name="grid-outline" size={15} color={theme.colors.textSecondary} />
             <Text accessibilityRole="header" style={styles.title}>个人助理 / Dots</Text>
-            <Text style={styles.count}>{`${dots.length} 个助理`}</Text>
+            {dots && <Text style={styles.count}>{`${dots.length} 个助理`}</Text>}
             <Pressable testID="dots-workspace-entry" accessibilityRole="button" accessibilityLabel="工作台"
                 onPress={() => router.navigate('/dots')} style={({ pressed }) => [styles.entry, pressed && { opacity: 0.6 }]}>
                 <Text style={styles.link}>工作台</Text>
                 <Ionicons name="chevron-forward" size={14} color={theme.colors.textLink} />
             </Pressable>
         </View>
-        {dots.map((session, index) => <FlatSessionRow key={session.id} row={toFlatSessionRow(session)}
+        {dots?.map((session, index) => <FlatSessionRow key={session.id} row={toFlatSessionRow(session)}
             selected={session.id === selected} showBorder={index !== dots.length - 1} />)}
     </View>;
 });

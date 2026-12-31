@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { SessionListViewItem, useSessionListViewData, useSetting } from '@/sync/storage';
+import { SessionListViewItem, storage, useSessionListViewData, useSetting } from '@/sync/storage';
 import { filterProjectGroupSessions } from '@/sync/projectGroups';
 
 function isRowDormant(session: { dormant?: boolean; archived: boolean }): boolean {
@@ -108,10 +108,16 @@ export function useVisibleSessionListViewData(): SessionListViewItem[] | null {
     const data = useSessionListViewData();
     const hideDormantSessions = useSetting('hideInactiveSessions');
 
-    return React.useMemo(
-        () => filterVisibleSessionListViewData(data, hideDormantSessions),
-        [data, hideDormantSessions],
-    );
+    const hasMore = storage(state => state.dormantDirectoryHasMore);
+    return React.useMemo(() => {
+        const visible = filterVisibleSessionListViewData(data, hideDormantSessions);
+        // The recent page can miss every Dot. Keep discovery reachable without
+        // scanning the full directory on startup or claiming there are zero Dots.
+        if (hasMore && visible && !visible.some(item => item.type === 'dots')) {
+            visible.unshift({ type: 'dots', sessions: [], unresolved: true });
+        }
+        return visible;
+    }, [data, hideDormantSessions, hasMore]);
 }
 
 /**

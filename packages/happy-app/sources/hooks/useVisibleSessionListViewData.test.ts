@@ -4,6 +4,7 @@ import type { SessionListViewItem, SessionRowData } from '@/sync/storage';
 const mocks = vi.hoisted(() => ({
     data: null as SessionListViewItem[] | null,
     hideArchivedSessions: false,
+    hasMore: false,
 }));
 
 // The hook only ever reads `React.useMemo`, and storage.ts pulls in React
@@ -14,6 +15,7 @@ vi.mock('react', () => ({
 
 vi.mock('@/sync/storage', () => ({
     useSessionListViewData: () => mocks.data,
+    storage: (select: (state: { dormantDirectoryHasMore: boolean }) => boolean) => select({ dormantDirectoryHasMore: mocks.hasMore }),
     useSetting: (key: string) => {
         if (key !== 'hideInactiveSessions') {
             throw new Error(`Unexpected setting read: ${key}`);
@@ -62,10 +64,18 @@ function flatSessionIds(items: SessionListViewItem[]): string[] {
 
 beforeEach(() => {
     mocks.data = null;
+    mocks.hasMore = false;
     mocks.hideArchivedSessions = false;
 });
 
 describe('useVisibleSessionListViewData', () => {
+    it('offers discovery on a partial directory until the real group is available', () => {
+        mocks.hasMore = true;
+        mocks.data = [{ type: 'bots', sessions: [row('other')] }];
+        expect(useVisibleSessionListViewData()).toEqual([{ type: 'dots', sessions: [], unresolved: true }, ...mocks.data]);
+        mocks.data.unshift({ type: 'dots', sessions: [row('old-dot')] });
+        expect(useVisibleSessionListViewData()).toEqual(mocks.data);
+    });
     it('keeps the workspace header before the first assistant exists', () => {
         mocks.data = [{ type: 'dots', sessions: [] }];
         mocks.hideArchivedSessions = true;

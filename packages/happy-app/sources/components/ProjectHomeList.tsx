@@ -210,7 +210,7 @@ export const ProjectHomeListView = React.memo(({
 
     const renderItem = React.useCallback(({ item }: { item: ProjectHomeRow }) => {
         switch (item.type) {
-            case 'dots': return <DotsSessionsGroup sessions={item.sessions} />;
+            case 'dots': return <DotsSessionsGroup sessions={item.unresolved ? undefined : item.sessions} />;
             case 'section':
                 return (
                     <View style={styles.section}>

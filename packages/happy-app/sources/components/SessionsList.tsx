@@ -655,7 +655,7 @@ export function SessionsList({
 
     const renderItem = React.useCallback(({ item, index }: { item: SessionListDisplayItem, index: number }) => {
         switch (item.type) {
-            case 'dots': return <DotsSessionsGroup sessions={item.sessions} />;
+            case 'dots': return <DotsSessionsGroup sessions={item.unresolved ? undefined : item.sessions} />;
             case 'bots':
                 return (
                     <View>
