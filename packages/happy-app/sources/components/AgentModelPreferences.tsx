@@ -17,6 +17,7 @@ import { withDispatchModelVisible } from '@/sync/dotDispatchModelCatalog';
 import { AUTO_EFFORT, sessionModelOptions } from '@/sync/sessionModelOptions';
 import { getHarnessName, isRetiredHarness } from '@/utils/harnessCatalog';
 import { DotChoicePicker } from './dots/DotDispatchDefaultsFields';
+import { AgentModelVisibility } from './AgentModelVisibility';
 import { ItemGroup } from './ItemGroup';
 import { Item } from './Item';
 
@@ -80,6 +81,13 @@ export function AgentModelPreferences({ machines }: { machines: { name: string; 
         : undefined;
     const options = sessionModelOptions(agent, selected?.machine?.metadata, row, undefined, worker);
     const { models, efforts, candidates, hidden, identities } = options;
+    const visibilityItems = [...new Set([...candidates.map(item => item.key), ...(row?.hiddenModels ?? [])])]
+        .map(key => ({
+            key,
+            label: candidates.find(item => item.key === key)?.name
+                ?? identities.find(item => item.model === key)?.label
+                ?? key,
+        }));
     const muted = { color: colors.textSecondary, fontSize: 13, lineHeight: 19 };
     const line = { borderColor: colors.divider, borderWidth: 1, borderRadius: 10, padding: 12 };
     const pending = (key: AgentKey) => legacy[key]?.modelMode || legacy[key]?.effortLevel
@@ -161,12 +169,15 @@ export function AgentModelPreferences({ machines }: { machines: { name: string; 
                     label={efforts.find(item => item.key === options.effortKey)!.name}
                     onSelect={key => void save(patch({ defaultEffort: key === AUTO_EFFORT ? undefined : key }))} /></View>
                 {options.error && <Text accessibilityRole="alert" style={{ color: colors.textDestructive }}>{options.error}</Text>}
-                {action('模型可见性 · 已隐藏 ' + (row?.hiddenModels.length ?? 0) + (expanded ? ' ▴' : ' ▾'), () => setExpanded(!expanded))}
-                {expanded && [...new Set([...candidates.map(item => item.key), ...(row?.hiddenModels ?? [])])].map(key => <Pressable key={key}
-                    accessibilityRole="checkbox" accessibilityState={{ checked: !hidden.has(key) }} disabled={saving}
-                    onPress={() => void save(withDispatchModelVisible(policy, agent, key, hidden.has(key), identities))}>
-                    <Text style={{ color: colors.text, paddingVertical: 6 }}>{hidden.has(key) ? '☐' : '☑'}  {key}</Text>
-                </Pressable>)}
+                <AgentModelVisibility
+                    items={visibilityItems}
+                    hidden={hidden}
+                    disabled={saving}
+                    expanded={expanded}
+                    onExpandedChange={setExpanded}
+                    onVisibilityChange={(item, visible) =>
+                        void save(withDispatchModelVisible(policy, agent, item.key, visible, identities))}
+                />
                 {reviewDot && fromDot === agent && review('dot', model, effort)}
                 {(old?.modelMode || old?.effortLevel) && review('session', old.modelMode, old.effortLevel)}
                 {hasOld(oldMachine) && review('machine', oldMachine?.defaultModel, oldMachine?.defaultEffort, oldMachine?.hiddenModels)}
