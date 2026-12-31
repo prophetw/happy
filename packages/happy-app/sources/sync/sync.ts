@@ -62,7 +62,8 @@ import { log } from '@/log';
 import { gitStatusSync } from './gitStatusSync';
 import { AsyncLock } from '@/utils/lock';
 import { voiceHooks } from '@/realtime/hooks/voiceHooks';
-import { Message } from './typesMessage';
+import { compareMessagesDesc, Message } from './typesMessage';
+import { createReducer, reducer } from './reducer/reducer';
 import { EncryptionCache } from './encryption/encryptionCache';
 import { systemPrompt } from './prompt/systemPrompt';
 import { fetchArtifact, fetchArtifacts, createArtifact, updateArtifact } from './apiArtifacts';
@@ -3425,23 +3426,57 @@ class Sync {
         }
     }
 
+    // Dispatch positions belong to the Dot, not the execution session. A discontinuous
+    // history window must never move the live cursors or replay old events into the store.
+    locateDispatchMessage = async (sessionId: string, messageId: string, inputSeq: number, parent: AbortSignal,
+        progress: (stage: 'reading' | 'decrypting') => void): Promise<{ messages?: Message[] } | null> => {
+        const matches = (m: Message) => m.kind === 'user-text' && m.serverId === messageId
+            && (m.seq === undefined || m.seq === inputSeq);
+        // A live acknowledgement may bind the server id before the sequence arrives.
+        if (storage.getState().sessionMessages[sessionId]?.messages.some(matches)) return {};
+        const key = this.encryption.getSessionEncryption(sessionId);
+        if (!key) throw new Error('Session encryption unavailable');
+        return readWithDeadline(async signal => {
+            const check = () => {
+                if (signal.aborted || key !== this.encryption.getSessionEncryption(sessionId)
+                    || !storage.getState().sessions[sessionId]) throw new Error('Session changed');
+            };
+            const read = async (after: number) => {
+                const response = await apiSocket.request(`/v3/sessions/${sessionId}/messages?after_seq=${after}&limit=41`, { signal });
+                if (!response.ok) throw new Error(`History unavailable: ${response.status}`);
+                const page = await response.json() as V3GetSessionMessagesResponse;
+                check();
+                if (!Array.isArray(page.messages)) throw new Error('Invalid history page');
+                return page;
+            };
+            progress('reading');
+            let page = await read(Math.max(0, inputSeq - 21));
+            // Relay also caps ciphertext bytes. Jump directly to the target if the
+            // preceding rows filled that budget, even for a single very large row.
+            if (page.hasMore && page.messages[page.messages.length - 1]?.seq < inputSeq) page = await read(inputSeq - 1);
+            if (!page.messages.some(m => m.seq === inputSeq && m.id === messageId)) return null;
+            progress('decrypting');
+            const rows = await key.decryptMessages(page.messages);
+            check();
+            const normalized: NormalizedMessage[] = [];
+            for (const [index, row] of rows.entries()) {
+                if (!row?.content) {
+                    if (page.messages[index].id === messageId) throw new Error('Message decryption failed');
+                    continue;
+                }
+                const message = normalizeRawMessage(row.id, row.localId, row.createdAt, row.content, row.seq ?? undefined);
+                if (message) normalized.push(message);
+            }
+            const { messages } = reducer(createReducer(), normalized, null, { trackHostedInputStatus: true });
+            return messages.some(matches) ? { messages: messages.sort(compareMessagesDesc) } : null;
+        }, parent, 8000);
+    };
+
     /** Resolve a deep-linked message without forcing full history on ordinary chat visits. */
-    ensureSessionMessage = async (sessionId: string, messageId: string,
-        dispatch?: { inputSeq: number; current: () => boolean }): Promise<boolean> => {
-        if (dispatch && !storage.getState().sessionMessages[sessionId]?.isLoaded) {
-            const messages = this.getMessagesSync(sessionId);
-            messages.invalidateIfIdle();
-            await messages.awaitQueue();
-        }
+    ensureSessionMessage = async (sessionId: string, messageId: string): Promise<boolean> => {
         for (let page = 0; page < 10000; page++) {
             const session = storage.getState().sessionMessages[sessionId];
-            if (dispatch) {
-                if (!dispatch.current()) return false;
-                // A live acknowledgement can bind serverId before its seq arrives.
-                if (session?.messages.some(m => m.kind === 'user-text' && m.serverId === messageId
-                    && (m.seq === undefined || m.seq === dispatch.inputSeq))) return true;
-                if ((this.sessionOldestSeq.get(sessionId) ?? Infinity) <= dispatch.inputSeq) return false;
-            } else if (session?.messagesMap[messageId]
+            if (session?.messagesMap[messageId]
                 || session?.messages.some(message => message.kind === 'tool-call' ? message.realID === messageId
                 : (message.kind === 'agent-text' || message.kind === 'user-text') && message.serverId === messageId)) return true;
             if (!session?.isLoaded || !session.hasMoreOlder) return false;

@@ -59,7 +59,7 @@ vi.mock('@/components/PickerSheet', async () => {
         PickerSheetOption: (props: any) => module.createElement('PickerSheetOption', props),
     };
 });
-vi.mock('@/sync/sync', () => ({ sync: { ensureSessionMessage: mocks.locate, ensureSessionReady: mocks.ready, getCredentials: () => mocks.credentials } }));
+vi.mock('@/sync/sync', () => ({ sync: { ensureSessionMessage: mocks.locate, locateDispatchMessage: mocks.locate, ensureSessionReady: mocks.ready, getCredentials: () => mocks.credentials } }));
 vi.mock('@/sync/apiSocket', () => ({ apiSocket: { sessionRPC: mocks.rpc } }));
 vi.mock('@/auth/AuthContext', () => ({ useAuth: () => ({ credentials: mocks.credentials, isAuthenticated: mocks.authenticated }) }));
 vi.mock('@/sync/serverConfig', () => ({ getServerUrl: () => mocks.server, isLocalDotWeb: () => false }));
@@ -1897,7 +1897,7 @@ it('keeps blocked deliveries actionable, hides internal identifiers and limits p
     await act(async () => renderer.unmount());
 });
 
-it.each(['cleared', 'unknown', 'missing', 'closed', 'found'])('handles dispatch context on narrow iOS without changing work (%s)', async scenario => {
+it.each(['cleared', 'unknown', 'missing', 'closed', 'retry', 'found'])('handles dispatch context on narrow iOS without changing work (%s)', async scenario => {
     mocks.platform = 'ios';
     const dotId = '22222222-2222-4222-8222-222222222222';
     const input = { kind: 'user', inputId: 'relay', inputSeq: 103, epoch: 4 };
@@ -1920,12 +1920,26 @@ it.each(['cleared', 'unknown', 'missing', 'closed', 'found'])('handles dispatch 
         expect(JSON.stringify(renderer.toJSON())).toContain(scenario === 'cleared' ? '对话已清空' : '无法可靠关联');
         expect(mocks.locate).not.toHaveBeenCalled();
     } else {
-        let finish!: (found: boolean) => void;
-        mocks.locate.mockReturnValue(new Promise<boolean>(resolve => { finish = resolve; }));
+        let finish!: (found: {} | null) => void;
+        mocks.locate.mockReturnValue(new Promise(resolve => { finish = resolve; }));
         await pressControl(renderer, '查看派发上下文');
-        expect(mocks.locate).toHaveBeenCalledWith('dot-session', 'relay', expect.objectContaining({ inputSeq: 103 }));
-        if (scenario === 'closed') await pressControl(renderer, '关闭');
-        await act(async () => finish(scenario !== 'missing'));
+        expect(mocks.locate).toHaveBeenCalledWith('dot-session', 'relay', 103, expect.any(AbortSignal), expect.any(Function));
+        expect(panelControl(renderer, '正在定位…').props.disabled).toBe(true);
+        const signal = mocks.locate.mock.calls[0][3];
+        if (scenario === 'closed' || scenario === 'retry') {
+            await pressControl(renderer, '关闭');
+            expect(signal.aborted).toBe(true);
+        }
+        if (scenario === 'retry') {
+            await pressControl(renderer, '查看工作项：核对续办');
+            mocks.locate.mockRejectedValueOnce(new Error('timeout'));
+            await pressControl(renderer, '查看派发上下文');
+            expect(JSON.stringify(renderer.toJSON())).toContain('请检查网络');
+            mocks.locate.mockResolvedValueOnce(null);
+            await pressControl(renderer, '重试定位');
+        }
+        await act(async () => finish(scenario === 'missing' ? null : {}));
+        if (scenario === 'retry') expect(JSON.stringify(renderer.toJSON())).toContain('未找到本次派发');
         if (scenario === 'missing') expect(JSON.stringify(renderer.toJSON())).toContain('未找到本次派发');
         expect(Boolean(panelControl(renderer, '返回待继续'))).toBe(scenario === 'found');
     }

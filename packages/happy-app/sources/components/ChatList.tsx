@@ -185,16 +185,19 @@ export const ChatList = React.memo((props: {
     onBottomDockVisibilityChange?: (visible: boolean) => void;
 }) => {
     const { messages, hasMoreOlder, isLoadingOlder } = useSessionMessages(props.session.id);
+    const dispatch = React.useContext(DotDispatchContext);
+    const context = dispatch?.sessionId === props.session.id ? dispatch.messages : undefined;
     const history = React.useMemo(() => props.pinnedInputErrorId === undefined ? messages
         : messages.filter(message => message.id !== props.pinnedInputErrorId), [messages, props.pinnedInputErrorId]);
     return (
         <ChatListInternal
+            key={context ? dispatch!.input.inputId : 'live'}
             metadata={props.session.metadata}
             sessionId={props.session.id}
             active={props.active ?? true}
-            messages={history}
-            hasMoreOlder={hasMoreOlder}
-            isLoadingOlder={isLoadingOlder}
+            messages={context ?? history}
+            hasMoreOlder={!context && hasMoreOlder}
+            isLoadingOlder={!context && isLoadingOlder}
             topContentInset={props.topContentInset}
             bottomContentInset={props.bottomContentInset}
             scrollButtonInset={props.scrollButtonInset}
@@ -328,7 +331,7 @@ const ChatListInternal = React.memo((props: {
     // array and re-render every mounted row for content that did not move.
     const messages = props.messages;
     const dispatch = React.useContext(DotDispatchContext);
-    const focus = dispatch?.sessionId === props.sessionId && props.active ? dispatch : null;
+    const focus = dispatch?.sessionId === props.sessionId && props.active && dispatch.located ? dispatch : null;
     const [highlight, setHighlight] = React.useState<string>();
     React.useEffect(() => {
         if (!highlight) return;
@@ -546,7 +549,7 @@ const ChatListInternal = React.memo((props: {
                 const { startIndex, endIndex } = list.computeVisibleIndices();
                 if (listItemsRef.current[index]?.id === row.id && startIndex <= index && index <= endIndex) {
                     setHighlight(row.id);
-                    focus.located();
+                    focus.located?.();
                     return;
                 }
             }
@@ -902,7 +905,7 @@ const ChatListInternal = React.memo((props: {
                 onContentSizeChange={handleContentSizeChange}
                 // Swapped: the list's header sits at item 0, which an inverted
                 // list draws at the bottom of the screen.
-                ListHeaderComponent={<NewerEnd sessionId={props.sessionId} />}
+                ListHeaderComponent={dispatch?.messages && dispatch.sessionId === props.sessionId ? null : <NewerEnd sessionId={props.sessionId} />}
                 ListFooterComponent={(
                     <OlderEnd
                         // The store's flag also pulses on background pages the
@@ -930,7 +933,7 @@ const ChatListInternal = React.memo((props: {
                             pressed ? styles.scrollButtonPressed : styles.scrollButtonDefault
                         ]}
                         accessibilityRole="button" accessibilityLabel="滚动到最新消息"
-                        onPress={scrollToBottom}
+                        onPress={dispatch?.messages && dispatch.sessionId === props.sessionId ? dispatch.latest : scrollToBottom}
                     >
                         <Octicons name="arrow-down" size={14} color={theme.colors.text} />
                     </Pressable>

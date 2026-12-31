@@ -29,7 +29,7 @@ visit(storeSource);
 expect(adapters).toHaveLength(adapterNames.length);
 const syncSource = source('./sync.ts');
 const klass = syncSource.statements.find((node): node is ts.ClassDeclaration => ts.isClassDeclaration(node) && node.name?.text === 'Sync')!;
-const methodNames = ['historyReads', 'readHistoryPage', 'fetchMessages', 'fetchInitialLatestPage', 'fetchForwardSince', 'applyFetchedMessages', 'loadOlderMessages', 'ensureSessionMessage', 'preloadLatestPage', 'fetchOlderMessagesInBackground'];
+const methodNames = ['historyReads', 'readHistoryPage', 'fetchMessages', 'fetchInitialLatestPage', 'fetchForwardSince', 'applyFetchedMessages', 'loadOlderMessages', 'locateDispatchMessage', 'ensureSessionMessage', 'preloadLatestPage', 'fetchOlderMessagesInBackground'];
 const methods = klass.members.filter(node => node.name && methodNames.includes(node.name.getText(syncSource))).map(node => node.getText(syncSource));
 expect(methods).toHaveLength(methodNames.length);
 
@@ -65,7 +65,7 @@ function setup(rows: ReturnType<typeof record>[], archived = false) {
     });
     const Harness = compile(`class Sync { ${methods.join('\n')} }; return Sync;`, {
         isMeaningfulSessionMessage, mergeActivityTimestamp, normalizeActivityTimestamp, testloopDotsKind: () => undefined,
-        storage, readWithDeadline, apiSocket: { request }, normalizeRawMessage, SEQ_BACKWARD_INITIAL_SENTINEL: 2147483647,
+        storage, readWithDeadline, compareMessagesDesc, createReducer, reducer, apiSocket: { request }, normalizeRawMessage, SEQ_BACKWARD_INITIAL_SENTINEL: 2147483647,
         log: { log() {} }, setTimeout: (resolve: () => void) => resolve(),
     });
     const sync = new Harness();
@@ -142,20 +142,40 @@ describe('history transport with production store adapters', () => {
         expect(missing.messages().hasMoreOlder).toBe(false);
     });
 
-    it('pages by dispatch sequence and accepts only the Relay user id, ignoring internal and tool collisions', async () => {
-        const h = setup([record(1, true), ...Array.from({ length: 698 }, (_, i) => record(i + 2, true)), toolRecord(700, 'tool-only')]);
+    it('reads one isolated dispatch window without moving either cursor or replaying history', async () => {
+        const h = setup(Array.from({ length: 2400 }, (_, i) => record(i + 1, true)));
         h.storage.getState().sessions.session.metadata = { testloopDots: { kind: 'dot' } };
+        const stage = vi.fn();
+        const locate = (id: string, seq: number) => h.sync.locateDispatchMessage('session', id, seq, new AbortController().signal, stage);
+        // A cold lookup does not wait for latest-page sync.
+        const result = await locate('m101', 101);
+        expect(h.request.mock.calls.map(([path]) => path)).toEqual(['/v3/sessions/session/messages?after_seq=80&limit=41']);
+        expect(stage.mock.calls.flat()).toEqual(['reading', 'decrypting']);
+        expect(result.messages).toContainEqual(expect.objectContaining({ kind: 'user-text', serverId: 'm101', seq: 101 }));
+        expect(h.messages()).toBeUndefined();
         await h.sync.fetchMessages('session');
-        const target = { inputSeq: 101, current: () => true };
+        expect(await locate('m2400', 2400)).toEqual({});
+        expect(h.request).toHaveBeenCalledTimes(2);
         h.messages().messagesMap.m101 = h.messages().messages[0];
-        expect(await h.sync.ensureSessionMessage('session', 'm101', target)).toBe(true);
-        expect(await h.sync.ensureSessionMessage('session', 'tool-only', target)).toBe(false);
-        expect(h.request).toHaveBeenCalledTimes(6);
-        expect(h.messages().messages.some((m: any) => m.kind === 'user-text' && m.serverId === 'm101' && m.seq === 101)).toBe(true);
-        expect(await h.sync.ensureSessionMessage('session', 'm102', target)).toBe(false);
-        expect(await h.sync.ensureSessionMessage('session', 'missing', target)).toBe(false);
-        expect(await h.sync.ensureSessionMessage('session', 'm1', { inputSeq: 1, current: () => false })).toBe(false);
-        expect(h.request).toHaveBeenCalledTimes(6);
+        expect(await locate('m102', 101)).toBeNull();
+        expect(await locate('missing', 101)).toBeNull();
+        expect(h.sync.sessionOldestSeq.get('session')).toBe(2301);
+        expect(h.sync.sessionLastSeq.get('session')).toBe(2400);
+        expect(h.messages().messages).toHaveLength(100);
+    });
+
+    it('restarts exactly at the target when ciphertext limits truncate context and rejects a non-user row', async () => {
+        const h = setup([record(101, true), toolRecord(102)]);
+        h.request.mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ messages: [record(81)], hasMore: true }) });
+        const locate = (id: string, seq: number) => h.sync.locateDispatchMessage('session', id, seq, new AbortController().signal, vi.fn());
+        expect(await locate('m101', 101)).toBeTruthy();
+        expect(h.request.mock.calls[1][0]).toContain('after_seq=100');
+        expect(await locate('m102', 102)).toBeNull();
+        const controller = new AbortController();
+        const pending = h.sync.locateDispatchMessage('session', 'm101', 101, controller.signal, vi.fn());
+        controller.abort();
+        await expect(pending).rejects.toThrow(/cancelled/);
+        expect(h.messages()).toBeUndefined();
     });
 
     it('replays a descending latest page in sequence order so late tool output stays newest', async () => {
