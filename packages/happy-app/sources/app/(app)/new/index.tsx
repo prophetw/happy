@@ -1209,7 +1209,7 @@ function NewSessionScreen() {
     const selection = React.useMemo(() => sessionModelOptions(selectedAgent, selectedChoice?.happyMachine?.metadata,
         account?.policy.agents.find(row => row.agent === selectedAgent), draft),
         [selectedAgent, selectedChoice, account, draft.modelMode, draft.effortLevel]);
-    const modelModes = rigCreation?.models ?? selection.models;
+    const modelModes: ModelMode[] = rigCreation?.models ?? selection.models;
     const currentModel = rigCreation ? resolveSelectedOption(modelModes, modelIndex) : modelModes.find(row => row.key === selection.key);
     const currentModelKey = currentModel?.key ?? 'default';
     const effortLevels = React.useMemo<EffortLevel[]>(() => rigCreation
