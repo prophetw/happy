@@ -29,7 +29,35 @@ describe('fixed Dots entry discovery', () => {
         const result = await discoverDotsWorkspaces(deps);
         expect(result.workspaces).toMatchObject([{ sessionId: 'manager-1', workspaceId: first, archived: false }]);
         expect(deps.refreshSessions).toHaveBeenCalledOnce();
-        expect(deps.ensureSessionReady).toHaveBeenCalledWith('manager-1');
+        expect(deps.ensureSessionReady).toHaveBeenCalledWith('manager-1', expect.any(AbortSignal));
+    });
+
+    it('opens a known manager or Dot without waiting for the full file directory', async () => {
+        for (const sessions of [[workspace()], [dot]]) {
+            const deps = setup(sessions);
+            deps.ensureSessionReady.mockImplementation(async () => deps.setSessions([workspace(), dot]));
+            const result = await discoverDotsWorkspaces({ ...deps, entry: {} });
+            expect(result.workspaces[0]).toMatchObject({ sessionId: 'manager-1', workspaceId: first });
+            expect(deps.refreshSessions).not.toHaveBeenCalled();
+            expect(deps.ensureSessionReady).toHaveBeenCalledOnce();
+        }
+    });
+
+    it('does not wait on archived references while opening the current workspace', async () => {
+        const deps = setup([workspace('archived', second, 'archived'), workspace()]);
+        const result = await discoverDotsWorkspaces({ ...deps, entry: {} });
+        expect(result.workspaces).toMatchObject([{ sessionId: 'manager-1' }]);
+        expect(deps.ensureSessionReady).toHaveBeenCalledExactlyOnceWith('manager-1', expect.any(AbortSignal));
+    });
+
+    it('inspects only the requested old link, never redirecting an invalid link to the known host', async () => {
+        const deps = setup();
+        deps.ensureSessionReady.mockImplementation(async () => deps.setSessions([workspace(), workspace('old', second)]));
+        const result = await discoverDotsWorkspaces({ ...deps, entry: { requestedWorkspace: 'old' } });
+        expect(result.workspaces).toMatchObject([{ sessionId: 'old', workspaceId: second }]);
+        expect((await discoverDotsWorkspaces({ ...deps, entry: { requestedWorkspace: '../old' } })).workspaces).toEqual([]);
+        expect(deps.refreshSessions).not.toHaveBeenCalled();
+        expect(deps.ensureSessionReady).toHaveBeenCalledExactlyOnceWith('old', expect.any(AbortSignal));
     });
 
     it('returns no candidate for ordinary or malformed sessions without creating anything', async () => {

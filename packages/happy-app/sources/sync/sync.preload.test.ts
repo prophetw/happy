@@ -353,6 +353,29 @@ describe('Dots directory Sync integration', () => {
         expect(mocks.request).not.toHaveBeenCalled();
     });
 
+    it('stops on the old binding before the tail of history with a non-streaming native fetch', async () => {
+        const nativePage = (id: string, metadata: unknown) => ({
+            ok: true, body: null, text: async () => JSON.stringify({
+                sessions: [row(id, metadata)], hasNext: true, nextCursor: 'cursor_v1_' + id,
+            }),
+        });
+        const fetcher = vi.fn()
+            .mockResolvedValueOnce(nativePage('recent', {}))
+            .mockResolvedValueOnce(nativePage('old-manager', workspaceMetadata));
+        vi.stubGlobal('fetch', fetcher);
+        await engine.findDotsEntry(() => !!mocks.state.sessions['old-manager']?.metadata);
+        expect(fetcher).toHaveBeenCalledTimes(2);
+        expect(fetcher.mock.calls[1][0]).toContain('cursor=cursor_v1_recent');
+        expect(mocks.state.sessions['old-manager'].metadata).toEqual(workspaceMetadata);
+        expect(mocks.request).not.toHaveBeenCalled();
+    });
+
+    it('does not report an empty account when directory metadata cannot be decrypted', async () => {
+        engine.encryption.getSessionEncryption = () => ({ decryptMetadata: async () => null, decryptAgentState: async () => null });
+        vi.stubGlobal('fetch', vi.fn(async () => Response.json(complete())));
+        await expect(engine.findDotsEntry(() => false)).rejects.toThrow('decryption incomplete');
+    });
+
     it('does not hydrate or publish a partial directory when a later page fails', async () => {
         const before = mocks.state.sessions;
         vi.stubGlobal('fetch', vi.fn()

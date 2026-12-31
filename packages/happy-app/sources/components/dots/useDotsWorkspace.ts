@@ -5,6 +5,7 @@ import { useAuth } from '@/auth/AuthContext';
 import { useSessionVisibility } from '@/hooks/useSessionVisibility';
 import { storage, useAppIsActive, useRealtimeStatus, useSessionMessages, useSocketStatus } from '@/sync/storage';
 import { sync } from '@/sync/sync';
+import { readWithDeadline } from '@/sync/sessionRead';
 import { sessionArchiveTestloopDot, sessionUpdateDotIdentity } from '@/sync/ops';
 import { readCompletedWork, readManualFollowups, readDotDispatchConfig, readDotDispatchOptions, readDotsWorkspace, readDotProjectOptions, resolveDotProject,
     type DotWorkGroupPage, type DotWorkViewQuery, type ReadDotDispatchConfig, type ReadDotDispatchOptions, type ReadDotProjectOptions, type ResolveDotProject } from '@/sync/dotsWorkspaceRead';
@@ -236,16 +237,23 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
         recovered.current = false;
         inFlightRead.current = null; setRefreshing(false); setReadError(null);
         setReadyScope(null); setChecks({}); setError(null); setArchiveIssuesByDot({});
-        if (active && sameAccount()) void sync.ensureSessionReady(sessionId).then(async () => {
+        if (!active) return;
+        const controller = new AbortController();
+        void readWithDeadline(async signal => {
+            if (!sameAccount()) throw new Error('account_changed');
+            await sync.ensureSessionReady(sessionId);
+            if (signal.aborted || !validBinding()) throw new Error('workspace_binding_changed');
+            await restoreJournal();
+        }, controller.signal, 15000).then(() => {
             if (epoch !== generation.current || !mounted.current) return;
             if (!validBinding()) throw new Error('workspace_binding_changed');
-            await restoreJournal();
-            if (epoch !== generation.current || !mounted.current || !validBinding()) return;
             setReadyScope(scope);
-        }).catch(() => {
-            if (epoch === generation.current && mounted.current && sameAccount()) setError('暂时无法读取工作台，请检查连接后重试。');
+        }).catch(reason => {
+            if (epoch !== generation.current || !mounted.current) return;
+            setError(reason instanceof Error && reason.message.includes('timed out')
+                ? '加载工作台超时，请点击刷新重试。' : '暂时无法读取工作台，请检查连接后刷新。');
         });
-        return () => { generation.current++; };
+        return () => { generation.current++; controller.abort(); };
     }, [scope, sessionId, active, sameAccount, validBinding, reload, restoreJournal]));
 
     const ready = readyScope === scope && validBinding();
@@ -289,7 +297,10 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
         const query = workRequest.query;
         const prior = workRequest.snapshot ?? readResults.get(readKey);
         const workView = options.append && query.filter ? { ...query, filter: { ...query.filter, page: options.append } } : query;
-        if (!options.poll) setRefreshing(true);
+        if (!options.poll) {
+            setRefreshing(true);
+            if (!prior) setReadError(null);
+        }
         // A visible work item needs one inspect, not a scan of every archived session.
         const archiveSessionIds = options.poll || options.select ? [] : Object.values(storage.getState().sessions).flatMap(session => {
             const binding = readTestloopDotsMetadata(session.metadata);
@@ -384,8 +395,11 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
                 setReadError(previewError ? '部分工作项未加载，请刷新或查看全部。' : null);
                 setLive({ key: readKey, snapshot });
             }
-        })().catch(() => {
-            if (current()) setReadError('暂时无法刷新工作台，当前保留上次读取的内容；请检查连接与宿主版本后重试。');
+        })().catch(reason => {
+            if (!current()) return;
+            const message = reason instanceof Error && reason.message === 'dots_read_timeout'
+                ? '暂时无法刷新工作台，宿主响应超时。' : '暂时无法刷新工作台，请检查连接与宿主版本。';
+            setReadError(message + (prior ? '已保留上次读取的内容。' : '请点击刷新重试。'));
         }).finally(() => {
             if (current()) { inFlightRead.current = null; setRefreshing(false); }
         });

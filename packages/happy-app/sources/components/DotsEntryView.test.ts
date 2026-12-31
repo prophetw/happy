@@ -31,7 +31,7 @@ vi.mock('react-native', async () => {
     const module = await import('react');
     const host = (name: string) => (props: any) => module.createElement(name, props, props.children);
     return { ...Object.fromEntries(['View', 'Text', 'Pressable', 'ActivityIndicator', 'ScrollView'].map(name => [name, host(name)])),
-        StyleSheet: { create: (value: unknown) => value } };
+        Platform: { OS: 'ios' }, StyleSheet: { create: (value: unknown) => value } };
 });
 vi.mock('react-native-unistyles', () => ({ useUnistyles: () => ({ theme: { colors: {
     text: '#000', textSecondary: '#666', textLink: '#00c', surface: '#fff', surfaceHigh: '#eee', divider: '#ccc',
@@ -58,8 +58,8 @@ vi.mock('@/sync/storage', () => ({
 vi.mock('@/sync/sync', () => ({
     sync: {
         getCredentials: () => mocks.syncCredentials,
-        refreshDotsSessions: vi.fn(async () => {}),
-        ensureSessionReady: vi.fn(async () => {}),
+        findDotsEntry: vi.fn(async () => {}),
+        inspectSessionById: vi.fn(async () => 'ready'),
     },
 }));
 vi.mock('@/components/dots/DotsWorkspaceHome', async () => {
@@ -72,6 +72,9 @@ vi.mock('@/sync/testloopDotsEntry', async (importOriginal) => {
 });
 
 import { DotsEntryView } from './DotsEntryView';
+import DotsEntryScreen from '@/app/(app)/dots';
+import { MOBILE_GLASS_HEADER_HEIGHT } from './navigation/headerMetrics';
+import { sync } from '@/sync/sync';
 
 const workspaceSession = {
     id: 'manager-1',
@@ -145,4 +148,50 @@ it.each([undefined, 'manager-2'])('opens one verified panel for legacy manage li
     expect(panel.props.additional).toEqual(workspace ? [] : [other]);
     expect(textOf(renderer.toJSON())).not.toMatch(/清理|选择|删除/);
     await act(async () => { renderer.unmount(); });
+});
+
+it('opens the iOS route from a ready binding without loading the directory', async () => {
+    const actual = await vi.importActual<typeof import('@/sync/testloopDotsEntry')>('@/sync/testloopDotsEntry');
+    mocks.discover.mockImplementation(actual.discoverDotsWorkspaces);
+    mocks.sessions['manager-1'] = workspaceSession;
+    let renderer: any;
+    await act(async () => { renderer = create(React.createElement(DotsEntryScreen)); });
+    expect(sync.findDotsEntry).not.toHaveBeenCalled();
+    expect(sync.inspectSessionById).toHaveBeenCalledWith('manager-1', expect.any(AbortSignal));
+    const panel = renderer.root.findByType('MockWorkspacePanel');
+    expect(panel.props.session).toBe(workspaceSession);
+    expect(panel.props.topInset).toBe(MOBILE_GLASS_HEADER_HEIGHT);
+    await act(async () => renderer.unmount());
+});
+
+it('lets first sync win a stalled lookup and ignores its late failure', async () => {
+    let reject!: (error: Error) => void;
+    mocks.discover.mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }))
+        .mockResolvedValueOnce({ canceled: false, workspaces: [choice], unresolved: 0 });
+    let renderer: any;
+    await act(async () => { renderer = create(React.createElement(DotsEntryView)); });
+    expect(textOf(renderer.toJSON())).toContain('正在打开工作台');
+    expect(textOf(renderer.toJSON())).not.toMatch(/重试查找|检查账号和服务器/);
+    mocks.sessions['manager-1'] = workspaceSession;
+    await act(async () => { mocks.notify(); });
+    expect(mocks.discover.mock.calls[0][0].signal.aborted).toBe(true);
+    await act(async () => reject(new Error('dots_entry_timeout')));
+    expect(renderer.toJSON()?.type).toBe('MockWorkspacePanel');
+    await act(async () => renderer.unmount());
+});
+
+it('ends a lookup canceled by account mismatch and lets a retry recover', async () => {
+    mocks.discover.mockImplementationOnce(async () => {
+        mocks.syncCredentials.token = 'other';
+        return { canceled: true };
+    }).mockResolvedValueOnce({ canceled: false, workspaces: [choice], unresolved: 0 });
+    mocks.sessions['manager-1'] = workspaceSession;
+    let renderer: any;
+    await act(async () => { renderer = create(React.createElement(DotsEntryView)); });
+    expect(textOf(renderer.toJSON())).toContain('账号或服务器尚未同步');
+    expect(textOf(renderer.toJSON())).not.toContain('正在打开工作台');
+    mocks.syncCredentials.token = 't';
+    await act(async () => renderer.root.findByProps({ testID: 'dots-entry-retry' }).props.onPress());
+    expect(renderer.toJSON()?.type).toBe('MockWorkspacePanel');
+    await act(async () => renderer.unmount());
 });

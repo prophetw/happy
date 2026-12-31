@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 // Key ownership/lifetime test; native cryptography is not exercised here.
-vi.mock('@/encryption/deriveKey', () => ({ deriveKey: async () => new Uint8Array(32).fill(9) }));
+vi.mock('@/encryption/deriveKey', () => ({ deriveKey: vi.fn(async () => new Uint8Array(32).fill(9)) }));
 vi.mock('@/encryption/libsodium.lib', () => ({ default: { crypto_box_seed_keypair: () => ({ publicKey: new Uint8Array(32), privateKey: new Uint8Array(32) }) } }));
 vi.mock('@/encryption/libsodium', () => ({}));
 vi.mock('expo-crypto', () => ({ randomUUID: () => 'test-id' }));
@@ -9,6 +9,7 @@ vi.mock('./encryptor', () => ({
     AES256Encryption: class {}, SecretBoxEncryption: class {},
 }));
 
+import { deriveKey } from '@/encryption/deriveKey';
 import { Encryption } from './encryption';
 
 describe('resume data-key access', () => {
@@ -22,6 +23,45 @@ describe('resume data-key access', () => {
         encryption.removeMachineEncryption('computer');
         expect(encryption.getMachineDataKey('computer')).toBeNull();
     });
+    it('retries incomplete session initialization after a failed blob key derivation', async () => {
+        const encryption = await Encryption.create(new Uint8Array(32));
+        const sessions = new Map([['workspace', new Uint8Array(32).fill(2)]]);
+        vi.mocked(deriveKey).mockRejectedValueOnce(new Error('interrupted'));
+        await expect(encryption.initializeSessions(sessions)).rejects.toThrow('interrupted');
+        await encryption.initializeSessions(sessions);
+        expect(encryption.getSessionBlobKey('workspace')).not.toBeNull();
+        expect(encryption.getSessionDataKey('workspace')).toEqual(sessions.get('workspace'));
+    });
+
+    it('never returns a half-initialized session to concurrent history and direct reads', async () => {
+        const encryption = await Encryption.create(new Uint8Array(32));
+        const sessions = new Map([['workspace', new Uint8Array(32).fill(2)]]);
+        let release!: () => void;
+        vi.mocked(deriveKey).mockImplementationOnce(() => new Promise(resolve => {
+            release = () => resolve(new Uint8Array(32).fill(9));
+        }));
+        const directory = encryption.initializeSessions(sessions);
+        await vi.waitFor(() => expect(release).toBeDefined());
+        expect(encryption.getSessionEncryption('workspace')).toBeNull();
+        await encryption.initializeSessions(sessions);
+        const direct = encryption.getSessionEncryption('workspace');
+        expect(direct).not.toBeNull();
+        expect(encryption.getSessionBlobKey('workspace')).not.toBeNull();
+        release();
+        await directory;
+        expect(encryption.getSessionEncryption('workspace')).toBe(direct);
+    });
+
+    it('does not publish late session keys after removal', async () => {
+        const encryption = await Encryption.create(new Uint8Array(32));
+        const pending = encryption.initializeSessions(new Map([['dot', new Uint8Array(32)]]));
+        encryption.removeSessionEncryption('dot');
+        await pending;
+        expect(encryption.getSessionEncryption('dot')).toBeNull();
+        expect(encryption.getSessionBlobKey('dot')).toBeNull();
+        expect(encryption.getSessionDataKey('dot')).toBeNull();
+    });
+
     it('exposes per-session keys only, never the account master or legacy blob key', async () => {
         const encryption = await Encryption.create(new Uint8Array(32).fill(7));
         const firstKey = new Uint8Array(32).fill(1);

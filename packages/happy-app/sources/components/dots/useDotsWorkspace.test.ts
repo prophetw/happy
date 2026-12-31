@@ -545,6 +545,25 @@ it('polls only visible active detail, coalesces slow reads and marks old replies
     }
 });
 
+it('bounds preparation, recovers on refresh and discards the first late completion', async () => {
+    vi.useFakeTimers();
+    try {
+        let release!: () => void;
+        mocks.ensureSessionReady.mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }));
+        const renderer = await render();
+        await act(async () => { await vi.advanceTimersByTimeAsync(15000); });
+        expect(mocks.values[0].error).toContain('加载工作台超时');
+        expect(mocks.read).not.toHaveBeenCalled();
+        await act(async () => mocks.values[0].refresh());
+        expect(mocks.values[0].ready).toBe(true);
+        expect(mocks.values[0].error).toBeFalsy();
+        await act(async () => release());
+        expect(mocks.read).toHaveBeenCalledOnce();
+        expect(mocks.rpc).not.toHaveBeenCalled();
+        await act(async () => renderer.unmount());
+    } finally { vi.useRealTimers(); }
+});
+
 it('bounds timeout retries and refreshes only the read on reconnect and resume', async () => {
     mocks.read.mockRejectedValueOnce(new Error('dots_read_timeout')).mockRejectedValueOnce(new Error('dots_read_timeout'));
     const renderer = await render();

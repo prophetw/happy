@@ -2101,6 +2101,39 @@ class Sync {
         }
     }
 
+    /** Only the entry needs incremental discovery. Do not advance the dormant list's UI cursor. */
+    public findDotsEntry = async (hasBinding: () => boolean, signal?: AbortSignal) => {
+        if (!this.credentials) throw new Error('Not signed in.');
+        const { encryption, credentials } = this;
+        const server = getServerUrl();
+        const seen = new Set<string>();
+        let cursor: string | null = null;
+        let incomplete = false;
+        do {
+            const ids: string[] = [];
+            await readWithDeadline(child => this.fetchSessions(undefined, child, async (serverUrl, headers, requestSignal, isCurrent) => {
+                const page = await fetchSessionDirectoryPage({ serverUrl, headers, cursor, signal: requestSignal, isCurrent });
+                if (page.hasNext && (!page.sessions.length || page.nextCursor !== `cursor_v1_${page.sessions.at(-1)!.id}`)) {
+                    throw new Error('Dots directory cursor did not advance');
+                }
+                cursor = page.nextCursor;
+                for (const row of page.sessions) {
+                    if (seen.has(row.id)) throw new Error('Dots directory cursor did not advance');
+                    seen.add(row.id);
+                    ids.push(row.id);
+                }
+                return page.sessions;
+            }), signal, 12000);
+            if (signal?.aborted || this.encryption !== encryption || this.credentials !== credentials || getServerUrl() !== server) {
+                throw new Error('Dots directory request canceled or account changed');
+            }
+            if (hasBinding()) return;
+            const sessions = storage.getState().sessions;
+            incomplete ||= ids.some(id => !sessions[id]?.metadata);
+        } while (cursor);
+        if (incomplete) throw new Error('Dots directory decryption incomplete');
+    };
+
     /** Dots discovery supplements the recent v1 list without changing ordinary account sync. */
     public refreshDotsSessions = async (signal?: AbortSignal): Promise<void> => {
         if (!this.credentials) throw new Error('Not signed in.');

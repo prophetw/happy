@@ -13,7 +13,9 @@ export type DotsWorkspaceDiscovery = { canceled: boolean; workspaces: DotsWorksp
 export type DotsWorkspaceDiscoveryDependencies = {
     refreshSessions: (signal?: AbortSignal) => Promise<void>;
     readSessions: () => readonly EntrySession[];
-    ensureSessionReady: (sessionId: string) => Promise<void>;
+    ensureSessionReady: (sessionId: string, signal?: AbortSignal) => Promise<void>;
+    // File browsing still needs a complete directory. Only the entry opens a single binding.
+    entry?: { requestedWorkspace?: string };
     readSession: (sessionId: string) => EntrySession | null | undefined;
     isCurrent: () => boolean;
     signal?: AbortSignal;
@@ -51,18 +53,35 @@ export function matchesDotsWorkspace(choice: Pick<DotsWorkspaceChoice, 'sessionI
         && binding.workspaceId === choice.workspaceId;
 }
 
+export function hasDotsEntryBinding(sessions: readonly EntrySession[]) {
+    return sessions.some(session => !explicitlyArchived(session) && !!readTestloopDotsMetadata(session.metadata));
+}
+
 async function discover(deps: DotsWorkspaceDiscoveryDependencies): Promise<DotsWorkspaceDiscovery> {
     const canceled = (): DotsWorkspaceDiscovery => ({ canceled: true, workspaces: [], unresolved: 0 });
     if (!deps.isCurrent()) return canceled();
-    await deps.refreshSessions();
+    const requested = deps.entry?.requestedWorkspace;
+    if (requested) {
+        if (typeof requested !== 'string' || !/^[A-Za-z0-9_-]{1,200}$/.test(requested)) {
+            return { canceled: false, workspaces: [], unresolved: 1 };
+        }
+        await deps.ensureSessionReady(requested, deps.signal);
+    } else if (!deps.entry || !hasDotsEntryBinding(deps.readSessions())) {
+        await deps.refreshSessions(deps.signal);
+    }
     if (!deps.isCurrent()) return canceled();
-    const refs = workspaceReferences(deps.readSessions());
+    const sessions = deps.readSessions();
+    const refs = workspaceReferences(deps.entry && !requested
+        ? sessions.filter(session => !explicitlyArchived(session)) : sessions);
     const workspaces = new Map<string, DotsWorkspaceChoice>();
     let unresolved = 0;
     for (const ref of refs) {
         if (!deps.isCurrent()) return canceled();
-        try { await deps.ensureSessionReady(ref.sessionId); }
-        catch {
+        // An explicit old link must never wait for or select another host.
+        if (requested && ref.sessionId !== requested) continue;
+        try {
+            if (!requested) await deps.ensureSessionReady(ref.sessionId, deps.signal);
+        } catch {
             if (!deps.isCurrent()) return canceled();
             unresolved++; continue;
         }
@@ -98,7 +117,7 @@ export async function discoverDotsWorkspaces(deps: DotsWorkspaceDiscoveryDepende
     const current = () => !finished && !controller.signal.aborted && deps.isCurrent();
     try {
         return await Promise.race([
-            discover({ ...deps, refreshSessions: () => deps.refreshSessions(controller.signal), isCurrent: current }),
+            discover({ ...deps, signal: controller.signal, isCurrent: current }),
             new Promise<never>((_, reject) => { timer = setTimeout(() => {
                 reject(new Error('dots_entry_timeout')); controller.abort();
             }, timeoutMs); }),

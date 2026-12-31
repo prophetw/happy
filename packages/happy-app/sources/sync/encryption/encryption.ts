@@ -40,7 +40,7 @@ export class Encryption {
     readonly contentDataKey: Uint8Array;
 
     // Session and machine encryption management
-    private sessionEncryptions = new Map<string, SessionEncryption>();
+    private sessionEncryptions = new Map<string, SessionEncryption | null>();
     private machineEncryptions = new Map<string, MachineEncryption>();
     private machineDataKeys = new Map<string, Uint8Array>();
     private sessionBlobKeys = new Map<string, Uint8Array>();
@@ -78,21 +78,12 @@ export class Encryption {
      */
     async initializeSessions(sessions: Map<string, Uint8Array | null>): Promise<void> {
         for (const [sessionId, dataKey] of sessions) {
-            // Skip if already initialized
-            if (this.sessionEncryptions.has(sessionId)) {
-                continue;
-            }
+            if (this.sessionEncryptions.get(sessionId)) continue;
 
-            // Create appropriate encryptor based on data key
+            // Null is retryable. A concurrent directory/ID read must not see
+            // a session as initialized before both keys are available.
+            this.sessionEncryptions.set(sessionId, null);
             const encryptor = await this.openEncryption(dataKey);
-
-            // Create and cache session encryption
-            const sessionEnc = new SessionEncryption(
-                sessionId,
-                encryptor,
-                this.cache
-            );
-            this.sessionEncryptions.set(sessionId, sessionEnc);
 
             // Derive blob key for this session.
             // Legacy sessions (null dataKey) use the master blob key.
@@ -101,6 +92,9 @@ export class Encryption {
             const blobKey = dataKey
                 ? await deriveKey(dataKey, 'Happy Blobs', ['session'])
                 : this.masterBlobKey;
+            // A concurrent read may have finished, or deletion removed the entry.
+            if (this.sessionEncryptions.get(sessionId) !== null) continue;
+            this.sessionEncryptions.set(sessionId, new SessionEncryption(sessionId, encryptor, this.cache));
             this.sessionBlobKeys.set(sessionId, blobKey);
 
             // The raw per-session data key is kept so it can be handed to the
