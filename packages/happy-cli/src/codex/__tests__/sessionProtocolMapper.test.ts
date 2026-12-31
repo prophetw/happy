@@ -88,6 +88,24 @@ describe('mapCodexMcpMessageToSessionEnvelopes', () => {
         expect(result.currentTurnId).toBeNull();
     });
 
+    it.each(['interrupted', 'failed', 'completed'])('closes only outstanding main tools before a %s turn ends', status => {
+        const map = mapCodexMcpMessageToSessionEnvelopes;
+        const start = map({ type: 'task_started', turn_id: 'old' }, { currentTurnId: null });
+        const first = map({ type: 'mcp_tool_call_begin', call_id: 'machines' }, start);
+        const second = map({ type: 'mcp_tool_call_begin', call_id: 'other' }, first);
+        const done = map({ type: 'mcp_tool_call_end', call_id: 'other', result: 'ok' }, second);
+        const end = map({ type: status === 'interrupted' ? 'turn_aborted' : 'task_complete', status }, done);
+        expect(end.envelopes).toMatchObject([
+            { turn: 'old', ev: { t: 'tool-call-end', call: 'machines', isError: true,
+                result: status === 'interrupted' ? 'Operation cancelled' : 'Turn ended without a tool result' } },
+            { turn: 'old', ev: { t: 'turn-end' } },
+        ]);
+        const next = map({ type: 'task_started', turn_id: 'next' }, end);
+        const late = map({ type: 'mcp_tool_call_end', call_id: 'machines', result: 'late' }, next);
+        expect(late.envelopes).toMatchObject([{ turn: 'old', ev: { t: 'tool-call-end', call: 'machines' } }]);
+        expect(map({ type: 'task_complete' }, late).envelopes).toMatchObject([{ turn: 'next', ev: { t: 'turn-end' } }]);
+    });
+
     it('maps agent text messages with turn context', () => {
         const result = mapCodexMcpMessageToSessionEnvelopes(
             { type: 'agent_message', message: 'hello' },

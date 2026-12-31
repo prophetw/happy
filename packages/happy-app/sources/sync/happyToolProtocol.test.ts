@@ -5,17 +5,86 @@ import { createEnvelope } from '@slopus/happy-wire';
 import { getTerminalToolResult } from '@/utils/toolResult';
 import { mapClaudeLogMessageToSessionEnvelopes } from '../../../happy-cli/src/claude/utils/sessionProtocolMapper';
 import { RawJSONLinesSchema } from '../../../happy-cli/src/claude/types';
+import { unfinishedToolCall } from '../../../happy-cli/src/sessionProtocol/unfinishedToolCall';
 
-function message(id: string, ev: Record<string, unknown>) {
-    const normalized = normalizeRawMessage(id, null, 1, RawRecordSchema.parse({
+function message(id: string, ev: Record<string, unknown>, time = 1, turn = 'turn-1') {
+    const normalized = normalizeRawMessage(id, null, time, RawRecordSchema.parse({
         role: 'session',
-        content: { id, time: 1, role: 'agent', turn: 'turn-1', ev },
+        content: { id, time, role: 'agent', turn, ev },
     }));
     expect(normalized).not.toBeNull();
     return normalized!;
 }
 
 describe('Happy Agent tool wire → rendered message contract', () => {
+    const machines = (call = 'machines', time = 1000, turn = 'turn-1') => message(turn + '-start-' + call, {
+        t: 'tool-call-start', call, name: 'McpTool', title: 'mcp_host_read.happy_host_machines', description: '', args: {},
+    }, time, turn);
+
+    it.each(['completed', 'partial', 'failed', 'cancelled'])('freezes only unfinished tools on %s, including paged history', status => {
+        const end = message('end', { t: 'turn-end', status }, 8000);
+        const state = createReducer();
+        const first = reducer(state, [machines(), machines('done')]);
+        const result = message('result', { t: 'tool-call-end', call: 'done', result: 'ok' }, 2500);
+        const finished = reducer(state, [end, result]);
+        expect(finished.hasReadyEvent).toBe(true);
+        expect(finished.messages).toHaveLength(2);
+        expect(finished.messages).toContainEqual(expect.objectContaining({
+            id: first.messages[0].id, tool: expect.objectContaining({ state: 'error', completedAt: 8000 }),
+        }));
+        expect(finished.messages).toContainEqual(expect.objectContaining({
+            id: first.messages[1].id, tool: expect.objectContaining({ state: 'completed', result: 'ok', completedAt: 2500 }),
+        }));
+        expect(state.runningToolMessageIds.size).toBe(0);
+        expect(reducer(state, [end]).messages).toEqual([]);
+        const replay = createReducer();
+        expect(reducer(replay, [end]).messages).toEqual([]);
+        expect(reducer(replay, [machines()]).messages[0]).toMatchObject({ tool: { state: 'error', completedAt: 8000 } });
+        expect(reducer(replay, [message('late', { t: 'tool-call-end', call: 'machines', result: 'real' }, 7000)]).messages[0])
+            .toMatchObject({ tool: { state: 'completed', result: 'real', completedAt: 7000 } });
+    });
+
+    it('leaves steering and queued sends alone, but settles an older open call at the next turn', () => {
+        const state = createReducer();
+        const original = reducer(state, [{ ...machines(), seq: 1 }]).messages[0];
+        for (const deliveryMode of ['queue', 'steer'] as const) {
+            const user = normalizeRawMessage(deliveryMode, null, 4000, {
+                role: 'user', content: { type: 'text', text: '是整体' }, meta: { deliveryMode },
+            })!;
+            expect(reducer(state, [user]).messages.map(m => m.kind)).toEqual(['user-text']);
+            expect(state.messages.get(original.id)?.tool?.state).toBe('running');
+        }
+        const next = { ...message('next', { t: 'turn-start' }, 6000, 'turn-2'), seq: 4 };
+        expect(reducer(state, [next]).messages).toMatchObject([{ id: original.id, tool: { state: 'error', completedAt: 6000 } }]);
+        const active = reducer(state, [{ ...machines('new', 6100, 'turn-2'), seq: 5 }]).messages[0];
+        const old = { ...message('old', { t: 'turn-start' }, 9000), seq: 0 };
+        expect(reducer(state, [old, message('old-end', { t: 'turn-end', status: 'cancelled' }, 9500)]).messages).toEqual([]);
+        expect(state.messages.get(active.id)?.tool?.state).toBe('running');
+    });
+
+    it('accepts a delayed native result after a CLI fallback only for the original turn', () => {
+        const state = createReducer();
+        const fallback = unfinishedToolCall('turn-1', 'machines', 'cancelled');
+        const stopped = reducer(state, [machines(), message(fallback.id, fallback.ev, 3500)]);
+        expect(stopped.messages[0]).toMatchObject({ tool: { state: 'error', result: 'Operation cancelled', completedAt: 3500 } });
+        const result = { t: 'tool-call-end', call: 'machines', result: 'real' };
+        expect(reducer(state, [message('wrong', result, 4000, 'turn-2')]).messages).toEqual([]);
+        expect(reducer(state, [message('right', result, 3000)]).messages[0])
+            .toMatchObject({ id: stopped.messages[0].id, tool: { state: 'completed', result: 'real' } });
+    });
+
+    it('keeps late updates and results on their own turn when a provider reuses call ids', () => {
+        const state = createReducer();
+        const first = reducer(state, [machines(), message('end', { t: 'turn-end', status: 'cancelled' }, 2000)]).messages[0];
+        const next = reducer(state, [machines('machines', 3000, 'turn-2')]).messages[0];
+        expect(next.id).not.toBe(first.id);
+        expect(reducer(state, [
+            message('late-args', { t: 'tool-call-update', call: 'machines', args: { old: true } }, 3500),
+            message('late-end', { t: 'tool-call-end', call: 'machines', result: 'old' }, 4000),
+        ]).messages).toMatchObject([{ id: first.id, tool: { input: { old: true }, result: 'old' } }]);
+        expect(state.messages.get(next.id)?.tool).toMatchObject({ state: 'running', input: {} });
+    });
+
     it('applies CodeBuddy argument and terminal snapshots to the original row, including late output', () => {
         const state = createReducer();
         const start = (call: string) => message(`start-${call}`, {

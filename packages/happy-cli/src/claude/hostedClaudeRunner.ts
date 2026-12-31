@@ -42,6 +42,7 @@ import type {
     HostedModelOption,
 } from '../codex/hostedDotBackend';
 import { CodexSessionTextStream } from '../codex/utils/sessionTextStream';
+import { unfinishedToolCall } from '../sessionProtocol/unfinishedToolCall';
 import { claudeModelsFromSettings } from './utils/discoverModels';
 import { claudeProviderAuthMessage } from './utils/providerAuth';
 import { resolveClaudeCodeExecutable } from './sdk/claudeExecutable';
@@ -1191,7 +1192,7 @@ class ClaudeHostedBackend implements HostedDotBackend {
             this.ensureTurnStarted(turn);
             for (const block of msg.message.content) {
                 if (block && typeof block === 'object' && block.type === 'tool_result' && typeof block.tool_use_id === 'string') {
-                    if (turn.emittedToolResults.has(block.tool_use_id)) continue;
+                    if (!turn.emittedToolCalls.has(block.tool_use_id) || turn.emittedToolResults.has(block.tool_use_id)) continue;
                     turn.emittedToolResults.add(block.tool_use_id);
                     const result = boundedToolResultString(block.content);
                     this.addHostedOutput(createEnvelope('agent', {
@@ -1243,6 +1244,11 @@ class ClaudeHostedBackend implements HostedDotBackend {
             }
             const sharedFailure = errored && !interrupted
                 ? sharedClaudeFailure(msg, turn.assistantError, auth) : undefined;
+            for (const call of turn.emittedToolCalls) {
+                if (!turn.emittedToolResults.has(call)) {
+                    this.addHostedOutput(unfinishedToolCall(turn.turnId, call, turnEndStatus));
+                }
+            }
             this.addHostedOutput(createEnvelope('agent', {
                 t: 'turn-end',
                 status: turnEndStatus,
@@ -1765,11 +1771,9 @@ class ClaudeHostedBackend implements HostedDotBackend {
         const q = this.currentQuery;
         if (!turn || turn.settled || !q) return;
         const graceMs = opts.gracePeriodMs ?? 3000;
-        try {
-            await q.interrupt();
-        } catch {
-            // Fall through to timeout/close fallback below.
-        }
+        // The interrupt acknowledgement itself can stall. Start the grace
+        // period immediately and let the result stream confirm the stop.
+        void q.interrupt().catch(() => {});
         const deadline = Date.now() + graceMs;
         while (this.activeTurn === turn && !turn.settled && Date.now() < deadline) {
             await new Promise<void>(r => setTimeout(r, 25));

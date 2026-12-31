@@ -1829,7 +1829,7 @@ describe('Zod Transform - WOLOG Content Normalization', () => {
             }
         });
 
-        it('maps turn-end to ready event and drops turn-start', () => {
+        it('keeps both turn boundaries and the terminal status for the reducer', () => {
             const turnStart = normalizeRawMessage('db-5', null, 1, {
                 ...base,
                 content: {
@@ -1843,7 +1843,9 @@ describe('Zod Transform - WOLOG Content Normalization', () => {
                     }
                 }
             });
-            expect(turnStart).toBeNull();
+            expect(turnStart).toMatchObject({
+                id: 'env-5', turn: 'turn-5', role: 'event', content: { type: 'message', message: 'Turn started' },
+            });
 
             const turnEnd = normalizeRawMessage('db-6', null, 1, {
                 ...base,
@@ -1861,7 +1863,8 @@ describe('Zod Transform - WOLOG Content Normalization', () => {
             expect(turnEnd).toMatchObject({
                 id: 'env-6',
                 role: 'event',
-                content: { type: 'ready' }
+                turn: 'turn-5',
+                content: { type: 'ready', status: 'completed' }
             });
         });
 

@@ -1269,9 +1269,20 @@ export async function sessionAbort(sessionId: string): Promise<void> {
     if (!rigCanAbort(metadata)) {
         throw new Error('Abort is not available for this session');
     }
-    await apiSocket.sessionRPC(sessionId, 'abort', isRigMetadata(metadata) ? {} : {
+    // A hosted stop can be acknowledged before the final envelopes arrive.
+    // Capture the turn now so a slow acknowledgement cannot stop its successor.
+    const state = metadata?.testloopDots?.kind === 'dot' ? storage.getState().sessionMessages[sessionId]?.reducerState : undefined;
+    const turn = state?.runningToolMessageIds.size ? state.latestTurn?.turn : undefined;
+    const reply = await apiSocket.sessionRPC<{ success?: boolean }, { reason?: string }>(sessionId, 'abort', isRigMetadata(metadata) ? {} : {
         reason: `The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed.`
     });
+    if (reply?.success && turn && state?.latestTurn?.turn === turn && state.runningToolMessageIds.size
+        && storage.getState().sessionMessages[sessionId]?.reducerState === state) {
+        storage.getState().applyMessages(sessionId, [{
+            id: 'local-abort:' + turn, turn, createdAt: Date.now(), localId: null, isSidechain: false,
+            role: 'event', content: { type: 'ready', status: 'cancelled' },
+        }]);
+    }
 }
 
 /**

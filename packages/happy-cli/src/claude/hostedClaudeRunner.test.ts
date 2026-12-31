@@ -1,4 +1,6 @@
 import { DOT_GLOBAL_INSTRUCTIONS_KEY, createEnvelope } from '@slopus/happy-wire';
+import * as sdk from '@anthropic-ai/claude-agent-sdk';
+import type { HostedDotBackendHost, HostedDotInputRow } from '../codex/hostedDotBackend';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createHash, randomUUID } from 'node:crypto';
@@ -351,6 +353,47 @@ afterEach(async () => {
 });
 
 describe('Hosted Claude Code Dot Runner', () => {
+    it('ends only unfinished tools on aborted_tools even when the interrupt acknowledgement stalls', async () => {
+        const f = createBaseFixture({ withApiKey: true });
+        const events: ReturnType<typeof createEnvelope>[] = [];
+        const host = {
+            state: { epoch: 0, inputs: [] }, dir: f.data, isStopping: () => false, initialInstructions: async () => 'test',
+            getSettings: () => ({ model: 'sonnet', effort: 'high' }), notificationTransaction: (fn: () => void) => fn(),
+            addOutput: (event: ReturnType<typeof createEnvelope>) => !!events.push(event),
+            persist: vi.fn(), onTurnStarted: vi.fn(), clearRetryWait: vi.fn(), finishInput: vi.fn(), wakeLoop: vi.fn(),
+        } as unknown as HostedDotBackendHost;
+        let emit!: (msg: object) => void;
+        const stream = new ReadableStream({ start(c) { emit = msg => c.enqueue(msg); } });
+        const query = vi.spyOn(sdk, 'query').mockReturnValueOnce({
+            initializationResult: async () => ({}),
+            [Symbol.asyncIterator]: () => stream[Symbol.asyncIterator](),
+            interrupt: () => {
+                emit({ type: 'result', terminal_reason: 'aborted_tools', subtype: 'error_during_execution' });
+                return new Promise(() => {});
+            },
+            close: () => emit({ type: 'system' }),
+        } as unknown as sdk.Query);
+        const backend = claudeRunner.createClaudeHostedBackend(host, f.config);
+        try {
+            await backend.connect({});
+            await backend.recoverNativeThread({});
+            const row: HostedDotInputRow = { id: 'input', epoch: 0, seq: 1, text: 'test', delivery: 'queue', status: 'queued' };
+            const running = backend.startTurn({ row, promptText: row.text, inputItems: [], settings: host.getSettings() });
+            emit({ type: 'assistant', message: { content: ['done', 'pending'].map(id => ({ type: 'tool_use', id, name: 'mcp__test__read' })) } });
+            emit({ type: 'user', message: { content: ['previous-turn', 'done'].map(tool_use_id => ({ type: 'tool_result', tool_use_id, content: 'ok' })) } });
+            await backend.abortTurn({ gracePeriodMs: 500 });
+            await running;
+            expect(events.filter(e => e.ev.t === 'tool-call-end' || e.ev.t === 'turn-end')).toMatchObject([
+                { turn: row.turnId, ev: { t: 'tool-call-end', call: 'done', result: 'ok' } },
+                { turn: row.turnId, ev: { t: 'tool-call-end', call: 'pending', isError: true, result: 'Operation cancelled' } },
+                { turn: row.turnId, ev: { t: 'turn-end', status: 'cancelled' } },
+            ]);
+        } finally {
+            query.mockRestore();
+            await backend.disconnect();
+        }
+    });
+
     it('preserves Codex HostedDotConfig schema hash and isolates Claude home/env rules', () => {
         const legacyCodex = {
             version: 1 as const,

@@ -348,7 +348,22 @@ it('accepts a tool turn only when the native packet arrives and confirms cancel 
     f.update({ sessionUpdate: 'tool_call', toolCallId: 'fixture-tool', title: 'MCP test', kind: 'execute', status: 'in_progress' });
     await vi.waitFor(() => expect(f.row.status).toBe('accepted'));
     await f.backend.abortTurn(); await active; expect(f.row.status).toBe('interrupted');
-    expect(f.events.at(-1).ev).toMatchObject({ t: 'turn-end', status: 'cancelled' });
+    expect(f.events.slice(-2)).toMatchObject([
+        { turn: f.row.turnId, ev: { t: 'tool-call-end', call: 'fixture-tool', isError: true, result: 'Operation cancelled' } },
+        { turn: f.row.turnId, ev: { t: 'turn-end', status: 'cancelled' } },
+    ]);
+    const next = f.start({ ...f.row, id: 'second', seq: 2, status: 'queued', turnId: undefined });
+    await vi.waitFor(() => expect(f.prompts).toHaveLength(2));
+    f.update({ sessionUpdate: 'tool_call_update', toolCallId: 'fixture-tool', status: 'completed', rawOutput: 'late' });
+    f.update({ sessionUpdate: 'tool_call', toolCallId: 'second-tool', title: 'MCP test', kind: 'execute', status: 'in_progress' });
+    await vi.waitFor(() => expect(f.events.at(-1).ev.call).toBe('second-tool'));
+    f.mcpEvent({ phase: 'end', toolCallId: 'second-tool', rawResult: 'receipt', isError: false });
+    f.end();
+    await next;
+    expect(f.events.filter(e => e.ev.t === 'tool-call-end')).toMatchObject([
+        { ev: { call: 'fixture-tool', isError: true } },
+        { ev: { call: 'second-tool', isError: false, result: 'receipt' } },
+    ]);
     await f.backend.disconnect();
 });
 

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
+import { isMeaningfulSessionMessage, normalizeActivityTimestamp } from '@slopus/happy-wire';
 import { ApiUpdateContainerSchema } from './apiTypes';
 import { normalizeRawMessage } from './typesRaw';
 import type { AgentState, Session } from './storageTypes';
@@ -161,15 +162,17 @@ describe('completion state through the real session store', () => {
         const klass = parsed.statements.find((node): node is ts.ClassDeclaration => ts.isClassDeclaration(node) && node.name?.text === 'Sync')!;
         const methods = klass.members.filter(member => member.name && ['handleUpdate', 'publishSessionResult'].includes(member.name.getText(parsed)))
             .map(member => member.getText(parsed)).join('\n');
-        const Harness = new Function('ApiUpdateContainerSchema', 'normalizeRawMessage', 'storage',
+        const Harness = new Function('ApiUpdateContainerSchema', 'normalizeRawMessage', 'storage', 'isMeaningfulSessionMessage', 'normalizeActivityTimestamp',
             ts.transpile(`class Sync { ${methods} }; return Sync;`, { target: ts.ScriptTarget.ES2022 }))(
-            ApiUpdateContainerSchema, normalizeRawMessage, storage,
+            ApiUpdateContainerSchema, normalizeRawMessage, storage, isMeaningfulSessionMessage, normalizeActivityTimestamp,
         );
         const sync = new Harness();
         // A new encryption object signals that the session changed during decryption.
         const sessionKey = { decryptMessage: async (message: any) => ({ ...message, content: JSON.parse(message.content.c) }) };
         Object.assign(sync, {
-            encryption: { getSessionEncryption: () => sessionKey }, queueStreamMessage() {},
+            encryption: { getSessionEncryption: () => sessionKey },
+            queueStreamMessage: (id: string, _seq: number, message: NonNullable<ReturnType<typeof normalizeRawMessage>>) =>
+                storage.getState().applyMessages(id, [message]),
             applySessions: storage.getState().applySessions, sessionLastSeq: new Map(),
             getMessagesSync: () => ({ invalidate() {} }), onSessionDataUpdated() {},
         });
@@ -183,7 +186,15 @@ describe('completion state through the real session store', () => {
                 } }) },
             } },
         });
+        storage.getState().applyMessages('a', [normalizeRawMessage('tool', null, 0, {
+            role: 'session', content: { type: 'session', data: {
+                id: 'tool', turn: 'turn', time: 0, role: 'agent',
+                ev: { t: 'tool-call-start', call: 'machines', name: 'McpTool', title: 'Machines', description: '', args: {} },
+            } },
+        })!]);
+        expect(storage.getState().sessionMessages.a.messages[0]).toMatchObject({ tool: { state: 'running' } });
         await send(1, { t: 'turn-end', status: 'cancelled' });
+        expect(storage.getState().sessionMessages.a.messages[0]).toMatchObject({ tool: { state: 'error', completedAt: 1 } });
         expect(storage.getState().sessions.a.lastTurnStatus).toBe('cancelled');
         expect(selectCompletedSessionIds(storage.getState())).toEqual([]);
         await send(2, { t: 'turn-start' });

@@ -49,6 +49,7 @@ class AgyApprovals {
     private observed = new Map<string, McpCall>();
     private issued = new Set<string>();
     private pending = new Map<string, McpCall>();
+    readonly active = new Map<string, AbortController>();
     constructor(
         private allows: (call: McpCall) => boolean,
         private onReject?: (toolCallId: string, call: McpCall, reason: string) => void,
@@ -60,6 +61,8 @@ class AgyApprovals {
         this.observed.clear();
         this.issued.clear();
         this.pending.clear();
+        for (const controller of this.active.values()) controller.abort();
+        this.active.clear();
     }
 
     outgoing(message: AcpMessage) {
@@ -84,6 +87,7 @@ class AgyApprovals {
             const id = tool.toolCallId;
             if (typeof id !== 'string' || !['tool_call', 'tool_call_update'].includes(String(tool.sessionUpdate))) return;
             if (tool.status === 'completed' || tool.status === 'failed' || tool.status === 'cancelled') {
+                this.active.get(id)?.abort();
                 this.observed.delete(id); this.pending.delete(id); return;
             }
             const call = nativeMcpCall(tool);
@@ -173,13 +177,12 @@ export async function openHostedAgyTransport(options: Options): Promise<{
         return token ? text.replaceAll(token, '[REDACTED]') : text;
     };
     const resolveGateway = (alias: string) => gateways.get(alias)?.sourceName;
-    let activeCalls = 0;
     const clients = new Map<string, { client: Client; transport: StdioClientTransport; ready: Promise<void> }>();
     async function idle() {
         for (const { transport } of clients.values()) {
             if (!transport.pid || (await linuxChildPids(transport.pid)).length) return false;
         }
-        return accepting && !activeCalls;
+        return accepting && approvals.active.size === 0;
     }
     async function clientFor(name: string) {
         if (!current(name)) throw Error('hosted_agy_gateway_revoked');
@@ -215,24 +218,32 @@ export async function openHostedAgyTransport(options: Options): Promise<{
             catalogs.set(name, names);
             return result;
         });
-        server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
-            const client = await clientFor(name);
+        server.setRequestHandler(CallToolRequestSchema, async ({ params }, extra) => {
+            // Bind before awaiting the client so an old request cannot consume
+            // an identical approval belonging to a later prompt.
             const args = params.arguments ?? {};
             const toolCallId = approvals.consume({ ServerName: name, ToolName: params.name, Arguments: args });
             if (!toolCallId) throw Error('hosted_agy_tool_not_approved');
             const binding = gateways.get(name)!;
-            activeCalls++;
+            const controller = new AbortController();
+            approvals.active.set(toolCallId, controller);
+            const signal = AbortSignal.any([controller.signal, extra.signal]);
             emitMcpToolEvent({ phase: 'start', toolCallId, server: binding.sourceName, tool: params.name, args });
             try {
-                const rawResult = await client.callTool(params, undefined, { timeout: binding.config.tool_timeout_sec * 1000 });
+                const client = await clientFor(name);
+                const rawResult = await client.callTool(params, undefined, { signal, timeout: binding.config.tool_timeout_sec * 1000 });
+                signal.throwIfAborted();
                 emitMcpToolEvent({ phase: 'end', toolCallId, server: binding.sourceName, tool: params.name, rawResult,
                     isError: record(rawResult).isError === true });
                 return rawResult;
             } catch (error) {
+                if (signal.aborted) throw error;
                 const message = scrubToken(name, error instanceof Error ? error.message : String(error));
                 emitMcpToolEvent({ phase: 'end', toolCallId, server: binding.sourceName, tool: params.name, rawResult: message, isError: true });
                 throw error;
-            } finally { activeCalls--; }
+            } finally {
+                if (approvals.active.get(toolCallId) === controller) approvals.active.delete(toolCallId);
+            }
         });
         try {
             await server.connect(transport);

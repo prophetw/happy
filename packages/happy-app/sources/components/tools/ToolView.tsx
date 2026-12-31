@@ -12,7 +12,7 @@ import { getToolCategoryIcon, knownTools } from '@/components/tools/knownTools';
 import { Metadata } from '@/sync/storageTypes';
 import { useRouter } from 'expo-router';
 import { PermissionFooter } from './PermissionFooter';
-import { parseToolUseError } from '@/utils/toolErrorParser';
+import { isCancelError, parseToolUseError } from '@/utils/toolErrorParser';
 import { dotDispatchRefusal } from '@/utils/dotDispatchTool';
 import { t } from '@/text';
 import {
@@ -150,9 +150,13 @@ export const ToolView = React.memo<ToolViewProps>((props) => {
         console.log('isToolUseError', tool.result);
     }
 
+    const cancelled = tool.state === 'error' && !isToolUseError && isCancelError(tool.result);
     // Check permission status first for denied/canceled states
     if (tool.permission && (tool.permission.status === 'denied' || tool.permission.status === 'canceled')) {
         statusIcon = <Ionicons name="remove-circle-outline" size={20} color={theme.colors.textSecondary} />;
+    } else if (cancelled) {
+        statusIcon = <Ionicons name="stop-circle-outline" size={18} color={theme.colors.textSecondary} />;
+        hideDefaultError = true;
     } else if (isToolUseError) {
         statusIcon = <Ionicons name="remove-circle-outline" size={20} color={theme.colors.textSecondary} />;
         hideDefaultError = true;
@@ -160,7 +164,7 @@ export const ToolView = React.memo<ToolViewProps>((props) => {
     } else {
         switch (tool.state) {
             case 'running':
-                if (!noStatus) {
+                if (!noStatus && tool.completedAt == null) {
                     statusIcon = <ActivityIndicator size="small" color={theme.colors.text} style={{ transform: [{ scaleX: 0.8 }, { scaleY: 0.8 }] }} />;
                 }
                 break;
@@ -201,6 +205,11 @@ export const ToolView = React.memo<ToolViewProps>((props) => {
         return <PermissionFooter permission={tool.permission} sessionId={sessionId} toolName={tool.name} toolInput={tool.input} metadata={props.metadata} />;
     };
 
+    const elapsed = tool.state === 'running' && tool.completedAt == null
+        ? <ElapsedView from={tool.createdAt} />
+        : cancelled && tool.completedAt != null
+            ? <Text style={styles.elapsedText}>{t('agentQuestion.cancelled')} · {(Math.max(0, tool.completedAt - tool.createdAt) / 1000).toFixed(1)}s</Text>
+            : null;
     const renderHeaderContent = () => {
         if (isCompactActivityTool) {
             return (
@@ -211,11 +220,7 @@ export const ToolView = React.memo<ToolViewProps>((props) => {
                     <Text style={styles.compactActivityText} numberOfLines={refusal ? 2 : 1}>
                         {activityLabel}
                     </Text>
-                    {tool.state === 'running' && (
-                        <View style={styles.elapsedContainer}>
-                            <ElapsedView from={tool.createdAt} />
-                        </View>
-                    )}
+                    {elapsed && <View style={styles.elapsedContainer}>{elapsed}</View>}
                     {statusIcon}
                 </View>
             );
@@ -234,10 +239,8 @@ export const ToolView = React.memo<ToolViewProps>((props) => {
                         </Text>
                     )}
                 </View>
-                {tool.name !== 'request_user_input' && tool.state === 'running' && (
-                    <View style={styles.elapsedContainer}>
-                        <ElapsedView from={tool.createdAt} />
-                    </View>
+                {tool.name !== 'request_user_input' && elapsed && (
+                    <View style={styles.elapsedContainer}>{elapsed}</View>
                 )}
                 {statusIcon}
             </View>
@@ -289,7 +292,7 @@ export const ToolView = React.memo<ToolViewProps>((props) => {
                 // Show error state if present (but not for denied/canceled permissions and not when hideDefaultError is true)
                 if (tool.state === 'error' && tool.result &&
                     !(tool.permission && (tool.permission.status === 'denied' || tool.permission.status === 'canceled')) &&
-                    !isToolUseError) {
+                    !isToolUseError && !cancelled) {
                     return (
                         <View style={styles.content}>
                             <ToolError message={String(tool.result)} />

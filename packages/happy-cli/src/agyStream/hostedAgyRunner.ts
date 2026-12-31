@@ -8,6 +8,7 @@ import { flattenConfigSelectOptions } from '../agent/acp/sessionConfigMetadata';
 import { AgyHostedLaunch, hash, hostedDotEffortSchema, type AgyHostedDotConfig } from '../codex/hostedDotState';
 import { formatStateContinuationText } from '../codex/hostedThreadMaintenance';
 import { CodexSessionTextStream } from '../codex/utils/sessionTextStream';
+import { unfinishedToolCall } from '../sessionProtocol/unfinishedToolCall';
 import type { HostedDotBackend, HostedDotBackendHost, HostedDotInputRow, HostedDotSettings, HostedModelOption } from '../codex/hostedDotBackend';
 import { requireAgyAcp } from './engine';
 import { openHostedAgyTransport, type HostedAgyMcpToolEvent } from './hostedAgyTransport';
@@ -300,6 +301,9 @@ export function createAgyHostedBackend(host: HostedDotBackendHost, config: AgyHo
         if (!turn || event.sessionId !== state.threadId) return;
         const u = event.update;
         if (!['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update'].includes(u.sessionUpdate)) return;
+        // ACP updates carry a session id but no prompt id. A late completion
+        // must not start the next turn or attach to it.
+        if (u.sessionUpdate === 'tool_call_update' && !turn.mcpCalls.get(u.toolCallId)?.started) return;
         host.notificationTransaction(() => {
             started(turn);
             if (turn.warning) { visible(turn, nativeNotFound); turn.warning = false; }
@@ -560,7 +564,15 @@ export function createAgyHostedBackend(host: HostedDotBackendHost, config: AgyHo
                 const outputFailure = explicitFailure ?? (status === 'completed' ? nativeAgyOutputFailure(turn.text) : undefined);
                 if (outputFailure) status = 'failed';
                 started(turn); visible(turn);
-                add(createEnvelope('agent', { t: 'turn-end', status: status === 'interrupted' ? 'cancelled' : status,
+                const turnStatus = status === 'interrupted' ? 'cancelled' : status;
+                for (const [call, entry] of turn.mcpCalls) {
+                    if (!entry.started) continue;
+                    // A gateway receipt may have arrived without ACP's final update.
+                    add(entry.hasEnd ? createEnvelope('agent', {
+                        t: 'tool-call-end', call, result: formatResultText(entry.rawResult), isError: entry.isError,
+                    }, { id: turn.id + ':result:' + call, turn: turn.id }) : unfinishedToolCall(turn.id, call, turnStatus));
+                }
+                add(createEnvelope('agent', { t: 'turn-end', status: turnStatus,
                     ...(outputFailure ? { errorCode: outputFailure.errorCode } : {}), ...executorFailureWire(outputFailure) },
                     { id: 'turn-end:' + turn.id, turn: turn.id }));
                 host.finishInput(row, { status, ...(status === 'failed' ? { failure: hostedAgyInputFailure(outputFailure) } : {}) });

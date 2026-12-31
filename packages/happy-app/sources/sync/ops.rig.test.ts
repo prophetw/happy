@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { rigMetadataFixture } from './__testdata__/rigMetadata';
+import { createReducer, reducer } from './reducer/reducer';
+import type { NormalizedMessage } from './typesRaw';
 
 const { sessionRPC, getState, setMode } = vi.hoisted(() => ({
     sessionRPC: vi.fn(),
@@ -25,6 +27,32 @@ describe('Rig session RPC capability gates', () => {
         const { sessionAbort } = await import('./ops');
         await sessionAbort('rig');
         expect(sessionRPC).toHaveBeenCalledWith('rig', 'abort', {});
+    });
+
+    it('freezes a hosted tool only after the matching stop acknowledgement', async () => {
+        const { sessionAbort } = await import('./ops');
+        const state = createReducer();
+        const start = (turn: string, createdAt: number): NormalizedMessage => ({
+            id: turn, turn, createdAt, role: 'agent', isSidechain: false, localId: null,
+            content: [{ type: 'tool-call', id: turn, uuid: turn, parentUUID: null, name: 'McpTool', description: '', input: {} }],
+        });
+        const applyMessages = vi.fn((_sessionId: string, messages: NormalizedMessage[]) => reducer(state, messages));
+        getState.mockReturnValue({
+            sessions: { dot: { metadata: { testloopDots: { kind: 'dot' } } } },
+            sessionMessages: { dot: { reducerState: state } }, applyMessages,
+        });
+        reducer(state, [start('old', 1)]);
+        sessionRPC.mockResolvedValueOnce({ success: false });
+        await sessionAbort('dot');
+        expect(applyMessages).not.toHaveBeenCalled();
+        sessionRPC.mockResolvedValue({ success: true });
+        const delayed = sessionAbort('dot');
+        const next = reducer(state, [start('next', 2)]).messages.find(m => m.kind === 'tool-call' && m.turn === 'next')!;
+        await delayed;
+        expect(applyMessages).not.toHaveBeenCalled();
+        expect(state.messages.get(next.id)?.tool?.state).toBe('running');
+        await sessionAbort('dot');
+        expect(state.messages.get(next.id)?.tool).toMatchObject({ state: 'error', result: 'Operation cancelled' });
     });
 
     it('does not server-archive or delete a bot conversation', async () => {

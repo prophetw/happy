@@ -29,11 +29,14 @@ for await (const text of createInterface({input:process.stdin})) {
 import {appendFileSync, existsSync} from 'node:fs';
 appendFileSync(process.argv[2]+'.pids',process.pid+'\\n');
 for await(const text of createInterface({input:process.stdin})) {
-    const m=JSON.parse(text); if(!('id' in m))continue;
+    const m=JSON.parse(text);
+    if(m.method==='notifications/cancelled') appendFileSync(process.argv[2]+'.cancel', m.params.requestId+'\\n');
+    if(!('id' in m))continue;
     let result={};
     if(m.method==='initialize') result={protocolVersion:m.params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:'read',version:'1'}};
     if(m.method==='tools/list') result={tools:[{name:'read',inputSchema:{type:'object',properties:{}}}]};
     if(m.method==='tools/call') { appendFileSync(process.argv[2],m.params.name+'\\n');
+        if(existsSync(process.argv[2]+'.hold')) { appendFileSync(process.argv[2]+'.held',m.id+'\\n'); continue; }
         while (!existsSync(process.argv[2]+'.release')) await new Promise(r => setTimeout(r, 20));
         result={content:[{type:'text',text:'fixture receipt'}]}; }
     line({id:m.id,result});
@@ -54,8 +57,8 @@ for await(const text of createInterface({input:process.stdin})) {
         expect(peer.resolveGateway?.(http.name)).toBe(sourceName);
         expect(('mcp_' + sourceName + '_happy_create_task').length).toBeGreaterThan(64);
         expect('mcp_' + http.name + '_happy_create_task').toMatch(/^[a-zA-Z0-9_-]{1,64}$/);
-        const exchange = async (method: string, params: unknown, authenticated = true, endpoint = http) => {
-            const res = await fetch(endpoint.url, { method: 'POST', headers: { 'content-type': 'application/json',
+        const exchange = async (method: string, params: unknown, authenticated = true, endpoint = http, signal?: AbortSignal) => {
+            const res = await fetch(endpoint.url, { method: 'POST', signal, headers: { 'content-type': 'application/json',
                 accept: 'application/json, text/event-stream', authorization: authenticated ? endpoint.headers[0].value : 'Bearer unrelated' },
                 body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
             return { status: res.status, body: res.ok ? await res.json() : null };
@@ -107,6 +110,27 @@ for await(const text of createInterface({input:process.stdin})) {
         expect((await invoke()).status).toBe(403);
         expect(await ask(native, native)).toBe('no');
         expect(await readFile(calls, 'utf8')).toBe('read\n');
+        current = servers;
+        await writeFile(calls + '.hold', '');
+        const before = mcpEvents.length;
+        for (const mode of ['cancel', 'disconnect']) {
+            expect(await ask(native, native)).toBe('yes');
+            const httpAbort = new AbortController();
+            const held = exchange('tools/call', { name: 'read', arguments: {} }, true, http, httpAbort.signal);
+            await vi.waitFor(() => expect(mcpEvents.length).toBe(before + (mode === 'cancel' ? 1 : 2)));
+            await vi.waitFor(async () => expect((await readFile(calls + '.held', 'utf8')).trim().split('\n'))
+                .toHaveLength(mode === 'cancel' ? 1 : 2));
+            if (mode === 'cancel') {
+                await writer.write({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: 'native' } });
+                expect((await held).body).toHaveProperty('error');
+            } else {
+                httpAbort.abort();
+                await expect(held).rejects.toMatchObject({ name: 'AbortError' });
+            }
+            await vi.waitFor(async () => expect(await readFile(calls + '.cancel', 'utf8')).toBe(await readFile(calls + '.held', 'utf8')));
+            expect(await peer.idle()).toBe(true);
+        }
+        expect(mcpEvents.slice(before).map(event => event.phase)).toEqual(['start', 'start']);
         const pids = (await readFile(calls + '.pids', 'utf8')).trim().split('\n').map(Number);
         expect(pids).toHaveLength(2);
         const close = vi.spyOn(Client.prototype, 'close').mockRejectedValueOnce(Error('fixture refusal'));

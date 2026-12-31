@@ -1077,10 +1077,18 @@ it('leaves unconfirmed native dispatch blocked instead of retrying', async () =>
     } finally { await f.stop(); }
 });
 it('keeps a synthetic forced abort interrupted rather than leaving input unknown', async () => {
-    h.send.mockImplementation(async () => { emit('turn/started', { turn: { id: 'turn-1' } }); h.event({ type: 'turn_aborted' }); return { aborted: true }; });
+    h.send.mockImplementation(async () => {
+        emit('turn/started', { turn: { id: 'turn-1' } });
+        h.event({ type: 'mcp_tool_call_begin', turn_id: 'turn-1', call_id: 'machines', server: 'mcp_host_read', tool: 'happy_host_machines' });
+        h.event({ type: 'turn_aborted' });
+        return { aborted: true };
+    });
     const f = fixture();
     try {
         h.rows.push(row(1, 'first')); await vi.waitFor(() => expect(f.state().inputs[0]?.status).toBe('interrupted'));
+        await vi.waitFor(() => expect(h.sent.map(row => row.envelope).filter(e => e.turn === 'turn-1').map(e => e.ev))
+            .toMatchObject([{ t: 'turn-start' }, { t: 'tool-call-start', call: 'machines' },
+                { t: 'tool-call-end', call: 'machines', isError: true }, { t: 'turn-end', status: 'cancelled' }]));
         expect(f.state().status).toBe('ready'); expect(h.send).toHaveBeenCalledTimes(1);
     } finally { await f.stop(); }
 });

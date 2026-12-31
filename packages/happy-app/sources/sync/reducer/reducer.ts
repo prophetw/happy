@@ -133,6 +133,7 @@ type ReducerMessage = {
     generationMetrics?: GenerationMetrics;
     event: AgentEvent | null;
     tool: ToolCall | null;
+    inferredToolEnd?: boolean;
     meta?: MessageMeta;
     claudeUuid?: string;
     codexItemId?: string;
@@ -170,6 +171,9 @@ export type ReducerState = {
     messages: Map<string, ReducerMessage>;
     /** Tool updates/results received before their start, kept across history pages. */
     pendingToolEvents: Map<string, NormalizedMessage[]>;
+    runningToolMessageIds: Set<string>;
+    toolTurnEnds: Map<string, { createdAt: number; cancelled: boolean }>;
+    latestTurn?: { turn: string; seq?: number; createdAt: number };
     /**
      * Send outcomes whose message we have not matched yet. A receipt can
      * beat the server's echo of the message it names, and it can also name a
@@ -211,6 +215,8 @@ export function createReducer(): ReducerState {
         permissions: new Map(),
         messages: new Map(),
         pendingToolEvents: new Map(),
+        runningToolMessageIds: new Set(),
+        toolTurnEnds: new Map(),
         localIds: new Map(),
         messageIds: new Map(),
         sidechains: new Map(),
@@ -394,6 +400,21 @@ export function registerUserMessageServerIds(
     return settled;
 }
 
+function isLater(a: { seq?: number; createdAt: number }, b: { seq?: number; createdAt: number }) {
+    return a.seq !== undefined && b.seq !== undefined ? a.seq > b.seq : a.createdAt > b.createdAt;
+}
+
+function toolMessageId(state: ReducerState, call: string, turn?: string) {
+    const id = state.toolIdToMessageId.get(call);
+    if (!id || !turn) return id;
+    const indexedTurn = state.messages.get(id)?.turn;
+    if (!indexedTurn || indexedTurn === turn) return id;
+    // Only look beyond the index if the same call id occurs in multiple turns.
+    for (const row of state.messages.values()) {
+        if (row.turn === turn && row.tool?.callId === call) return row.id;
+    }
+}
+
 export function reducer(state: ReducerState, messages: NormalizedMessage[], agentState?: AgentState | null, options?: ReducerOptions): ReducerResult {
     if (ENABLE_LOGGING) {
         console.log(`[REDUCER] Called with ${messages.length} messages, agentState: ${agentState ? 'YES' : 'NO'}`);
@@ -487,12 +508,23 @@ export function reducer(state: ReducerState, messages: NormalizedMessage[], agen
         if (msg.role === 'event' && msg.content.type === 'ready') {
             // Mark as processed to prevent duplication but don't add to messages
             state.messageIds.set(msg.id, msg.id);
+            if (msg.turn && !msg.isSidechain) {
+                state.toolTurnEnds.set(msg.turn, { createdAt: msg.createdAt, cancelled: msg.content.status === 'cancelled' });
+            }
             hasReadyEvent = true;
             continue;
         }
 
-        // Session protocol turn-start markers are lifecycle-only and should stay invisible.
-        if (msg.role === 'event' && msg.content.type === 'message' && msg.content.message === 'Turn started') {
+        // A queued message or steering input does not start another turn.
+        // History can also begin after the explicit start marker.
+        const turnStart = msg.role === 'event' && msg.content.type === 'message' && msg.content.message === 'Turn started';
+        if (msg.turn && !msg.isSidechain && msg.turn !== state.latestTurn?.turn
+            && (turnStart || (msg.role === 'agent' && !state.toolTurnEnds.has(msg.turn)
+                && msg.content.some(c => c.type === 'tool-call' || c.type === 'text' || c.type === 'thinking')))
+            && (!state.latestTurn || isLater(msg, state.latestTurn))) {
+            state.latestTurn = { turn: msg.turn, seq: msg.seq, createdAt: msg.createdAt };
+        }
+        if (turnStart) {
             state.messageIds.set(msg.id, msg.id);
             continue;
         }
@@ -1015,8 +1047,7 @@ export function reducer(state: ReducerState, messages: NormalizedMessage[], agen
         if (msg.role === 'agent') {
             for (let c of msg.content) {
                 if (c.type === 'tool-call') {
-                    // Direct lookup by tool ID (since permission ID = tool ID now)
-                    const existingMessageId = state.toolIdToMessageId.get(c.id);
+                    const existingMessageId = toolMessageId(state, c.id, msg.turn);
 
                     if (existingMessageId) {
                         if (ENABLE_LOGGING) {
@@ -1030,6 +1061,7 @@ export function reducer(state: ReducerState, messages: NormalizedMessage[], agen
                             // tool-call-start that follows it is the first row with one.
                             if (msg.turn !== undefined) {
                                 message.turn = msg.turn;
+                                message.seq = msg.seq ?? message.seq;
                             }
                             message.tool.callId = c.id;
                             message.tool.input = mergeToolInputs(message.tool.input, c.input);
@@ -1052,7 +1084,7 @@ export function reducer(state: ReducerState, messages: NormalizedMessage[], agen
                             console.log(`[REDUCER] Creating new message for tool ${c.id}`);
                         }
                         // Check if there's a stored permission for this tool
-                        const permission = state.permissions.get(c.id);
+                        const permission = state.toolIdToMessageId.has(c.id) ? undefined : state.permissions.get(c.id);
 
                         let toolCall: ToolCall = {
                             callId: c.id,
@@ -1128,7 +1160,7 @@ export function reducer(state: ReducerState, messages: NormalizedMessage[], agen
         if (msg.role === 'agent') {
             for (let c of msg.content) {
                 if (c.type === 'tool-call-update') {
-                    const messageId = state.toolIdToMessageId.get(c.id);
+                    const messageId = toolMessageId(state, c.id, msg.turn);
                     const tool = messageId ? state.messages.get(messageId)?.tool : undefined;
                     if (!messageId || !tool) {
                         const pending = state.pendingToolEvents.get(c.id) ?? [];
@@ -1145,7 +1177,7 @@ export function reducer(state: ReducerState, messages: NormalizedMessage[], agen
                     changed.add(messageId);
                 } else if (c.type === 'tool-result') {
                     // Find the message containing this tool
-                    let messageId = state.toolIdToMessageId.get(c.tool_use_id);
+                    const messageId = toolMessageId(state, c.tool_use_id, msg.turn);
                     let message = messageId ? state.messages.get(messageId) : undefined;
                     if (!messageId || !message?.tool) {
                         const pending = state.pendingToolEvents.get(c.tool_use_id) ?? [];
@@ -1154,11 +1186,12 @@ export function reducer(state: ReducerState, messages: NormalizedMessage[], agen
                         continue;
                     }
 
-                    if (message.tool.state !== 'running') {
+                    if (message.tool.state !== 'running' && !message.inferredToolEnd) {
                         continue;
                     }
 
                     // Update tool state and result
+                    message.inferredToolEnd = msg.id.startsWith('unfinished-tool:');
                     message.tool.state = c.is_error ? 'error' : 'completed';
                     message.tool.result = c.content;
                     message.tool.completedAt = msg.createdAt;
@@ -1198,6 +1231,28 @@ export function reducer(state: ReducerState, messages: NormalizedMessage[], agen
                 }
             }
         }
+    }
+
+    // Apply real results first. A boundary can arrive before a start on an
+    // older history page, or before a delayed result for the same call.
+    for (const id of changed) {
+        const row = state.messages.get(id);
+        if (row?.turn && row.tool?.state === 'running') state.runningToolMessageIds.add(id);
+    }
+    for (const id of state.runningToolMessageIds) {
+        const row = state.messages.get(id);
+        if (row?.turn && row.tool?.state === 'running') {
+            const end = state.toolTurnEnds.get(row.turn);
+            const next = state.latestTurn;
+            const endedAt = end?.createdAt ?? (next && next.turn !== row.turn && isLater(next, row) ? next.createdAt : undefined);
+            if (endedAt === undefined) continue;
+            row.tool.state = 'error';
+            row.tool.completedAt = Math.max(row.tool.createdAt, endedAt);
+            row.tool.result = end?.cancelled ? 'Operation cancelled' : 'Turn ended without a tool result';
+            row.inferredToolEnd = true;
+            changed.add(id);
+        }
+        state.runningToolMessageIds.delete(id);
     }
 
     //

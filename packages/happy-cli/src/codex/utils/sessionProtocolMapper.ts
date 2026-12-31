@@ -13,6 +13,7 @@ import {
 import type { Thread, ThreadItem, ThreadTurn } from '../codexAppServerTypes';
 import { stripHappySystemBlocks } from '../codexPrompt';
 import { getCodexTurnOutcome } from '../codexTurnOutcome';
+import { unfinishedToolCall } from '../../sessionProtocol/unfinishedToolCall';
 import { speedSampleUsage, type CodexTokenSpeedTracker } from '@/utils/tokenSpeed';
 
 export type CodexTurnState = {
@@ -1199,6 +1200,13 @@ function mapCodexMcpMessageToSessionEnvelopesInner(message: Record<string, unkno
         recordCompletedTurn(completedTurnIds, state.currentTurnId);
         const nativeId = typeof message.thread_id === 'string' ? `${message.thread_id}:${state.currentTurnId}:end` : undefined;
         const lifecycleOpts = { turn: state.currentTurnId } satisfies CreateEnvelopeOptions;
+        const outcome = getCodexTurnOutcome(message);
+        // An interrupt can skip item/completed. Keep the bounded bindings so a
+        // late native result without a turn id still belongs to the old turn.
+        const unfinished: SessionEnvelope[] = [];
+        for (const [call, turn] of callTurnIds) {
+            if (turn === state.currentTurnId) unfinished.push(unfinishedToolCall(turn, call, outcome.status));
+        }
         collabReceiverThreadIdsByCall.clear();
         collabToolByCall.clear();
         return {
@@ -1206,9 +1214,10 @@ function mapCodexMcpMessageToSessionEnvelopesInner(message: Record<string, unkno
             ...baseState,
             envelopes: [
                 ...emitSubagentStops(lifecycleOpts, startedSubagents, activeSubagents),
+                ...unfinished,
                 createEnvelope('agent', {
                     t: 'turn-end',
-                    ...getCodexTurnOutcome(message),
+                    ...outcome,
                 }, { ...lifecycleOpts, ...(nativeId ? { id: nativeId } : {}) }),
             ],
         };

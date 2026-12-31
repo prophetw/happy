@@ -31,6 +31,7 @@ const usageDataSchema = z.object({
 
 export type UsageData = z.infer<typeof usageDataSchema>;
 
+const turnEndStatusSchema = z.enum(['completed', 'partial', 'failed', 'cancelled']);
 const agentEventSchema = z.discriminatedUnion('type', [z.object({
     type: z.literal('switch'),
     mode: z.enum(['local', 'remote'])
@@ -46,6 +47,7 @@ const agentEventSchema = z.discriminatedUnion('type', [z.object({
     endsAt: z.number(),
 }), z.object({
     type: z.literal('ready'),
+    status: turnEndStatusSchema.optional(),
 }), z.object({
     // A receipt for a message this device sent: the agent has taken it into
     // context. `ref` is the server message id the receipt names. Consumed by
@@ -135,7 +137,7 @@ const sessionStartEventSchema = z.object({
 
 const sessionTurnEndEventSchema = z.object({
     t: z.literal('turn-end'),
-    status: z.enum(['completed', 'partial', 'failed', 'cancelled']),
+    status: turnEndStatusSchema,
     errorCode: z.string().regex(/^[a-zA-Z][a-zA-Z0-9_]{0,79}$/).optional(),
 });
 
@@ -727,7 +729,11 @@ function normalizeSessionEnvelope(
     const contentUUID = envelope.id;
 
     if (envelope.ev.t === 'turn-start') {
-        return null;
+        if (isSidechain) return null;
+        return {
+            id: messageId, localId, createdAt: messageCreatedAt, role: 'event', isSidechain,
+            content: { type: 'message', message: 'Turn started' }, turn: envelope.turn, meta,
+        };
     }
 
     if (envelope.ev.t === 'start' || envelope.ev.t === 'stop') {
@@ -760,13 +766,14 @@ function normalizeSessionEnvelope(
     }
 
     if (envelope.ev.t === 'turn-end') {
+        if (isSidechain) return null;
         return {
             id: messageId,
             localId,
             createdAt: messageCreatedAt,
             role: 'event',
             isSidechain: false,
-            content: { type: 'ready' },
+            content: { type: 'ready', status: envelope.ev.status },
             meta,
             turn: envelope.turn,
         } satisfies NormalizedMessage;
