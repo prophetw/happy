@@ -177,6 +177,18 @@ def worker_gate(stack, socket_path=None):
     return request
 
 
+def is_missing_nonroot_lock(exc, env):
+    """Return True only when FileNotFoundError refers to a configured non-root lock."""
+    if not isinstance(exc, FileNotFoundError) or exc.filename is None:
+        return False
+    missing = str(exc.filename)
+    default_uid = env.get('uid', 1000)
+    return any(
+        str(item['path']) == missing and item.get('expectedUid', default_uid) != 0
+        for item in env.get('locks', ())
+    )
+
+
 def default_runtime_env(config_path=None):
     cfg = load_maintenance_config(config_path)
     if cfg is not None:
@@ -1097,11 +1109,16 @@ class ReleaseController:
             sock = self.env.get('socket')
             self.env['gate'] = worker_gate(stack, sock) if sock and sock != SOCKET else worker_gate(stack)
             locks = env_locks[1:]
-        allowed_create = {item['path'] for item in env_locks if item.get('create')}
+        allowed_create = {str(item['path']) for item in env_locks if item.get('create')}
+        euid = os.geteuid()
         for item in locks:
             lock_path = Path(item['path'])
             expected_uid = item.get('expectedUid', self.env.get('uid', 1000))
-            create = os.O_CREAT if str(lock_path) in allowed_create or str(lock_path) == '/run/user/1000/testloop-release-switch.lock' else 0
+            allow_create = (
+                (str(lock_path) in allowed_create or str(lock_path) == '/run/user/1000/testloop-release-switch.lock')
+                and not (euid == 0 and expected_uid != 0)
+            )
+            create = os.O_CREAT if allow_create else 0
             fd = os.open(lock_path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | create, 0o600)
             file_obj = stack.enter_context(os.fdopen(fd, 'rb'))
             info = os.fstat(file_obj.fileno())
@@ -1644,6 +1661,11 @@ def main(argv=None):
             except BlockingIOError:
                 print(json.dumps(dict(retained='RELEASE_LOCK_BUSY', deletedBytes=0)))
                 return 0
+            except FileNotFoundError as exc:
+                if not (args.recovery_apply and is_missing_nonroot_lock(exc, env)):
+                    raise
+                print(json.dumps(dict(retained='USER_RUNTIME_LOCK_MISSING', deletedBytes=0)))
+                return 0
             def live():
                 unit = m.unit()
                 pid = int(unit['MainPID'])
@@ -1660,7 +1682,13 @@ def main(argv=None):
                 require(entry == entries[0] and cli == entry.parents[3] / CLI
                         and entry.parents[3] == Path('/proc', str(pid), 'cwd').resolve().parents[1], 'WORKER_CHANGED')
                 return pid, proc['startTicks'], {entry.parents[3]}
-            identity = live()
+            try:
+                identity = live()
+            except RuntimeError as exc:
+                if not args.recovery_apply or str(exc) != 'WORKER_NOT_STABLE':
+                    raise
+                print(json.dumps(dict(retained=str(exc), deletedBytes=0)))
+                return 0
             try:
                 result = (rotate_recovery_points(maintenance, args.keep, live) if args.recovery_apply
                           else review_recovery_points(maintenance, args.keep, identity[2]))

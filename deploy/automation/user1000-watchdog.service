@@ -1,0 +1,23 @@
+# Watchdog service for WSL2 user@1000.service (dev user manager).
+# Target install path: /etc/systemd/system/user1000-watchdog.service (mode 0644, root:root)
+# Verify after install:
+#   systemd-analyze verify /etc/systemd/system/user1000-watchdog.service /etc/systemd/system/user1000-watchdog.timer
+#   systemctl start user1000-watchdog.service && journalctl -u user1000-watchdog.service -n 20 --no-pager
+
+[Unit]
+Description=Watchdog for WSL2 user@1000.service (dev user manager)
+After=systemd-user-sessions.service systemd-logind.service
+ConditionPathExists=/var/lib/systemd/linger/dev
+
+[Service]
+Type=oneshot
+User=root
+TimeoutStartSec=60s
+ExecStart=/bin/sh -eu -c '\
+  state=$(/usr/bin/systemctl show -p ActiveState --value user@1000.service); \
+  case "$state" in activating|deactivating) exit 0 ;; esac; \
+  if [ "$state" = "active" ] && [ -S /run/user/1000/bus ]; then exit 0; fi; \
+  /usr/bin/systemctl reset-failed user@1000.service || true; \
+  /usr/bin/systemctl start user@1000.service; \
+  linger=$(/usr/bin/loginctl show-user dev -p Linger --value 2>/dev/null || true); \
+  if [ "$linger" != "yes" ]; then /usr/bin/loginctl enable-linger dev; fi'

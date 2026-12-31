@@ -254,29 +254,29 @@ def rotate(base, apply, guard):
     return summary
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser()
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument('--before', choices=('code', *KINDS))
     group.add_argument('--plan', action='store_true')
     group.add_argument('--apply', action='store_true')
     parser.add_argument('--id', default='')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     check(os.geteuid() == 0 and here == TOOLS, 'INSTALL_REQUIRED')
     os.umask(0o077)
     trusted(BASE, True)
     if args.before == 'code':
         print(capture(BASE, args.before, args.id))
-        return
+        return 0
     if (BASE / '.stack-rotation').exists():
         trusted(BASE / '.stack-rotation', True)
     worker = runpy.run_path(str(TOOLS / 'worker-release.py'))
     env = worker['default_runtime_env']()
     with ExitStack() as stack:
         locks = [Path(item['path']) for item in env['locks']]
-        initial = [history['identity'](x.lstat()) for x in locks]
         try:
             worker['ReleaseController'](BASE, env=env)._acquire_locks(stack, {})
+            initial = [history['identity'](x.lstat()) for x in locks]
             for folder in (BASE / '.stack-rotation').glob('*'):
                 trusted(folder, True)
                 if (folder / 'capture.json').exists() and not (folder / 'retired.json').exists():
@@ -290,8 +290,13 @@ def main():
         except BlockingIOError:
             if args.before:
                 raise
-            print('STACK_RELEASE_LOCK_BUSY')
-            return
+            print(json.dumps(dict(retained='STACK_RELEASE_LOCK_BUSY', deletedBytes=0)) if args.apply else 'STACK_RELEASE_LOCK_BUSY')
+            return 0
+        except FileNotFoundError as exc:
+            if not (args.apply and worker['is_missing_nonroot_lock'](exc, env)):
+                raise
+            print(json.dumps(dict(retained='USER_RUNTIME_LOCK_MISSING', deletedBytes=0)))
+            return 0
 
         def guard(names):
             host_state('active')
@@ -301,8 +306,16 @@ def main():
         if args.before:
             print(capture(BASE, args.before, args.id))
         else:
-            print('STACK_ROTATION', json.dumps(rotate(BASE, args.apply, guard)))
+            try:
+                summary = rotate(BASE, args.apply, guard)
+            except (RuntimeError, ValueError) as exc:
+                if not args.apply or str(exc) != 'WORKER_NOT_STABLE':
+                    raise
+                print(json.dumps(dict(retained=str(exc), deletedBytes=0)))
+                return 0
+            print('STACK_ROTATION', json.dumps(summary))
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

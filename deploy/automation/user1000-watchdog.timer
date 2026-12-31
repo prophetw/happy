@@ -1,0 +1,19 @@
+# Periodic watchdog timer for WSL2 user@1000.service (dev user manager).
+# Target install path: /etc/systemd/system/user1000-watchdog.timer (mode 0644, root:root)
+# Enable & verify after install:
+#   systemctl daemon-reload
+#   systemctl enable --now user1000-watchdog.timer
+#   systemctl list-timers --all user1000-watchdog.timer
+
+[Unit]
+Description=Periodic watchdog timer for WSL2 user@1000.service
+ConditionPathExists=/var/lib/systemd/linger/dev
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=2min
+AccuracySec=5s
+Unit=user1000-watchdog.service
+
+[Install]
+WantedBy=timers.target

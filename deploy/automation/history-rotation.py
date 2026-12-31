@@ -227,12 +227,12 @@ def rotate(root, audit, guard):
     return released
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser()
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument('--preview', nargs='+')
     group.add_argument('--apply', action='store_true')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     check(os.geteuid() == 0 and Path(__file__) == TOOLS / 'history-rotation.py', 'INSTALL_REQUIRED')
     trusted(BASE, True)
     os.umask(0o077)
@@ -240,12 +240,17 @@ def main():
     env = worker['default_runtime_env']()
     with ExitStack() as stack:
         locks = [Path(x['path']) for x in env['locks']]
-        initial = [identity(x.lstat()) for x in locks]
         try:
             worker['ReleaseController'](BASE, env=env)._acquire_locks(stack, {})
+            initial = [identity(x.lstat()) for x in locks]
         except BlockingIOError:
-            print('RELEASE_LOCK_BUSY')
-            return
+            print(json.dumps(dict(retained='RELEASE_LOCK_BUSY', deletedBytes=0)) if args.apply else 'RELEASE_LOCK_BUSY')
+            return 0
+        except FileNotFoundError as exc:
+            if not (args.apply and worker['is_missing_nonroot_lock'](exc, env)):
+                raise
+            print(json.dumps(dict(retained='USER_RUNTIME_LOCK_MISSING', deletedBytes=0)))
+            return 0
 
         def guard(names):
             live_check(BASE, names)
@@ -256,9 +261,16 @@ def main():
             print(json.dumps(plan(BASE, args.preview), sort_keys=True))
         else:
             audit = BASE / '.history-rotation'
-            released = rotate(BASE, audit, guard) if audit.exists() else 0
+            try:
+                released = rotate(BASE, audit, guard) if audit.exists() else 0
+            except (RuntimeError, ValueError) as exc:
+                if str(exc) != 'WORKER_NOT_STABLE':
+                    raise
+                print(json.dumps(dict(retained=str(exc), deletedBytes=0)))
+                return 0
             print('HISTORY_RELEASED_BYTES', released)
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

@@ -1,9 +1,12 @@
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
 import runpy
 import tempfile
 import unittest
+from unittest.mock import patch
 
 m = runpy.run_path(str(Path(__file__).with_name('stack-snapshots.py')))
 
@@ -99,6 +102,77 @@ class Rotation(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'UNVERIFIED'):
             self.rotate()
         self.assertTrue(first.exists())
+
+    def test_apply_skips_missing_nonroot_lock_and_worker_not_stable(self):
+        root_lock = self.base / '.worker-release.lock'
+        root_lock.write_text('')
+        missing_user_lock = self.base / 'testloop-release-switch.lock'
+        env = {
+            'uid': 1000,
+            'locks': [
+                {'path': str(root_lock), 'expectedUid': 0},
+                {'path': str(missing_user_lock), 'expectedUid': 1000, 'create': True},
+            ],
+        }
+        worker_mod = runpy.run_path(str(Path(__file__).with_name('worker-release.py')))
+        worker_mod['default_runtime_env'] = lambda: env
+        real_open = os.open
+        real_fstat = os.fstat
+        real_lstat = Path.lstat
+        seen_open = []
+
+        def spy_open(path, flags, mode=0o777):
+            seen_open.append((str(path), flags))
+            return real_open(path, flags, mode)
+
+        def fake_fstat(fd):
+            st = list(real_fstat(fd))
+            path = os.readlink(f'/proc/self/fd/{fd}')
+            st[4] = 0 if path == str(root_lock) else 1000
+            return os.stat_result(st)
+
+        def fake_lstat(p):
+            st = real_lstat(p)
+            return type('Stat', (), {k: (0 if k == 'st_uid' else getattr(st, k))
+                                     for k in ('st_mode', 'st_ino', 'st_dev', 'st_nlink', 'st_uid',
+                                               'st_gid', 'st_size', 'st_ctime_ns', 'st_blocks')})()
+
+        buf = io.StringIO()
+        g = m['main'].__globals__
+        with patch.dict(g, {'BASE': self.base, 'TOOLS': Path(__file__).resolve().parent, 'here': Path(__file__).resolve().parent}), \
+             patch.object(os, 'geteuid', return_value=0), \
+             patch.object(os, 'open', side_effect=spy_open), \
+             patch.object(os, 'fstat', side_effect=fake_fstat), \
+             patch.object(Path, 'lstat', fake_lstat), \
+             patch.object(runpy, 'run_path', return_value=worker_mod), \
+             contextlib.redirect_stdout(buf):
+            rc = m['main'](['--apply'])
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(buf.getvalue()), {'retained': 'USER_RUNTIME_LOCK_MISSING', 'deletedBytes': 0})
+            self.assertFalse(missing_user_lock.exists())
+            user_calls = [flags for path, flags in seen_open if path == str(missing_user_lock)]
+            self.assertEqual(len(user_calls), 1)
+            self.assertEqual(user_calls[0] & os.O_CREAT, 0)
+
+            # --plan and --before still fail closed on missing non-root lock.
+            with self.assertRaises(FileNotFoundError):
+                m['main'](['--plan'])
+            with self.assertRaises(FileNotFoundError):
+                m['main'](['--before', 'database-migration', '--id', 'mig-1'])
+
+            # WORKER_NOT_STABLE under --apply exits 0 with JSON.
+            missing_user_lock.write_text('')
+            buf2 = io.StringIO()
+            with patch.dict(g, {'rotate': lambda *a, **k: (_ for _ in ()).throw(RuntimeError('WORKER_NOT_STABLE'))}), \
+                 contextlib.redirect_stdout(buf2):
+                rc2 = m['main'](['--apply'])
+            self.assertEqual(rc2, 0)
+            self.assertEqual(json.loads(buf2.getvalue()), {'retained': 'WORKER_NOT_STABLE', 'deletedBytes': 0})
+
+            # Missing root lock fails closed even under --apply.
+            root_lock.unlink()
+            with self.assertRaises(FileNotFoundError):
+                m['main'](['--apply'])
 
 
 if __name__ == '__main__':

@@ -1,13 +1,18 @@
 #!/usr/bin/python3
 import base64
+import configparser
+import contextlib
 import fcntl
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -1138,6 +1143,319 @@ class WorkerReleaseHardeningTest(unittest.TestCase):
                 )
             self.assertEqual(res['verdict'], 'blocked')
             self.assertIn('TARGET_REPLAY_INCOMPATIBLE:stage-b', res['issues'])
+
+    def test_root_acquire_locks_never_passes_o_creat_for_nonroot_locks(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            root_lock = root / 'root.lock'
+            root_lock.write_text('')
+            user_lock = root / 'testloop-release-switch.lock'
+            env = {
+                'uid': 1000,
+                'locks': [
+                    {'path': str(root_lock), 'expectedUid': 0},
+                    {'path': str(user_lock), 'expectedUid': 1000, 'create': True},
+                ],
+            }
+            ctl = wr.ReleaseController(root, env=env)
+            real_open = os.open
+            real_fstat = os.fstat
+            seen_flags = []
+
+            def spy_open(path, flags, mode=0o777):
+                seen_flags.append((str(path), flags))
+                return real_open(path, flags, mode)
+
+            def fake_fstat(fd):
+                st = list(real_fstat(fd))
+                st[4] = 0
+                return os.stat_result(st)
+
+            with patch.object(wr.os, 'geteuid', return_value=0), \
+                 patch.object(wr.os, 'open', side_effect=spy_open), \
+                 patch.object(wr.os, 'fstat', side_effect=fake_fstat):
+                with wr.ExitStack() as stack, self.assertRaises(FileNotFoundError) as ctx:
+                    ctl._acquire_locks(stack, {})
+            self.assertEqual(str(ctx.exception.filename), str(user_lock))
+            self.assertFalse(user_lock.exists(), 'root must never create non-root lock')
+            user_calls = [flags for path, flags in seen_flags if path == str(user_lock)]
+            self.assertEqual(len(user_calls), 1)
+            self.assertEqual(user_calls[0] & os.O_CREAT, 0)
+
+            # Non-root owner still passes O_CREAT for its own create=True runtime lock.
+            seen_flags.clear()
+            env_user = {
+                'uid': os.geteuid(),
+                'locks': [{'path': str(user_lock), 'expectedUid': os.geteuid(), 'create': True}],
+            }
+            ctl_user = wr.ReleaseController(root, env=env_user)
+            with patch.object(wr.os, 'open', side_effect=spy_open):
+                with wr.ExitStack() as stack:
+                    ctl_user._acquire_locks(stack, {})
+            self.assertTrue(user_lock.is_file())
+            self.assertNotEqual(seen_flags[-1][1] & os.O_CREAT, 0)
+
+    def test_recovery_apply_skips_missing_nonroot_lock_and_unstable_worker_with_zero(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            root_lock = root / '.worker-release.lock'
+            root_lock.write_text('')
+            missing_user_lock = root / 'testloop-release-switch.lock'
+            worker_lock = root / 'daemon.state.json.lock'
+            worker_lock.write_text('4242')
+            env = {
+                'uid': 1000,
+                'globalCli': root / 'happy',
+                'locks': [
+                    {'path': str(root_lock), 'expectedUid': 0},
+                    {'path': str(missing_user_lock), 'expectedUid': 1000, 'create': True},
+                ],
+            }
+            real_fstat = os.fstat
+
+            def root_owned_fstat(fd):
+                st = list(real_fstat(fd))
+                st[4] = 0
+                return os.stat_result(st)
+
+            # 1. Missing non-root lock -> --recovery-apply exits 0 with JSON and does not create lock.
+            buf = io.StringIO()
+            with patch.object(wr.os, 'geteuid', return_value=0), \
+                 patch.object(wr, 'default_runtime_env', return_value=env), \
+                 patch.object(wr.os, 'fstat', side_effect=root_owned_fstat), \
+                 contextlib.redirect_stdout(buf):
+                rc = wr.main(['--recovery-apply', '--keep', '2'])
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(buf.getvalue()), {'retained': 'USER_RUNTIME_LOCK_MISSING', 'deletedBytes': 0})
+            self.assertFalse(missing_user_lock.exists())
+
+            # 2. --recovery-plan still fails closed on missing non-root lock.
+            with patch.object(wr.os, 'geteuid', return_value=0), \
+                 patch.object(wr, 'default_runtime_env', return_value=env), \
+                 patch.object(wr.os, 'fstat', side_effect=root_owned_fstat):
+                with self.assertRaises(FileNotFoundError):
+                    wr.main(['--recovery-plan', '--keep', '2'])
+
+            # 3. Missing root lock (expectedUid=0) fails closed even under --recovery-apply.
+            root_lock.unlink()
+            with patch.object(wr.os, 'geteuid', return_value=0), \
+                 patch.object(wr, 'default_runtime_env', return_value=env):
+                with self.assertRaises(FileNotFoundError):
+                    wr.main(['--recovery-apply', '--keep', '2'])
+
+            # 4. WORKER_NOT_STABLE (< 300s uptime) -> --recovery-apply exits 0 with JSON; --recovery-plan raises.
+            root_lock.write_text('')
+            missing_user_lock.write_text('')
+            clk = os.sysconf('SC_CLK_TCK')
+            fake_uptime = Path(td) / 'uptime'
+            fake_uptime.write_text('500.00 100.00\n')
+            orig_read_text = Path.read_text
+
+            def read_text_with_uptime(p, *a, **kw):
+                if str(p) == '/proc/uptime':
+                    return fake_uptime.read_text(*a, **kw)
+                return orig_read_text(p, *a, **kw)
+
+            def by_path_fstat(fd):
+                st = list(real_fstat(fd))
+                path = os.readlink(f'/proc/self/fd/{fd}')
+                st[4] = 0 if path == str(root_lock) else 1000
+                return os.stat_result(st)
+
+            buf = io.StringIO()
+            with patch.object(wr.os, 'geteuid', return_value=0), \
+                 patch.object(wr, 'default_runtime_env', return_value=env), \
+                 patch.object(wr.os, 'fstat', side_effect=by_path_fstat), \
+                 patch.object(sw, 'LOCK', worker_lock), \
+                 patch.object(sw, 'unit', return_value={'ActiveState': 'active', 'MainPID': '4242'}), \
+                 patch.object(sw, 'process', return_value={'pid': 4242, 'uid': 1000, 'startTicks': str(480 * clk), 'args': []}), \
+                 patch.object(Path, 'read_text', read_text_with_uptime), \
+                 contextlib.redirect_stdout(buf):
+                rc = wr.main(['--recovery-apply', '--keep', '2'])
+                with self.assertRaisesRegex(RuntimeError, 'WORKER_NOT_STABLE'):
+                    wr.main(['--recovery-plan', '--keep', '2'])
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(buf.getvalue()), {'retained': 'WORKER_NOT_STABLE', 'deletedBytes': 0})
+
+    def test_recovery_timer_and_wsl_user_templates_syntax_and_behavior(self):
+        def parse_unit(path: Path):
+            # Join systemd line continuations before INI parsing.
+            raw = path.read_text().replace('\\\n', ' ')
+            cp = configparser.ConfigParser(interpolation=None, strict=False)
+            cp.optionxform = str
+            cp.read_string(raw)
+            return cp, raw
+
+        # 1. happy-worker-recovery.timer: OnActiveSec=6min (avoids 300s stability window).
+        rec_timer, _ = parse_unit(AUTOMATION_DIR / 'happy-worker-recovery.timer')
+        self.assertEqual(rec_timer.get('Timer', 'OnActiveSec'), '6min')
+        self.assertEqual(rec_timer.get('Timer', 'OnCalendar'), '*-*-* *:07,37:00')
+
+        # 2. user-1000-wsl-recovery.conf drop-in fields & forbidden ExecStartPre check.
+        dropin_path = AUTOMATION_DIR / 'user-1000-wsl-recovery.conf'
+        dropin, dropin_raw = parse_unit(dropin_path)
+        self.assertEqual(dropin.get('Unit', 'StartLimitIntervalSec'), '120s')
+        self.assertEqual(dropin.get('Unit', 'StartLimitBurst'), '5')
+        self.assertEqual(dropin.get('Service', 'Restart'), 'on-failure')
+        self.assertEqual(dropin.get('Service', 'RestartSec'), '3s')
+        self.assertEqual(dropin.get('Service', 'TimeoutStopSec'), '30s')
+        self.assertFalse(dropin.has_option('Service', 'ExecStartPre'))
+        for line in dropin_raw.splitlines():
+            stripped = line.strip()
+            if stripped and not stripped.startswith('#'):
+                self.assertFalse(stripped.startswith('ExecStartPre'), line)
+
+        # 3. user1000-watchdog.timer & user1000-watchdog.service fields.
+        wd_timer, _ = parse_unit(AUTOMATION_DIR / 'user1000-watchdog.timer')
+        self.assertEqual(wd_timer.get('Unit', 'ConditionPathExists'), '/var/lib/systemd/linger/dev')
+        self.assertEqual(wd_timer.get('Timer', 'OnBootSec'), '45s')
+        self.assertEqual(wd_timer.get('Timer', 'OnUnitActiveSec'), '2min')
+        self.assertEqual(wd_timer.get('Timer', 'AccuracySec'), '5s')
+        self.assertEqual(wd_timer.get('Install', 'WantedBy'), 'timers.target')
+
+        wd_svc, _ = parse_unit(AUTOMATION_DIR / 'user1000-watchdog.service')
+        self.assertEqual(wd_svc.get('Unit', 'ConditionPathExists'), '/var/lib/systemd/linger/dev')
+        self.assertEqual(wd_svc.get('Service', 'Type'), 'oneshot')
+        exec_cmd = shlex.split(wd_svc.get('Service', 'ExecStart'))
+        self.assertEqual(exec_cmd[:3], ['/bin/sh', '-eu', '-c'])
+        script_body = exec_cmd[3]
+
+        # 4. Execute the exact watchdog script logic with fake systemctl/loginctl shims.
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fake_systemctl = tmp / 'systemctl'
+            fake_loginctl = tmp / 'loginctl'
+            log_file = tmp / 'calls.log'
+            bus_path = tmp / 'bus'
+
+            fake_systemctl.write_text(f"""#!/bin/sh
+echo "systemctl $*" >> "{log_file}"
+if [ "$1" = "show" ]; then
+  printf '%s\\n' "$FAKE_STATE"
+  exit 0
+fi
+exit 0
+""")
+            fake_loginctl.write_text(f"""#!/bin/sh
+echo "loginctl $*" >> "{log_file}"
+if [ "$1" = "show-user" ]; then
+  if [ "$FAKE_LINGER" = "ERR" ]; then
+    exit 1
+  fi
+  printf '%s\\n' "$FAKE_LINGER"
+  exit 0
+fi
+exit 0
+""")
+            fake_systemctl.chmod(0o755)
+            fake_loginctl.chmod(0o755)
+
+            rewritten = (
+                script_body
+                .replace('/usr/bin/systemctl', str(fake_systemctl))
+                .replace('/usr/bin/loginctl', str(fake_loginctl))
+                .replace('/run/user/1000/bus', str(bus_path))
+            )
+
+            def run_watchdog(state, has_bus, linger):
+                if log_file.exists():
+                    log_file.unlink()
+                if bus_path.exists():
+                    bus_path.unlink()
+                sock = None
+                if has_bus:
+                    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    sock.bind(str(bus_path))
+                try:
+                    res = subprocess.run(
+                        ['/bin/sh', '-eu', '-c', rewritten],
+                        env={**os.environ, 'FAKE_STATE': state, 'FAKE_LINGER': linger},
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    return log_file.read_text().splitlines() if log_file.exists() else []
+                finally:
+                    if sock is not None:
+                        sock.close()
+                    if bus_path.exists():
+                        bus_path.unlink()
+
+            # Transitional states must never trigger recovery.
+            for state in ('activating', 'deactivating'):
+                calls = run_watchdog(state, False, 'ERR')
+                self.assertEqual(calls, ['systemctl show -p ActiveState --value user@1000.service'])
+
+            # Healthy active + socket present must do nothing.
+            self.assertEqual(
+                run_watchdog('active', True, 'ERR'),
+                ['systemctl show -p ActiveState --value user@1000.service'],
+            )
+
+            # Failed + linger already yes -> reset-failed + start, no redundant enable-linger.
+            self.assertEqual(
+                run_watchdog('failed', False, 'yes'),
+                [
+                    'systemctl show -p ActiveState --value user@1000.service',
+                    'systemctl reset-failed user@1000.service',
+                    'systemctl start user@1000.service',
+                    'loginctl show-user dev -p Linger --value',
+                ],
+            )
+
+            # Inactive + loginctl error (WSL2 quirk) -> reset-failed + start + enable-linger dev.
+            self.assertEqual(
+                run_watchdog('inactive', False, 'ERR'),
+                [
+                    'systemctl show -p ActiveState --value user@1000.service',
+                    'systemctl reset-failed user@1000.service',
+                    'systemctl start user@1000.service',
+                    'loginctl show-user dev -p Linger --value',
+                    'loginctl enable-linger dev',
+                ],
+            )
+
+            # Active but /run/user/1000/bus missing + linger=no -> reset-failed + start + enable-linger dev.
+            self.assertEqual(
+                run_watchdog('active', False, 'no'),
+                [
+                    'systemctl show -p ActiveState --value user@1000.service',
+                    'systemctl reset-failed user@1000.service',
+                    'systemctl start user@1000.service',
+                    'loginctl show-user dev -p Linger --value',
+                    'loginctl enable-linger dev',
+                ],
+            )
+
+        # 5. Real systemd-analyze verify on all templates when available.
+        if shutil.which('systemd-analyze'):
+            with tempfile.TemporaryDirectory() as td:
+                p = Path(td)
+                shutil.copy2(AUTOMATION_DIR / 'user1000-watchdog.service', p / 'user1000-watchdog.service')
+                shutil.copy2(AUTOMATION_DIR / 'user1000-watchdog.timer', p / 'user1000-watchdog.timer')
+                shutil.copy2(AUTOMATION_DIR / 'happy-worker-recovery.service', p / 'happy-worker-recovery.service')
+                shutil.copy2(AUTOMATION_DIR / 'happy-worker-recovery.timer', p / 'happy-worker-recovery.timer')
+                user_tmpl = p / 'user@.service'
+                user_tmpl.write_text('[Unit]\nDescription=User Manager %i\n[Service]\nType=notify\nExecStart=/bin/true\n')
+                dd = p / 'user@1000.service.d'
+                dd.mkdir()
+                shutil.copy2(dropin_path, dd / '10-wsl-recovery.conf')
+                verify_env = dict(os.environ, SYSTEMD_UNIT_PATH=f'{p}:/lib/systemd/system')
+                res = subprocess.run(
+                    [
+                        'systemd-analyze', 'verify',
+                        str(p / 'user1000-watchdog.service'),
+                        str(p / 'user1000-watchdog.timer'),
+                        str(p / 'happy-worker-recovery.timer'),
+                        'user@1000.service',
+                    ],
+                    env=verify_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
 
 
 if __name__ == '__main__':
