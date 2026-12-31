@@ -421,10 +421,58 @@ export async function readDotWorkDiscardTarget(sessionId:string,requestId:string
     return parsed.data;
 }
 
+const dispatchSection = z.object({
+    kind: z.enum([
+        'delegation', 'preference', 'criteria', 'worker_instructions_header',
+        'worker_instruction_account', 'worker_instruction_dot', 'note_reference', 'unclassified',
+    ]),
+    start: z.number().int().nonnegative(),
+    end: z.number().int().nonnegative(),
+    chars: z.number().int().nonnegative(),
+    version: z.number().int().nonnegative().optional(),
+    revision: z.number().int().nonnegative().optional(),
+    extraNoteIds: z.array(z.string().uuid()).optional(),
+});
+export type DispatchSection = z.infer<typeof dispatchSection>;
+
+const dispatchOrigin = z.discriminatedUnion('source', [
+    z.object({ source: z.literal('panel') }),
+    z.object({ source: z.literal('continuation'), epoch: z.number().int().nonnegative() }),
+    z.object({ source: z.literal('cleared'), epoch: z.number().int().nonnegative(), inputSeq: z.number().int().positive() }),
+    z.object({
+        source: z.enum(['user', 'authorization', 'recovery']),
+        epoch: z.number().int().nonnegative(),
+        inputSeq: z.number().int().positive(),
+        inputId: z.string().regex(/^[A-Za-z0-9_-]{1,256}$/),
+    }),
+]);
+export type DispatchOrigin = z.infer<typeof dispatchOrigin>;
+
+const dispatchRoundSummary = z.object({
+    id: z.string().uuid(),
+    kind: z.enum(['initial', 'supplement', 'continue']),
+    index: z.number().int().nonnegative(),
+    at: z.string(),
+    state: z.string(),
+});
+export type DispatchRoundSummary = z.infer<typeof dispatchRoundSummary>;
+
 const dispatchRound = z.object({
     id: z.string().uuid(), kind: z.enum(['initial', 'supplement', 'continue']), primary: z.boolean(),
     at: z.string(), state: z.string(), total: z.number().int().nonnegative(), instructionChars: z.number().optional(),
     preview: z.string().max(120), preference: z.boolean(), criteriaRevision: z.number().optional(),
+    sections: z.array(dispatchSection).optional(),
+    redactedNoteRefs: z.number().int().positive().optional(),
+    origin: dispatchOrigin.optional(),
+    rounds: z.array(dispatchRoundSummary).optional(),
+    deliveryMode: z.string().max(40).optional(),
+    deliveryReason: z.string().max(120).optional(),
+    errorCode: z.string().max(120).optional(),
+    requestedPermission: z.string().max(64).optional(),
+    confirmedPermission: z.string().max(64).optional(),
+    requestedSpeed: z.string().max(32).optional(),
+    confirmedSpeed: z.string().max(32).optional(),
+    fixedLaunch: z.boolean().optional(),
     model: z.string().optional(), speed: z.string().optional(),
     index: z.number().int().nonnegative(), count: z.number().int().positive(),
     previous: z.string().uuid().optional(), next: z.string().uuid().optional(),

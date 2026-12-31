@@ -582,18 +582,19 @@ export function DotSessionContent({ session, metadata, active, children, search,
             navigate(sessionId, { dotExecution: true, ...context });
         }); } catch { if (operation.isCurrent()) setError('当前账号或服务器无法打开这条执行会话，请在 Dot 对话中核对执行端。'); }
     };
+    const workSheetScroll = React.useRef<ScrollView | null>(null);
     const sheet = (title: string, onClose: () => void, content: React.ReactNode, taskModal?: {
-        visible: boolean; onDismiss: () => void; footer?: React.ReactNode;
+        visible: boolean; onDismiss: () => void; footer?: React.ReactNode; wide?: boolean; scrollRef?: React.RefObject<ScrollView | null>;
     }, menu = false) => {
         const Frame = taskModal ? SafeAreaView : View;
-        const size = { maxHeight: '90%', width: '100%', maxWidth: 620, borderRadius: 18, backgroundColor: colors.surface } as const;
+        const size = { maxHeight: '90%', width: '100%', maxWidth: taskModal?.wide ? 720 : 620, borderRadius: 18, backgroundColor: colors.surface } as const;
         const body = <Frame style={{ flex: 1, backgroundColor: '#00000066', padding: 18, justifyContent: 'center', alignItems: 'center' }}>
             {taskModal ? <View accessibilityViewIsModal style={size}>
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, padding: 16, paddingBottom: 12 }}>
                     <Text style={[muted, { flex: 1 }]}>工作详情</Text>
                     {action('关闭', onClose)}
                 </View>
-                <ScrollView contentInsetAdjustmentBehavior="never" keyboardShouldPersistTaps="handled"
+                <ScrollView ref={taskModal.scrollRef} contentInsetAdjustmentBehavior="never" keyboardShouldPersistTaps="handled"
                     style={{ flexGrow: 0, flexShrink: 1 }} contentContainerStyle={{
                         paddingHorizontal: narrowIos ? 18 : 24, paddingBottom: narrowIos ? 12 : 24, gap: narrowIos ? 12 : 18,
                     }}>
@@ -629,6 +630,29 @@ export function DotSessionContent({ session, metadata, active, children, search,
     }, [memoryBinding, active, ownedDot?.conversationEpoch]);
     React.useEffect(() => { if (taskId) setVisit(undefined); }, [taskId]);
 
+    const locateDotOrigin = React.useCallback(async (input: { kind: 'user' | 'authorization' | 'recovery'; epoch: number; inputSeq: number; inputId: string }) => {
+        if (!active || !data.ready || !memoryIsCurrent()) return '当前会话暂不可用，请重试。';
+        if (input.epoch !== (ownedDot?.conversationEpoch ?? 0)) return '原 Dot 对话已清空，无法定位原对话消息。';
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 15000);
+        try {
+            const found = await sync.locateDispatchMessage(session.id, input.inputId, input.inputSeq, controller.signal, () => {});
+            if (!memoryIsCurrent() || selectedWorkId.current !== taskId) return '';
+            if (!found) return '未找到本次派发的用户消息，原消息可能已删除或关联已失效。';
+            returnOffset.current = panelTab === 'work' ? workOffset.current : 0;
+            setLookup(undefined);
+            setVisit({ input, messages: found.messages, phase: 'locating' });
+            closeWorkTask();
+            search?.close();
+            returnToDot?.();
+            setTab('chat');
+            return '';
+        } catch {
+            return '暂时无法读取原对话消息，请检查网络后重试。';
+        } finally {
+            clearTimeout(timer);
+        }
+    }, [active, data.ready, ownedDot?.conversationEpoch, session.id, taskId, panelTab]);
     const target = React.useMemo(() => {
         if (!visit || !active || !own || visit.input.epoch !== (ownedDot?.conversationEpoch ?? 0)) return null;
         return { sessionId: session.id, input: visit.input, messages: visit.messages, latest: () => setVisit(undefined),
@@ -1652,9 +1676,13 @@ export function DotSessionContent({ session, metadata, active, children, search,
         {workMenu || workSheetRow && (selectedTask ? active || taskRouteAfterDismiss : active) && sheet(workLabel(selectedTask?.title ?? workSheetRow.title) || '工作项', () => { closeWorkTask(); setTaskRouteAfterDismiss(null); }, selectedTask && showingDispatch ?
             <DotDispatchDetail key={selectedTask.id} workspace={metadata.workspaceSessionId}
                 binding={{ workspaceId: metadata.workspaceId, dotId: metadata.dotId, dotSessionId: session.id, taskId: selectedTask.id }}
+                task={selectedTask}
+                machineLabel={taskMachineID ? `${formatMachineLabel(taskMachineID, taskMachine?.metadata)}${isTaskController ? ' [主控机]' : ''}` : undefined}
+                directory={taskExecutionDirectory}
                 execution={selectedTask.executionSessionId} selection={selectionText ?? dispatchReceiptText(selectedTask)}
                 instructions={instructionsPanel} body={body} muted={muted} heading={heading} surface={colors.surfaceHigh}
                 current={() => !!memoryIsCurrent() && selectedWorkId.current === selectedTask.id}
+                onLocateOrigin={locateDotOrigin} scrollRef={workSheetScroll}
                 action={action} back={() => setDispatch(undefined)} /> : selectedTask ? <>
             <Text accessibilityLiveRegion="polite" style={body}>{selectedTask.workspaceCreation && !selectedTask.review ? '执行结果 · ' : ''}{selectedTask.inbox?.message ? '聊天摘录' : selectedTask.inbox ? '已回报' : cancelInFlight(selectedTask) ? '取消中' : testloopWorkStatus(selectedTask)}</Text>
             {staleWorkNotice}
@@ -1811,7 +1839,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
         </> : <>
             <Text accessibilityLiveRegion="polite" style={muted}>{data.refreshing ? '正在读取工作详情…' : workError || (searchTask ? '工作详情暂不可用，请重新读取。' : '正在读取工作详情…')}</Text>
             {(workError || searchTask && !data.refreshing) && action('重试读取详情', () => void data.selectWorkTask(workSheetRow.id), data.refreshing)}
-        </>, selectedTask ? { visible: active && !taskRouteAfterDismiss, footer: narrowIos && !showingDispatch && <>{selectedWorkActions}{selectedWorkFeedback}</>, onDismiss: () => {
+        </>, selectedTask ? { visible: active && !taskRouteAfterDismiss, wide: showingDispatch, scrollRef: workSheetScroll, footer: narrowIos && !showingDispatch && <>{selectedWorkActions}{selectedWorkFeedback}</>, onDismiss: () => {
             if (!taskRouteAfterDismiss) return;
             setTaskRouteAfterDismiss(null);
             closeWorkTask();

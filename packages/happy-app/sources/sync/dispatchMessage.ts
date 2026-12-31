@@ -55,3 +55,29 @@ export async function dispatchMessage(workspace: string, taskId: string, session
     }
     return { text: row.content.content.text, seq: row.seq, reads: noteEvidence(history, round.notes.map(note => note.id), round.turn) };
 }
+
+export type DotOriginMessage = { id: string; seq: number; text: string; createdAt?: number };
+
+// Read only the single bound originating user message from the Dot conversation on demand.
+export async function readDotOriginMessage(
+    dotSessionId: string,
+    origin: { inputSeq: number; inputId: string },
+    current: () => boolean,
+): Promise<DotOriginMessage | null> {
+    if (!current()) return null;
+    await sync.ensureSessionReady(dotSessionId);
+    const key = sync.encryption.getSessionEncryption(dotSessionId);
+    if (!key || !current()) return null;
+    const after = Math.max(0, origin.inputSeq - 1);
+    const messages = await readWithDeadline(async signal => {
+        const response = await apiSocket.request(`/v3/sessions/${dotSessionId}/messages?after_seq=${after}&limit=1`, { signal });
+        if (!response.ok) throw Error('missing_origin_message');
+        return (await response.json()).messages as ApiMessage[];
+    }, undefined, 8000);
+    if (!current() || key !== sync.encryption.getSessionEncryption(dotSessionId)) return null;
+    const rows = await key.decryptMessages(messages);
+    if (!current() || key !== sync.encryption.getSessionEncryption(dotSessionId)) return null;
+    const row = rows.find(item => item && item.seq === origin.inputSeq && item.id === origin.inputId && item.content?.role === 'user');
+    if (!row || row.content?.role !== 'user' || typeof row.content.content.text !== 'string') return null;
+    return { id: row.id, seq: origin.inputSeq, text: row.content.content.text, createdAt: row.createdAt };
+}
