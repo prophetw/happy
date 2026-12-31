@@ -559,7 +559,7 @@ export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onSource
                                 </View>}
                                 {item.source && onSource && button(clipLabels[item.source.kind] + ' · ' + stamp(item.source.at) + ' · 查看原文',
                                     () => { setItem(undefined); onSource(item.source!); }, '查看原文')}
-                                <MarkdownView markdown={item.body || item.title} />
+                                <MarkdownView markdown={item.body || item.title} preserveWhitespace />
                             </ScrollView>}
                         </View>
                     </KeyboardAvoidingView>

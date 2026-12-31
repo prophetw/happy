@@ -28,10 +28,11 @@ export type PlanCommand = ({ operation: 'create'; source?: ClipSource; scope?: N
 export function noteDisplayTitle(title: string, previewOrBody?: string): string {
     const cleanTitle = title.trim();
     if (cleanTitle) return cleanTitle;
-    const firstLine = (previewOrBody ?? '')
+    const lines = (previewOrBody ?? '')
         .split(/\r?\n/)
         .map(line => line.replace(/^#{1,6}\s+/, '').trim())
-        .find(Boolean);
+        .filter(Boolean);
+    const firstLine = lines.find(line => !/^(`{3,}|~{3,})/.test(line)) ?? lines[0];
     if (!firstLine) return '无标题随记';
     return firstLine.length > 60 ? firstLine.slice(0, 60) + '…' : firstLine;
 }

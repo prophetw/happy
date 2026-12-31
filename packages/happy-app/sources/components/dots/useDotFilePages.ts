@@ -9,25 +9,80 @@ import { getServerUrl } from '@/sync/serverConfig';
 import { discoverDotsWorkspaces } from '@/sync/testloopDotsEntry';
 import type { FileDirectory, FileDot, FilePage } from './dotFileBrowser';
 
-export async function readDotDirectory(known: OutputWorkspace[] | undefined, current: () => boolean): Promise<FileDirectory> {
+export async function readDotDirectory(
+    known: OutputWorkspace[] | undefined,
+    current: () => boolean,
+    onProgress?: (directory: FileDirectory) => void,
+): Promise<FileDirectory> {
     const encryption = sync.encryption, serverUrl = getServerUrl();
-    const found = known ? undefined : await discoverDotsWorkspaces({
-        refreshSessions: sync.refreshDotsSessions,
-        readSessions: () => Object.values(storage.getState().sessions),
-        ensureSessionReady: id => sync.ensureSessionReady(id),
-        readSession: id => storage.getState().sessions[id],
-        isCurrent: current,
-    });
-    const workspaces = known ?? found!.workspaces.filter(w => !w.archived);
+    let found: Awaited<ReturnType<typeof discoverDotsWorkspaces>> | undefined;
+    let discoveryPartial = false;
+    if (!known) {
+        const readSessions = () => Object.values(storage.getState().sessions);
+        const ensureSessionReady = (id: string) => sync.ensureSessionReady(id);
+        const readSession = (id: string) => storage.getState().sessions[id];
+        try {
+            found = await discoverDotsWorkspaces({
+                refreshSessions: sync.refreshDotsSessions,
+                readSessions, ensureSessionReady, readSession, isCurrent: current,
+            });
+        } catch (refreshError) {
+            if (!current()) throw Error('account_changed');
+            // Fall back to already-synced sessions if full directory pagination fails or times out.
+            const cached = await discoverDotsWorkspaces({
+                refreshSessions: async () => {},
+                readSessions, ensureSessionReady, readSession, isCurrent: current,
+            }).catch(() => undefined);
+            if (!cached || cached.canceled || !cached.workspaces.length) throw refreshError;
+            found = cached;
+            discoveryPartial = true;
+        }
+    }
+    const workspaces = known ?? found!.workspaces
+        .filter(w => !w.archived)
+        .sort((a, b) => Number(Boolean(b.active)) - Number(Boolean(a.active)));
     if (!current()) throw Error('account_changed');
-    const snapshots = await Promise.allSettled(workspaces.map(async ({ sessionId, workspaceId }) => {
-        const snapshot = await readDotsWorkspace(sessionId, { schemaVersion: 1, action: 'list', workspaceId, requestId: randomUUID() });
-        return { truncated: snapshot.truncated, dots: snapshot.dots.map(dot => ({
-            sessionId, workspaceId, encryption, serverUrl, dotId: dot.id, dotSessionId: dot.sessionId, name: dot.name,
-        })) };
+
+    const results: Array<{ ok: true; truncated: boolean; dots: FileDot[] } | { ok: false } | undefined> =
+        new Array(workspaces.length).fill(undefined);
+    const build = (pending: boolean): FileDirectory => {
+        const dots: FileDot[] = [];
+        let partial = discoveryPartial || !!found?.unresolved;
+        for (const item of results) {
+            if (!item) continue;
+            if (!item.ok) {
+                partial = true;
+            } else {
+                dots.push(...item.dots);
+                if (item.truncated) partial = true;
+            }
+        }
+        return pending ? { workspaces, dots, partial, pending: true } : { workspaces, dots, partial };
+    };
+
+    await Promise.all(workspaces.map(async ({ sessionId, workspaceId }, index) => {
+        try {
+            // Pass archiveSessionIds so older hosts also apply the 128 KB RPC snapshot budget
+            // (matching useDotsWorkspace) without waking any ended/dormant sessions.
+            const snapshot = await readDotsWorkspace(sessionId, {
+                schemaVersion: 1, action: 'list', workspaceId, requestId: randomUUID(), archiveSessionIds: [sessionId],
+            });
+            results[index] = {
+                ok: true,
+                truncated: snapshot.truncated === true,
+                dots: snapshot.dots.map(dot => ({
+                    sessionId, workspaceId, encryption, serverUrl, dotId: dot.id, dotSessionId: dot.sessionId, name: dot.name,
+                })),
+            };
+        } catch {
+            results[index] = { ok: false };
+        }
+        if (onProgress && current() && results.some(item => item === undefined)) {
+            onProgress(build(true));
+        }
     }));
-    return { workspaces, dots: snapshots.flatMap(p => p.status === 'fulfilled' ? p.value.dots : []),
-        partial: !!found?.unresolved || snapshots.some(p => p.status === 'rejected' || p.value.truncated === true) };
+
+    return build(false);
 }
 
 type Data = { pages: FilePage[]; images: RecentOutput[]; next?: string; partial: boolean };

@@ -64,7 +64,7 @@ const closeBrackets = Object.values(bracketPairs);
 const tokenizeCode = (code: string, language: string | null) => {
   const tokens: Array<{ text: string; type: string; nestLevel?: number }> = [];
   
-  if (!language) {
+  if (!language || ['text', 'txt', 'plain', 'plaintext'].includes(language.toLowerCase())) {
     return [{ text: code, type: 'default' }];
   }
 

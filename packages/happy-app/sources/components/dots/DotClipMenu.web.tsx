@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { useUnistyles } from 'react-native-unistyles';
 import { clipActions, sessionClipActions, type ClipMenu, type ClipSource } from '@/sync/dotClip';
+import { extractDomMarkdownSelection } from '@/components/markdown/markdownSelection';
 
 const { createPortal } = require('react-dom');
 
@@ -15,16 +16,7 @@ function readSelection(sessionId: string) {
     if (source.sessionId !== sessionId) return;
     const rect = range.getBoundingClientRect();
     if (!rect.height || rect.bottom < 0 || rect.top > innerHeight) return;
-    // Let the browser retain rendered block boundaries and code indentation.
-    const copy = document.createElement('div');
-    copy.style.cssText = 'position:fixed;left:-10000px;top:0;white-space:pre-wrap;pointer-events:none';
-    copy.append(range.cloneContents());
-    copy.querySelectorAll('button,[role=button],[data-testid=code-copy],[data-testid=code-language]').forEach(node => node.remove());
-    copy.querySelectorAll('[data-testid=markdown-marker]').forEach(node => node.remove());
-    copy.querySelectorAll<HTMLElement>('[data-testid=markdown-paragraph]').forEach(node => node.style.display = 'block');
-    document.body.append(copy);
-    const text = copy.innerText.replace(/^\n+|\n+$/g, '');
-    copy.remove();
+    const text = extractDomMarkdownSelection(root, range);
     if (text.trim()) return { source, text, rect, root };
 }
 

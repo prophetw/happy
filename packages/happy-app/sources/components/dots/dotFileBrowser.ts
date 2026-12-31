@@ -5,7 +5,7 @@ import type { DotTodoScope } from '@/sync/dotTodos';
 export type FileDot = DotTodoScope & { name: string };
 export type FileTask = Pick<RecentOutput, 'dotId' | 'dotSessionId' | 'workspace' | 'taskId' | 'title'>;
 export type FilePage = { dot: FileDot; list: DotFileList };
-export type FileDirectory = { workspaces: OutputWorkspace[]; dots: FileDot[]; partial: boolean };
+export type FileDirectory = { workspaces: OutputWorkspace[]; dots: FileDot[]; partial: boolean; pending?: boolean };
 export const fileTypes = ['全部', '图片', '文档', '其他'] as const;
 export type FileType = typeof fileTypes[number];
 

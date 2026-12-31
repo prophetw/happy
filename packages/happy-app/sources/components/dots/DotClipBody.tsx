@@ -3,6 +3,7 @@ import { Modal, Platform, Pressable, Text, TextInput, View } from 'react-native'
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { useUnistyles } from 'react-native-unistyles';
 import { LongPressCopyable } from '../LongPressCopyable';
+import { sliceMarkdownSelection } from '../markdown/markdownSelection';
 import { clipActions, sessionClipActions, type ClipMenu, type ClipSource } from '@/sync/dotClip';
 
 export const DotClipContext = React.createContext<ClipMenu | null>(null);
@@ -30,7 +31,7 @@ export function DotClipBody({ children, text, id, sessionId, kind, at }: {
                 </View>
                 <TextInput multiline editable={false} scrollEnabled value={text} accessibilityLabel="选择消息片段"
                     style={{ flex: 1, fontSize: 17, lineHeight: 26, marginVertical: 20, color: colors.text }}
-                    onSelectionChange={({ nativeEvent: { selection: { start, end } } }) => setSelection(text.slice(start, end))} />
+                    onSelectionChange={({ nativeEvent: { selection: { start, end } } }) => setSelection(sliceMarkdownSelection(text, start, end))} />
                 <View style={{ flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center' }}>
                     {(menu.ordinary ? sessionClipActions : clipActions).map(label => <Pressable key={label} accessibilityRole="button"
                         disabled={label !== '复制' && !selection.trim()} style={{ padding: 12 }}

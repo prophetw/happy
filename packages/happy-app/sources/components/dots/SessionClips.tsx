@@ -48,6 +48,7 @@ export function SessionClips({ sessionId, active, children }: {
 function SaveClip({ clip, close }: { clip: Clip; close: () => void }) {
     const { theme: { colors } } = useUnistyles();
     const [directory, setDirectory] = React.useState<FileDirectory>();
+    const [reload, setReload] = React.useState(0);
     const [tags, setTags] = React.useState<string[]>();
     const [query, setQuery] = React.useState('');
     const [target, setTarget] = React.useState<Target>();
@@ -62,11 +63,15 @@ function SaveClip({ clip, close }: { clip: Clip; close: () => void }) {
     const tooLong = memory ? dotMemoryValueBytes(text) > DOT_MEMORY_VALUE_MAX_BYTES : text.length > 40000;
     React.useEffect(() => {
         let mounted = true;
-        readDotDirectory(undefined, () => mounted).then(result => {
+        setDirectory(undefined);
+        setError('');
+        readDotDirectory(undefined, () => mounted, progress => {
+            if (mounted) setDirectory(progress);
+        }).then(result => {
             if (mounted) setDirectory(result);
         }, () => { if (mounted) setError('读取 Dot 列表失败，请检查连接后重试。'); });
         return () => { mounted = false; };
-    }, []);
+    }, [reload]);
 
     const save = async (destination: Target) => {
         if (running.current || saved || tooLong) return;
@@ -97,8 +102,17 @@ function SaveClip({ clip, close }: { clip: Clip; close: () => void }) {
                 setError(failure instanceof Error && failure.message === 'memory_edit_revision_conflict'
                     ? '同名记忆已存在或曾被删除，请修改名称后再保存。' : dotMemoryEditError(failure));
             } else {
-                setError(failure instanceof Error && failure.message === 'dot_plan_other_save_pending'
-                    ? '还有随记待确认，请先到随记面板核对。' : '未能确认随记保存结果，请核对目标或重试。');
+                const code = failure instanceof Error ? failure.message : '';
+                if (['dot_plan_invalid_request', 'assistant_dot_binding_changed', 'assistant_dots_workspace_not_authorized'].includes(code)) {
+                    request.current = null;
+                }
+                setError(code === 'dot_plan_other_save_pending'
+                    ? '还有随记待确认，请先到随记面板核对。'
+                    : code === 'assistant_dot_binding_changed' || code === 'assistant_dots_workspace_not_authorized'
+                        ? '目标工作台或 Dot 绑定已变化，未保存，请重新选择。'
+                        : code === 'dot_plan_invalid_request'
+                            ? '随记内容或目标无效，请检查后重试。'
+                            : '未能确认随记保存结果，请核对目标或重试。');
             }
         } finally {
             running.current = false;
@@ -129,7 +143,7 @@ function SaveClip({ clip, close }: { clip: Clip; close: () => void }) {
                         return;
                     }
                 } catch (failure) {
-                    if (!(failure instanceof Error && ['observation_user_memory_unavailable', 'observation_memory_permission_denied'].includes(failure.message))) throw failure;
+                    if (!(failure instanceof Error && ['observation_user_memory_unavailable', 'observation_memory_permission_denied', 'observation_dot_not_available'].includes(failure.message))) throw failure;
                 }
             }
             setError('全局记忆暂不可用，请检查账号连接和记忆写入权限。');
@@ -173,13 +187,18 @@ function SaveClip({ clip, close }: { clip: Clip; close: () => void }) {
                     <TextInput accessibilityLabel="搜索 Dot" placeholder="搜索 Dot" placeholderTextColor={colors.textSecondary}
                         style={input} value={query} onChangeText={setQuery} />
                     {!directory && !error && <ActivityIndicator />}
-                    {directory?.partial && <Text style={{ color: colors.textSecondary }}>部分 Dot 未能加载，请检查工作台连接。</Text>}
-                    {directory && !matches.length && <Text style={{ color: colors.textSecondary }}>{dots.length ? '未找到匹配的 Dot' : '没有可用的 Dot，暂时无法保存。'}</Text>}
+                    {directory?.pending && <Text style={{ color: colors.textSecondary }}>正在检查其余工作台连接…</Text>}
+                    {directory && !directory.pending && directory.partial && <Text style={{ color: colors.textSecondary }}>部分 Dot 未能加载，请检查工作台连接。</Text>}
+                    {directory && !directory.pending && !matches.length && <Text style={{ color: colors.textSecondary }}>{dots.length ? '未找到匹配的 Dot' : '没有可用的 Dot，暂时无法保存。'}</Text>}
+                    {(error || (directory && !directory.pending && (directory.partial || !dots.length))) && button('重试加载', () => setReload(v => v + 1))}
                     <ScrollView keyboardShouldPersistTaps="handled">
                         {matches.map(dot => button(dotLabel(dot), () => choose({ dot, global: false }), !memory && tooLong, dotKey(dot)))}
                     </ScrollView>
                 </> : <>
-                    <Text style={{ color: colors.textSecondary }}>保存位置 · {destinationName}</Text>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                        <Text style={{ color: colors.textSecondary, flex: 1 }}>保存位置 · {destinationName}</Text>
+                        {!saved && !request.current && button('重选位置', () => { setTarget(undefined); setError(''); })}
+                    </View>
                     {!memory && !saved && !request.current && <NoteTags scope={target.dot} tags={tags} onChange={setTags} />}
                     {!saved && memory && <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ gap: 10 }}>
                         <TextInput accessibilityLabel="记忆名称" placeholder="记忆名称" style={input} value={name} onChangeText={setName}

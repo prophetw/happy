@@ -12,6 +12,7 @@ describe('dotFiles and dotPlans helpers', () => {
         expect(noteDisplayTitle('显式标题', '正文')).toBe('显式标题');
         expect(noteDisplayTitle('', '## 快速草稿\nhttps://example.com')).toBe('快速草稿');
         expect(noteDisplayTitle('   ', '\n  https://example.com/a  ')).toBe('https://example.com/a');
+        expect(noteDisplayTitle('', '```text\n  [Client] ---> [Gateway]\n```')).toBe('[Client] ---> [Gateway]');
         expect(noteDisplayTitle('', '   ')).toBe('无标题随记');
     });
 

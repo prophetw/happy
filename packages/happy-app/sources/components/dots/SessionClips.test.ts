@@ -10,7 +10,7 @@ const mock = vi.hoisted(() => {
     const encryption = {};
     const dots = ['A', 'B'].map(name => ({ name, sessionId: 'workspace', workspaceId: 'w', dotId: name,
         dotSessionId: 'chat-' + name, encryption, serverUrl: 'relay' }));
-    return { encryption, dots, directory: vi.fn(async () => ({ dots })), note: vi.fn(), memory: vi.fn(), grant: vi.fn() };
+    return { encryption, dots, directory: vi.fn(async (): Promise<{ dots: typeof dots; partial?: boolean }> => ({ dots })), note: vi.fn(), memory: vi.fn(), grant: vi.fn() };
 });
 vi.mock('react-native', () => ({ Platform: { OS: 'ios' }, View: 'View', Pressable: 'Pressable', Text: 'Text',
     TextInput: 'TextInput', KeyboardAvoidingView: 'KeyboardAvoidingView', ScrollView: 'ScrollView', Modal: 'Modal', ActivityIndicator: 'ActivityIndicator' }));
@@ -95,4 +95,28 @@ it('never switches a named destination on failure', async () => {
     expect(mock.memory).toHaveBeenCalledTimes(1);
     expect(mock.memory).toHaveBeenCalledWith('workspace', expect.objectContaining({ scope: 'dot', dotId: 'A' }));
     expect(renderer.root.findByProps({ accessibilityRole: 'alert' }).props.children).toBe('回执未确认');
+});
+
+it('keeps available Dots and independent global save enabled when another workspace is offline', async () => {
+    mock.directory.mockResolvedValueOnce({ dots: [mock.dots[0]], partial: true });
+    await open('存随记');
+    const texts = renderer.root.findAllByType('Text').map((node: any) => node.props.children);
+    expect(texts).toContain('部分 Dot 未能加载，请检查工作台连接。');
+    expect(texts).toContain('A');
+    expect(texts).not.toContain('没有可用的 Dot，暂时无法保存。');
+    await press('全局');
+    await press('保存随记');
+    expect(mock.note).toHaveBeenCalledWith(mock.dots[0], expect.objectContaining({ body: text, target: 'global' }));
+});
+
+it('allows retrying directory load and never silently redirects a failed note save', async () => {
+    mock.directory.mockRejectedValueOnce(Error('network')).mockResolvedValueOnce({ dots: [mock.dots[0]], partial: false });
+    mock.note.mockRejectedValueOnce(Error('assistant_dot_binding_changed'));
+    await open('存随记');
+    expect(renderer.root.findByProps({ accessibilityRole: 'alert' }).props.children).toBe('读取 Dot 列表失败，请检查连接后重试。');
+    await press('重试加载');
+    await press('A');
+    await press('保存随记');
+    expect(mock.note).toHaveBeenCalledTimes(1);
+    expect(renderer.root.findByProps({ accessibilityRole: 'alert' }).props.children).toBe('目标工作台或 Dot 绑定已变化，未保存，请重新选择。');
 });

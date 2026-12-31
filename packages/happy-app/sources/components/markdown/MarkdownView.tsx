@@ -14,6 +14,7 @@ import { useRouter, type Href } from 'expo-router';
 import * as Clipboard from 'expo-clipboard';
 import * as WebBrowser from 'expo-web-browser';
 import { MermaidRenderer } from './MermaidRenderer';
+import { markdownSpanDataSet } from './markdownSelection';
 import { t } from '@/text';
 import { isHttpMarkdownLink, markdownSessionId } from './linkUtils';
 import { classifyMarkdownImageUrl } from './attachmentImageRef';
@@ -106,7 +107,7 @@ export const MarkdownView = React.memo((props: {
                     } else if (block.type === 'header') {
                         return <RenderHeaderBlock level={block.level} spans={block.content} key={index} first={index === 0} last={index === blocks.length - 1} selectable={selectable} onLinkPress={handleLinkPress} />;
                     } else if (block.type === 'horizontal-rule') {
-                        return <View style={style.horizontalRule} key={index} />;
+                        return <View style={style.horizontalRule} key={index} {...(Platform.OS === 'web' ? ({ dataSet: { mdBlock: 'hr' } } as any) : {})} />;
                     } else if (block.type === 'list') {
                         return <RenderListBlock items={block.items} key={index} first={index === 0} last={index === blocks.length - 1} selectable={selectable} onLinkPress={handleLinkPress} />;
                     } else if (block.type === 'numbered-list') {
@@ -114,13 +115,13 @@ export const MarkdownView = React.memo((props: {
                     } else if (block.type === 'code-block') {
                         return <RenderCodeBlock content={block.content} language={block.language} key={index} first={index === 0} last={index === blocks.length - 1} selectable={selectable} />;
                     } else if (block.type === 'mermaid') {
-                        return <MermaidRenderer content={block.content} key={index} />;
+                        return <View key={index} {...(Platform.OS === 'web' ? ({ dataSet: { mdBlock: 'code', mdLang: 'mermaid', mdSource: block.content } } as any) : {})}><MermaidRenderer content={block.content} /></View>;
                     } else if (block.type === 'options') {
                         return <RenderOptionsBlock items={block.items} key={index} first={index === 0} last={index === blocks.length - 1} selectable={selectable} onOptionPress={props.onOptionPress} />;
                     } else if (block.type === 'table') {
                         return <RenderTableBlock headers={block.headers} rows={block.rows} onLinkPress={handleLinkPress} selectable={selectable} key={index} first={index === 0} last={index === blocks.length - 1} />;
                     } else if (block.type === 'image') {
-                        return <RenderImageBlock {...targets[index]!} gallery={gallery} alt={block.alt} key={index} first={index === 0} last={index === blocks.length - 1} />;
+                        return <RenderImageBlock {...targets[index]!} gallery={gallery} alt={block.alt} sourceUrl={block.url} key={index} first={index === 0} last={index === blocks.length - 1} />;
                     } else {
                         return null;
                     }
@@ -168,13 +169,13 @@ type RenderSpanProps = {
 
 function RenderTextBlock(props: { spans: MarkdownSpan[], preserveWhitespace?: boolean, first: boolean, last: boolean, selectable: boolean, onLinkPress: (url: string) => void }) {
     const whitespace = props.preserveWhitespace && Platform.OS === 'web' ? { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } as const : undefined;
-    return <Text testID="markdown-paragraph" selectable={props.selectable} style={[style.text, whitespace, props.first && style.first, props.last && style.last]}><RenderSpans spans={props.spans} baseStyle={style.text} selectable={props.selectable} onLinkPress={props.onLinkPress} /></Text>;
+    return <Text testID="markdown-paragraph" selectable={props.selectable} {...(Platform.OS === 'web' ? ({ dataSet: { mdBlock: 'text' } } as any) : {})} style={[style.text, whitespace, props.first && style.first, props.last && style.last]}><RenderSpans spans={props.spans} baseStyle={style.text} selectable={props.selectable} onLinkPress={props.onLinkPress} /></Text>;
 }
 
 function RenderHeaderBlock(props: { level: 1 | 2 | 3 | 4 | 5 | 6, spans: MarkdownSpan[], first: boolean, last: boolean, selectable: boolean, onLinkPress: (url: string) => void }) {
     const s = (style as any)[`header${props.level}`];
     const headerStyle = [style.header, s, props.first && style.first, props.last && style.last];
-    return <Text testID="markdown-paragraph" selectable={props.selectable} style={headerStyle}><RenderSpans spans={props.spans} baseStyle={headerStyle} selectable={props.selectable} onLinkPress={props.onLinkPress} /></Text>;
+    return <Text testID="markdown-paragraph" selectable={props.selectable} {...(Platform.OS === 'web' ? ({ dataSet: { mdBlock: 'header', mdLevel: String(props.level) } } as any) : {})} style={headerStyle}><RenderSpans spans={props.spans} baseStyle={headerStyle} selectable={props.selectable} onLinkPress={props.onLinkPress} /></Text>;
 }
 
 const BULLETS = ['•', '◦', '▪'] as const;
@@ -184,7 +185,7 @@ function RenderListBlock(props: { items: { depth: number, spans: MarkdownSpan[] 
     return (
         <View style={{ flexDirection: 'column', marginBottom: 8, gap: 6 }}>
             {props.items.map((item, index) => (
-                <View key={index} style={{ flexDirection: 'row', alignItems: 'flex-start', paddingLeft: item.depth * 16 }}>
+                <View key={index} {...(Platform.OS === 'web' ? ({ dataSet: { mdBlock: 'list-item', mdList: 'ul', mdDepth: String(item.depth) } } as any) : {})} style={{ flexDirection: 'row', alignItems: 'flex-start', paddingLeft: item.depth * 16 }}>
                     <Text testID="markdown-marker" selectable={false} style={[listStyle, { marginRight: 8, marginTop: 1 }]}>{BULLETS[Math.min(item.depth, BULLETS.length - 1)]}</Text>
                     <Text selectable={props.selectable} style={[listStyle, { flex: 1 }]}><RenderSpans spans={item.spans} baseStyle={listStyle} selectable={props.selectable} onLinkPress={props.onLinkPress} /></Text>
                 </View>
@@ -198,7 +199,7 @@ function RenderNumberedListBlock(props: { items: { number: number, depth: number
     return (
         <View style={{ flexDirection: 'column', marginBottom: 8, gap: 6 }}>
             {props.items.map((item, index) => (
-                <View key={index} style={{ flexDirection: 'row', alignItems: 'flex-start', paddingLeft: item.depth * 16 }}>
+                <View key={index} {...(Platform.OS === 'web' ? ({ dataSet: { mdBlock: 'list-item', mdList: 'ol', mdDepth: String(item.depth), mdNum: String(item.number) } } as any) : {})} style={{ flexDirection: 'row', alignItems: 'flex-start', paddingLeft: item.depth * 16 }}>
                     <Text testID="markdown-marker" selectable={false} style={[listStyle, { marginRight: 8, marginTop: 1 }]}>{item.number}.</Text>
                     <Text selectable={props.selectable} style={[listStyle, { flex: 1 }]}><RenderSpans spans={item.spans} baseStyle={listStyle} selectable={props.selectable} onLinkPress={props.onLinkPress} /></Text>
                 </View>
@@ -223,6 +224,7 @@ function RenderCodeBlock(props: { content: string, language: string | null, firs
     return (
         <View
             style={[style.codeBlock, props.first && style.first, props.last && style.last]}
+            {...(Platform.OS === 'web' ? ({ dataSet: { mdBlock: 'code', mdLang: props.language ?? '' } } as any) : {})}
             // @ts-ignore - Web only events
             onMouseEnter={() => setIsHovered(true)}
             // @ts-ignore - Web only events
@@ -232,11 +234,13 @@ function RenderCodeBlock(props: { content: string, language: string | null, firs
             <HorizontalScrollView
                 contentContainerStyle={{ paddingHorizontal: 16, paddingVertical: 16 }}
             >
-                <SimpleSyntaxHighlighter
-                    code={props.content}
-                    language={props.language}
-                    selectable={props.selectable}
-                />
+                <View {...(Platform.OS === 'web' ? ({ dataSet: { mdCodeBody: '1' } } as any) : {})}>
+                    <SimpleSyntaxHighlighter
+                        code={props.content}
+                        language={props.language}
+                        selectable={props.selectable}
+                    />
+                </View>
             </HorizontalScrollView>
             <View
                 testID="code-copy" style={[style.copyButtonWrapper, isHovered && style.copyButtonWrapperVisible]}
@@ -255,14 +259,15 @@ function RenderCodeBlock(props: { content: string, language: string | null, firs
 
 function RenderImageBlock(props: {
     target: ReturnType<typeof classifyMarkdownImageUrl>; gallery: PreviewItem[]; index: number;
-    alt: string; first: boolean; last: boolean;
+    alt: string; sourceUrl: string; first: boolean; last: boolean;
 }) {
     const { target } = props;
     const accessibleLabel = props.alt || (target.kind === 'attachment' ? target.fileName : 'Markdown image');
+    const imageDataSet = Platform.OS === 'web' ? ({ dataSet: { mdBlock: 'image', mdAlt: props.alt, mdSrc: props.sourceUrl } } as any) : {};
 
     if (target.kind === 'attachment') {
         return (
-            <View style={[style.imageBlock, props.first && style.first, props.last && style.last]}>
+            <View {...imageDataSet} style={[style.imageBlock, props.first && style.first, props.last && style.last]}>
                 <OutputTile
                     sessionId={target.sessionId}
                     image={props.gallery[props.index]} gallery={props.gallery} index={props.index}
@@ -288,7 +293,7 @@ function RenderImageBlock(props: {
     }
 
     return (
-        <View style={[style.imageBlock, props.first && style.first, props.last && style.last]}>
+        <View {...imageDataSet} style={[style.imageBlock, props.first && style.first, props.last && style.last]}>
             <Image
                 source={{ uri: target.url }}
                 style={style.image}
@@ -347,6 +352,8 @@ function RenderSpans(props: RenderSpanProps) {
     const fileLinks = React.useContext(FileLinksEnabled);
     return (<>
         {props.spans.map((span, index) => {
+            const dataSet = Platform.OS === 'web' ? markdownSpanDataSet(span) : undefined;
+            const webData = dataSet ? ({ dataSet } as any) : {};
             if (span.url) {
                 const isLink = isHttpMarkdownLink(span.url) || markdownSessionId(span.url) !== null
                     || (fileLinks && parseMarkdownFileReference(span.url) !== null);
@@ -356,6 +363,7 @@ function RenderSpans(props: RenderSpanProps) {
                         selectable={props.selectable}
                         accessibilityRole={isLink ? 'link' : undefined}
                         style={[props.baseStyle, isLink && style.link, span.styles.map(s => style[s])]}
+                        {...webData}
                         {...(isLink && Platform.OS === 'web' ? { onClick: () => props.onLinkPress(span.url!), tabIndex: 0,
                             onKeyDown: (event: React.KeyboardEvent) => {
                                 if (event.key === 'Enter') props.onLinkPress(span.url!);
@@ -368,7 +376,7 @@ function RenderSpans(props: RenderSpanProps) {
                     </Text>
                 );
             } else {
-                return <Text key={index} selectable={props.selectable} style={[props.baseStyle, span.styles.map(s => style[s])]}>{span.text}</Text>
+                return <Text key={index} selectable={props.selectable} {...webData} style={[props.baseStyle, span.styles.map(s => style[s])]}>{span.text}</Text>
             }
         })}
     </>)
@@ -422,17 +430,18 @@ function RenderTableBlock(props: {
     }, [props.headers, props.rows, columnCount]);
 
     return (
-        <View style={[style.tableContainer, props.first && style.first, props.last && style.last]}>
+        <View style={[style.tableContainer, props.first && style.first, props.last && style.last]} {...(Platform.OS === 'web' ? ({ dataSet: { mdBlock: 'table' } } as any) : {})}>
             {/* flexGrow:0 stops iOS from stretching the horizontal ScrollView
                 vertically to fill the parent — the cause of the table's frame
                 extending down past the last row into empty space. */}
             <HorizontalScrollView style={{ flexGrow: 0 }}>
                 <View>
                     {/* Header row */}
-                    <View style={[style.tableRow, style.tableHeaderRow]}>
+                    <View style={[style.tableRow, style.tableHeaderRow]} {...(Platform.OS === 'web' ? ({ dataSet: { mdTableRow: 'header' } } as any) : {})}>
                         {props.headers.map((header, colIndex) => (
                             <View
                                 key={`header-${colIndex}`}
+                                {...(Platform.OS === 'web' ? ({ dataSet: { mdTableCell: '1' } } as any) : {})}
                                 style={[style.tableCell, style.tableHeaderCell, { width: columnWidths[colIndex] }, !isLastCol(colIndex) && style.tableCellBorderRight]}
                             >
                                 <Text style={style.tableHeaderText}>
@@ -445,11 +454,13 @@ function RenderTableBlock(props: {
                     {props.rows.map((row, rowIndex) => (
                         <View
                             key={`row-${rowIndex}`}
+                            {...(Platform.OS === 'web' ? ({ dataSet: { mdTableRow: 'data' } } as any) : {})}
                             style={[style.tableRow, !isLastRow(rowIndex) && style.tableRowBorderBottom]}
                         >
                             {props.headers.map((_, colIndex) => (
                                 <View
                                     key={`cell-${rowIndex}-${colIndex}`}
+                                    {...(Platform.OS === 'web' ? ({ dataSet: { mdTableCell: '1' } } as any) : {})}
                                     style={[style.tableCell, { width: columnWidths[colIndex] }, !isLastCol(colIndex) && style.tableCellBorderRight]}
                                 >
                                     <Text style={style.tableCellText}>
