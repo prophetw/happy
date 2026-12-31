@@ -354,7 +354,7 @@ describe('DotMachinesAndDispatchPanel', () => {
                 editor: { ...editor, loadConfig: vi.fn().mockResolvedValue(config), save: save2 },
             }));
         });
-        const agentPicker = () => renderer2.root.findAllByProps({ title: '默认执行器' })[0]!;
+        const agentPicker = () => renderer2.root.findAllByProps({ title: '适用执行器' })[0]!;
         await act(async () => { agentPicker().props.onSelect('claude'); });
         expect(allText(renderer2.root)).toContain('跟随 Agents');
         expect(allText(renderer2.root)).not.toContain('执行器默认值：gpt-5');

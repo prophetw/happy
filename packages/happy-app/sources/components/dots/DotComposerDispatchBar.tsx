@@ -97,16 +97,21 @@ export function DotComposerDispatchBar({
     const matchingDefaults = defaults?.agent === agent ? defaults : undefined;
     const catalog = selectedMachine?.catalog ?? selectedMachine?.rawCatalog;
     const agentEntry = catalog?.agents.find(row => row.agent === (agent ?? catalog.defaultAgent));
-    const model = dispatchModelLabel(agentEntry, activeOverride?.model ?? agentEntry?.defaultModel);
-    const effort = activeOverride?.effort ?? agentEntry?.defaultEffort;
+    const automatic = config?.automaticDispatch;
+    const selectedModel = activeOverride?.model ?? matchingDefaults?.model;
+    const model = dispatchModelLabel(agentEntry, selectedModel ?? (automatic ? undefined : agentEntry?.defaultModel));
+    const reasoning = dispatchModelEfforts(catalog, agentEntry, selectedModel);
+    const effort = activeOverride?.effort ?? (matchingDefaults?.effort && reasoning.values.includes(matchingDefaults.effort)
+        ? matchingDefaults.effort : automatic ? undefined : reasoning.defaultEffort);
     const speed = activeOverride?.speed ?? matchingDefaults?.speed;
     const permission = oncePermission ?? matchingDefaults?.permissionMode;
     const permissionText = permission && dotPermissionModeLabel(agent ?? agentEntry?.agent, permission);
-    const executor = agent ? executorLabel(agent) : selectedMachine && !model ? (catalog?.fixedAgent ? '跟随 Worker' : '自动选择') : '';
+    const executor = agent ? executorLabel(agent) : selectedMachine && !model && !automatic ? (catalog?.fixedAgent ? '跟随 Worker' : '自动选择') : '';
     const machineID = activeOverride?.machineID ?? selectedMachine?.machineID;
     const machine = machineID ? machineLabel(machineID, selectedMachine?.name) : '';
     const target = selectedMachine?.isController ? `${machine} [主控]` : machine;
-    const prefix = hasAnyOverride ? '本次：' : target ? '默认：' : '单次派活选择（可选）';
+    const mode = automatic === undefined ? '' : automatic ? '自动选模' : defaults ? '固定偏好' : '跟随 Agents';
+    const prefix = mode ? mode + (hasAnyOverride ? ' · 本次 ' : ' · ') : hasAnyOverride ? '本次：' : target ? '默认：' : '单次派活选择（可选）';
     const summaryText = prefix + [
         target, activeOverride?.directory, [executor, model, effort].filter(Boolean).join('/'),
         speed && (speed === 'fast' ? '已选择 Fast' : '已选择标准'), permissionText,
@@ -132,7 +137,7 @@ export function DotComposerDispatchBar({
     const draftModels = draftAgentEntry?.models ?? [];
     const saved = draftMachine?.defaultDispatch;
     const inherited = saved?.agent === draftAgentEntry?.agent ? saved : undefined;
-    const draftModel = draft.model;
+    const draftModel = draft.model ?? inherited?.model;
     const canFast = dispatchSupportsFast(draftAgentEntry, draftModel);
     const draftReasoning = dispatchModelEfforts(draftCatalog, draftAgentEntry, draftModel);
     const rawDraftPermissionModes = draftAgentEntry?.permissionModes
@@ -142,8 +147,8 @@ export function DotComposerDispatchBar({
     const draftDefaultPermission = draftAgentEntry?.defaultPermissionMode
         ?? (draftAgentEntry?.agent === 'codex' ? config?.localCodex?.defaultPermissionMode : undefined);
     const allowedDraftPermissions = new Set([...draftPermissionModes, ...(draftDefaultPermission ? [draftDefaultPermission] : [])]);
-    const savedDefaultPermission = draftMachine?.defaultDispatch?.agent === draftAgentEntry?.agent
-        ? draftMachine?.defaultDispatch?.permissionMode : undefined;
+    const routing = draftMachine?.routingDispatch ?? saved;
+    const savedDefaultPermission = routing?.agent === draftAgentEntry?.agent ? routing?.permissionMode : undefined;
     const inheritedPermission = savedDefaultPermission ?? draftDefaultPermission;
     const savedDefaultPermissionInvalid = Boolean(savedDefaultPermission) && !allowedDraftPermissions.has(savedDefaultPermission!);
     const draftShortcuts = draftMachine ? draftMachine.shortcuts : [];

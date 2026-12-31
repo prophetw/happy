@@ -332,10 +332,16 @@ export function exposableDispatchPermissionModes(policy: DotDispatchModelsPolicy
 export function exposedDispatchEfforts(policy: DotDispatchModelsPolicy | undefined, entry: OptionCatalogEntry, model: string): string[] | undefined {
     if (entry.agent === 'codebuddy') return codeBuddyModelEfforts(entry.codebuddy, model);
     const actual = model === 'default' ? entry.currentModel ?? model : model;
-    return entry.modelEfforts ? entry.modelEfforts[model] ?? entry.modelEfforts[actual] : entry.efforts;
+    const levels = entry.modelEfforts ? entry.modelEfforts[model] ?? entry.modelEfforts[actual] : entry.efforts;
+    const variant = entry.agent === 'agy' && agyDispatchVariant(actual).effort;
+    return variant ? levels?.filter(level => level === variant) : levels;
 }
 
 function ambientDispatchEffort(policy: DotDispatchModelsPolicy | undefined, entry: OptionCatalogEntry, model: string, defaultModel?: string): string {
+    if (entry.agent === 'agy') {
+        const variant = agyDispatchVariant(model === 'default' ? entry.currentModel ?? model : model).effort;
+        if (variant && exposedDispatchEfforts(policy, entry, model)?.includes(variant)) return variant;
+    }
     const pick = dotDispatchModelsAgent(policy, entry.agent)?.defaultEffort;
     if (defaultModel && pick && exposedDispatchEfforts(policy, entry, model)?.includes(pick)) return pick;
     if (!entry.models.length) return entry.defaultEffort;
@@ -509,8 +515,10 @@ export function resolveTaskOptions(requested: TaskOptions, workerPolicy: LaunchO
         permissionMode: requested.permissionMode ?? defaultPermission,
         effort: requested.effort ?? ambientDispatchEffort(dispatchPolicy, c, model, defaultModel) };
     if (!requested.effort && saved?.defaultEffort) {
-        if (!exposedDispatchEfforts(dispatchPolicy, c, model)?.includes(saved.defaultEffort)) throw new OptionsDenied('EFFORT_UNSUPPORTED');
-        resolved.effort = saved.defaultEffort;
+        const variant = agent === 'agy' && agyDispatchVariant(model === 'default' ? c.currentModel ?? model : model).effort;
+        if ((!variant || variant === saved.defaultEffort) && exposedDispatchEfforts(dispatchPolicy, c, model)?.includes(saved.defaultEffort))
+            resolved.effort = saved.defaultEffort;
+        else if (!requestedModel && !variant) throw new OptionsDenied('EFFORT_UNSUPPORTED');
     }
     // A stream-only AGY has no implicit approval mode. Only a permitted explicit
     // choice or an owner-selected default can use its advertised mode.
@@ -588,7 +596,7 @@ export function dispatchOptionCatalog(catalog: OptionCatalog, worker: LaunchOpti
             const levels = native ? codeBuddyModelEfforts(view.codebuddy, model) : entry.efforts;
             const fallback = native ? '' : entry.defaultEffort;
             const supportsFast = entry.agent === 'codex' && source.fastModels?.includes(actual);
-            if (!supportsFast && !hasLabel && selectable && defaultEffort === fallback && efforts?.length === levels?.length
+            if (entry.agent !== 'agy' && !supportsFast && !hasLabel && selectable && defaultEffort === fallback && efforts?.length === levels?.length
                 && (!efforts || efforts.every((level, i) => level === levels?.[i]))) return [];
             return [{
                 agent: entry.agent,

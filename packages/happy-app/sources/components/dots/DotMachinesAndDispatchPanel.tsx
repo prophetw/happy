@@ -34,6 +34,7 @@ const executorNames: Record<string, string> = {
 const executorLabel = (agent: string) => (Object.hasOwn(executorNames, agent) ? executorNames[agent] : agent);
 
 export type UnifiedMachinesDispatchPayload = {
+    dispatchModelPolicy?: { automatic: boolean; fixed?: DotMachineDispatchChange };
     defaultMachineID?: string | null;
     allowedMachines?: string[] | null;
     allowedAgentsChanges?: DotAllowedAgentsChange[];
@@ -69,8 +70,9 @@ function initialDraftFromConfig(config: DotDispatchConfig): DraftState {
     const dispatchByMachine: Record<string, DotDispatchValue> = {};
     for (const machine of config.machines) {
         allowedAgentsByMachine[machine.machineID] = machine.allowedAgents ? [...machine.allowedAgents] : null;
-        if (machine.defaultDispatch) {
-            const { model, effort, ...routing } = machine.defaultDispatch;
+        const saved = machine.routingDispatch === undefined ? machine.defaultDispatch : machine.routingDispatch;
+        if (saved) {
+            const { model, effort, ...routing } = saved;
             dispatchByMachine[machine.machineID] = routing;
         } else dispatchByMachine[machine.machineID] = null;
     }
@@ -331,6 +333,8 @@ export function DotMachinesAndDispatchPanel({
         }
         if (agentsChanges.length) payload.allowedAgentsChanges = agentsChanges;
         if (dispatchChanges.length) payload.machineDispatchChanges = dispatchChanges;
+        if ((dispatchChanges.length || agentsChanges.length) && config.automaticDispatch !== undefined)
+            payload.dispatchModelPolicy = { automatic: config.automaticDispatch };
         if (!sameShortcuts(draft.shortcuts, baseline.shortcuts)) {
             payload.shortcuts = draft.shortcuts;
         }
@@ -636,7 +640,7 @@ export function DotMachinesAndDispatchPanel({
                         const fixed = machine.rawCatalog?.fixedAgent;
                         const summary = [
                             displayedAgent && executorLabel(displayedAgent),
-                            fixed ? defaultModel : '跟随 Agents',
+                            fixed ? defaultModel : (config.automaticDispatch ? '自动选择模型' : config.automaticDispatch === false ? '按本 Dot 偏好' : '跟随 Agents'),
                             fixed ? defaultEffort : undefined,
                         ].filter(Boolean).join(' · ') || t('workspaces.unavailableDefault');
                         const savedPermission = machineDefault?.permissionMode;
@@ -827,7 +831,7 @@ export function DotMachinesAndDispatchPanel({
                                             )}
                                         </View>
 
-                                        {/* Section B: Per-machine default Agent / Model / Effort */}
+                                        {/* Section B: Permission and speed scope */}
                                         <View style={{ gap: 8, paddingTop: 8, borderTopWidth: 1, borderTopColor: colors.divider }}>
                                             <View style={styles.rowBetween}>
                                                 <Text style={{ color: colors.text, fontSize: 13, fontWeight: '600' }}>{t('workspaces.dispatchSettings')}</Text>
@@ -848,10 +852,10 @@ export function DotMachinesAndDispatchPanel({
                                             {usableAgents.length > 0 && !machine.rawCatalog?.fixedAgent ? (
                                                 <>
                                                     <Text style={muted}>{t('workspaces.dispatchAutoHint')}</Text>
-                                                    <Text style={muted}>{t('workspaces.defaultAgent')}</Text>
+                                                    <Text style={muted}>{'适用执行器'}</Text>
                                                     <View style={[styles.field, { borderColor: colors.divider }]}>
                                                         <DotChoicePicker
-                                                            title={t('workspaces.defaultAgent')}
+                                                            title={'适用执行器'}
                                                             source={displayName}
                                                             value={machineDefault?.agent ?? ''}
                                                             label={machineDefault?.agent

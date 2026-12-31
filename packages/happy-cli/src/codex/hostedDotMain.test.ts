@@ -1303,11 +1303,11 @@ it('mounts the dedicated memory gateway on an existing thread without replacing 
         expect(instructions).toMatch(/首派用父请求号.*happy_send 用本次 callerRequestID.*happy_request_status.*happy_host_task_follow/);
         expect(instructions).toMatch(/自然语言分轮选择.*分组点名.*\/dispatch/);
         expect(instructions).toMatch(/userLaunchRequest 可选，不要求逐字引用/);
-        expect(instructions).toMatch(/已获用户授权.*绝对目录明确.*执行机无歧义.*默认配置或指定选项已知可用.*一次 happy_host_task.*稳定 requestID 和完整 firstMessage/);
-        expect(instructions).toMatch(/机器名待解析.*happy_host_machines.*fixedAgent.*待核实时用 happy_host_task_options.*两类都缺.*实时校验授权和配置.*禁止试派探权/);
+        expect(instructions).toMatch(/已获用户授权.*绝对目录明确.*执行机无歧义.*已核对本轮派活模式和可用目录.*一次 happy_host_task.*稳定 requestID 和完整 firstMessage/);
+        expect(instructions).toMatch(/机器名待解析.*happy_host_machines.*happy_host_task_options.*automaticDispatch.*fixedAgent.*两类都缺.*实时校验授权和配置.*禁止试派探权/);
         expect(instructions).not.toContain('用 happy_host_machines 确认机器和快捷路径，happy_host_task_options 查执行器');
         expect(instructions).toMatch(/同一未完成待办跨轮继承.*可信 happy-file/);
-        expect(instructions).toMatch(/本次明确指定.*用户保存的指定值.*本 Dot 职责中的模型策略.*账号全局模型分工与任务复杂度.*Worker 系统默认.*只指定模型.*兼容强度.*autoOptions.*无策略.*默认值失效时停止.*fixedAgent/);
+        expect(instructions).toMatch(/本次明确指定.*automaticDispatch=true.*没有选模指导.*本 Dot 职责与全局偏好.*autoOptions.*只指定模型.*兼容强度.*automaticDispatch=false.*省略整个 autoOptions.*Agents.*原生默认.*fixedAgent/);
         expect(instructions).toMatch(/结构化 machineID.*区分执行机与接收目标或目录名如 minineo-ssh/);
         expect(instructions).toMatch(/仅唯一可选机器可直接选，多台不明确时先请用户选择/);
         expect(instructions).toMatch(/排队绝不能说正在执行.*机器名、实际执行目录、模型.*相对路径会话链接.*工作项ID.*缺失项绝不猜测/);
@@ -2224,7 +2224,7 @@ it('forwards mandate wakeup events as task-result turns without status-notice su
             developerInstructions: expect.stringMatching(/happy_host_machines 查当前快捷目录.*dot_host_mandate_start.*happy_host_task.*happy_host_task_follow.*dot_host_mandate_finish.*原范围续办.*拒绝后不换入口/),
         }));
         expect(h.start).toHaveBeenCalledWith(expect.objectContaining({
-            developerInstructions: expect.stringMatching(/持续授权和普通派活.*逐字段优先级.*autoOptions.*执行机器与模型.*retryable=false.*不建空会话或自动重试/),
+            developerInstructions: expect.stringMatching(/持续授权和普通派活.*逐字段优先级.*autoOptions.*执行机器与权限.*retryable=false.*不建空会话或自动重试/),
         }));
         expect(h.start).toHaveBeenCalledWith(expect.objectContaining({
             developerInstructions: expect.stringMatching(/按目标一次授权.*省略 budget.*不得复活.*发送未决.*自主排障.*交互桌面.*重连原通道.*核实目标窗口.*不空转/),

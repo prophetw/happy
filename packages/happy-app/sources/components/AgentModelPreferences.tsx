@@ -140,7 +140,7 @@ export function AgentModelPreferences({ machines }: { machines: { name: string; 
     }
     return <ItemGroup title="模型与推理强度">
         <View style={{ paddingHorizontal: 16, paddingVertical: 12, gap: 9 }}>
-            <Text style={muted}>普通新会话和 Dot 派活共用。每项以本次指定为先，自动时 Dot 可采用兼容建议，其余跟随执行器。</Text>
+            <Text style={muted}>这里设置普通新会话的默认值。Dot 派活先用本次指定，再按「本 Dot」自动选择或使用固定值，缺少的项才跟随这里的偏好。</Text>
             <Text style={muted}>查看机器目录 · 切换不改变账号偏好</Text>
             <View style={line}><DotChoicePicker title="机器目录" disabled={saving || choices.length < 2} choices={choices}
                 value={selected?.key ?? ''} label={selected?.label ?? '暂无机器'} onSelect={key => { setMachine(key); setStatus(''); }} /></View>

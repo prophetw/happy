@@ -148,6 +148,16 @@ describe.runIf(process.platform !== 'win32')('AGY ACP over stdio', () => {
     await backend.sendTurn('another input', [], vi.fn());
   });
 
+  it('accepts the matching embedded level only when ACP exposes a combined model', async () => {
+    const { backend } = create();
+    backend.setModelSelection('gemini-4-carbon-high', 'high');
+    await backend.startSession();
+    expect(journal()).toContainEqual({ method: 'session/set_config_option', config: 'model', value: 'gemini-4-carbon-high' });
+    expect(journal().filter(event => event.config === 'thought_level')).toEqual([]);
+    backend.setModelSelection('gemini-4-carbon-high', 'low');
+    await expect(backend.startSession()).rejects.toThrow(/thought_level/);
+  });
+
   it('uses the current ACP model catalog and clears effort when the model has no selector', async () => {
     const { backend } = create();
     backend.setModelSelection('Orchestrator (Neon)', null);

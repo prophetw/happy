@@ -239,7 +239,7 @@ describe('owner account dispatch visibility policy', () => {
         expect(resolve({ agent: 'codebuddy' }, policy)).toMatchObject({ model: 'default', effort: 'low' });
         expect(resolve({ agent: 'codebuddy', model: 'machine-default' }, policy).effort).toBe('low');
         expect(resolve({ agent: 'codebuddy', effort: 'high' }, policy).effort).toBe('high');
-        expect(() => resolve({ agent: 'codebuddy', model: 'allowed-model' }, policy)).toThrow(OptionsDenied);
+        expect(resolve({ agent: 'codebuddy', model: 'allowed-model' }, policy)).toMatchObject({ model: 'allowed-model', effort: '' });
         expect(() => resolve({ agent: 'codebuddy' }, { ...policy, agents: [{ ...row, defaultModel: 'allowed-model', defaultEffort: 'low' }] }))
             .toThrow(OptionsDenied);
         expect(resolve({ agent: 'codebuddy' }, { version: 1, agents: [] }).effort).toBe('');
@@ -879,7 +879,7 @@ describe('REST option discovery and allowlisted task creation', () => {
         expect(first.ok).toBe(true); expect(first.data.agents.map((a: any) => a.agent)).toEqual(['codex', 'claude', 'agy']);
         expect(first.data.agents[2].models).toContain(model);
         const task = await create(r, grant, 'agy-live', { agent: 'agy', model });
-        expect(task.ok).toBe(true); expect(r.launches[0].options).toEqual({ agent: 'agy', model, permissionMode: 'default', effort: '' });
+        expect(task.ok).toBe(true); expect(r.launches[0].options).toEqual({ agent: 'agy', model, permissionMode: 'default', effort: 'high' });
         const sent = await r.client.request('POST', `/sessions/${task.data.sessionID}/messages`, { requestID: 'agy-send', text: 'fixture request' }, grant);
         expect(sent.ok).toBe(true);
         expect((await r.client.request('GET', `/sessions/${task.data.sessionID}/status`, undefined, grant)).ok).toBe(true);
@@ -1130,6 +1130,17 @@ describe('REST option discovery and allowlisted task creation', () => {
             aliases: ['Gemini Neon (High)'],
             efforts: ['high'],
         });
+
+        const noNative = { ...agyEntry, models: agyEntry.models.slice(1), currentModel: undefined };
+        const picks = { ...accountPolicy, agents: [{ ...accountPolicy.agents[0],
+            defaultModel: 'gemini-4-neon-xhigh', defaultEffort: 'xhigh' }] };
+        const launch = (model?: string, effort?: string) =>
+            resolveTaskOptions({ agent: 'agy', model, effort }, agyPolicy, undefined, 'agy', [noNative], picks);
+        expect(launch()).toMatchObject({ model: 'gemini-4-neon-xhigh', effort: 'xhigh' });
+        expect(launch('gemini-4-carbon-high')).toMatchObject({ model: 'gemini-4-carbon-high', effort: 'high' });
+        expect(() => launch('gemini-4-carbon-high', 'xhigh')).toThrow(OptionsDenied);
+        expect(() => resolveTaskOptions({}, agyPolicy, undefined, 'agy', [noNative], accountPolicy)).toThrow(OptionsDenied);
+        expect(publishedModelOptions?.find(m => m.model === 'gemini-4-carbon-high')?.defaultEffort).toBe('high');
 
         // Stable ID, current display name, and exact legacy slug-display name all resolve to canonical gemini-4-neon-high.
         for (const requestedModel of ['gemini-4-neon-high', 'Gemini Neon (High)', 'Gemini 4 Neon (High)']) {

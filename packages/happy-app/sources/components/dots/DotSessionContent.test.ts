@@ -255,7 +255,7 @@ it.each(['web', 'ios'])('reads only the bound Dot in the shared detail tab on %s
     expect(renderer.root.findByProps({ testID: 'dot-about-instruction' }).props.numberOfLines).toBe(3);
     await pressControl(renderer, '执行机器与权限');
     expect(text()).not.toContain('configured-model');
-    expect(text()).toContain('模型与推理强度跟随「设置 → Agents」');
+    expect(text()).toContain('请在「本 Dot」首页核对当前选模方式');
     await pressControl(renderer, '返回本 Dot 总览');
     await pressControl(renderer, '查看完整职责');
     expect(renderer.root.findByType('ReportMarkdown').props.markdown).toBe(instruction);
@@ -1715,7 +1715,7 @@ it('edits, saves, cancels, restores and isolates per-Dot default dispatch settin
     await pressControl(renderer, '执行机器与权限');
     expect(allTexts()).toContain('目标机器 · MiniNeo');
     expect(allTexts()).toContain('Claude Code');
-    expect(allTexts()).toContain('模型与推理强度跟随「设置 → Agents」');
+    expect(allTexts()).toContain('请在「本 Dot」首页核对当前选模方式');
 
     // Switch to Dot B: strictly isolated, no Dot A leak, and respects fixedAgent lock
     const propsB = {

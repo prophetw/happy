@@ -328,6 +328,15 @@ export function DotSessionContent({ session, metadata, active, children, search,
             void refreshDispatchConfig();
         }
     }, [retired, active, data.ready, loadDispatchConfig, dispatchConfig, dispatchConfigUnsupported, refreshDispatchConfig]);
+    // A receipt may arrive after leaving About, or from another device.
+    const dispatchRevision = data.projection?.snapshot?.editVersions?.[metadata.dotId];
+    const lastRevision = React.useRef(dispatchRevision);
+    React.useEffect(() => {
+        if (!active || !dispatchRevision || lastRevision.current === dispatchRevision) return;
+        lastRevision.current = dispatchRevision;
+        if (dispatchConfig && dispatchConfig.editVersion !== dispatchRevision && !dispatchConfigLoading)
+            void refreshDispatchConfig();
+    }, [active, dispatchRevision, dispatchConfig, dispatchConfigLoading, refreshDispatchConfig]);
     const compactPanel = Platform.OS === 'web' || Platform.OS === 'ios' || Platform.OS === 'android';
     const narrowIos = Platform.OS === 'ios' && !wide;
     const wideRef = React.useRef(wide);

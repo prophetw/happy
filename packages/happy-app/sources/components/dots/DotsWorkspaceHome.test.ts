@@ -538,7 +538,7 @@ it('ignores native events from the previous worker even when both offer the same
     ] }));
     expect(oldMenu.sections[0].title).toBe(wslLabel);
     expect(menu('派活执行器').sections[0].title).toBe(miniLabel);
-    expect(texts(renderer).join('')).toContain('模型与强度使用「设置 → Agents」中的账号偏好');
+    expect(texts(renderer).join('')).toContain('模型与强度请在「本 Dot → 自动选择模型」核对，缺省项跟随 Agents');
     await act(async () => renderer.unmount());
 });
 

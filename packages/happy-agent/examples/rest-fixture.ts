@@ -26,7 +26,7 @@ import type { Transport } from '../src/automation/relay';
 import type { DecryptedSession, DecryptedMachine } from '../src/api';
 
 /** Isolated real loopback HTTP + real receipts + synthetic encrypted relay. Never reads Happy home. */
-export async function fixtureRig(options: { firstSessionId?: string; timeoutMs?: number; offerRetryMs?: number; clock?: () => number; externalIdentity?: import('../src/automation/rest/schema').ExternalIdentity;
+export async function fixtureRig(options: { defaultAgent?: string; firstSessionId?: string; timeoutMs?: number; offerRetryMs?: number; clock?: () => number; externalIdentity?: import('../src/automation/rest/schema').ExternalIdentity;
     origin?: string; additionalBrowserOrigins?: string[]; workerIntervalMs?: number; multipleProjects?: boolean; directorySelection?: boolean; serviceTokens?: import('../src/automation/rest/schema').ServiceTokensConfig;
     serviceTokenMcp?: boolean; projectConcurrency?: number; managedWorkspaceLaunch?: boolean; executeText?: (text: string, directory: string) => string; launchOptions?: LaunchOptionsPolicy; catalog?: () => OptionCatalogEntry[];
     dispatchModels?: () => Promise<import('@slopus/happy-wire').DotDispatchModelsPolicy | undefined> } = {}) {
@@ -86,7 +86,7 @@ export async function fixtureRig(options: { firstSessionId?: string; timeoutMs?:
             };
             return options.managedWorkspaceLaunch ? withManagedWorkspaceLaunch(directory, start, machines) : start();
         },
-        options: async () => ({ defaultAgent: 'codex', catalog: options.catalog?.() ?? fixtureCatalog, policy: options.launchOptions,
+        options: async () => ({ defaultAgent: options.defaultAgent ?? 'codex', catalog: options.catalog?.() ?? fixtureCatalog, policy: options.launchOptions,
             ...(options.dispatchModels ? { dispatchModels: await options.dispatchModels() } : {}) }),
         stop: () => { processState = 'unknown'; return true; }, observe: () => processState as 'running' | 'stopping' | 'stopped' | 'unknown' });
     function readMessages(session: DecryptedSession, cursor: number, limit: number, backward = false) {

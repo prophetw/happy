@@ -1,7 +1,7 @@
 import type { TestloopDotWork } from '@/sync/testloopDots';
 
 const labels = {
-    single: '本轮单次覆盖', pending: '延续选择', dot: '本 Dot', machine: '机器保存值', account: '账号保存值',
+    single: '本轮单次覆盖', pending: '延续选择', dot: '本 Dot', machine: '机器保存值', account: 'Agents 账号偏好',
     auto: '自动建议', fixed: '固定执行器', worker: 'Worker 默认', catalog: '目录匹配', unknown: '来源未知',
 };
 const fields = ['agent', 'model', 'effort'] as const;

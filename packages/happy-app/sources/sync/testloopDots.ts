@@ -235,10 +235,20 @@ export const TestloopDotsRequestSchema = z.discriminatedUnion('action', [
         defaultMachineID: dispatchTargetID.nullable().optional(),
         allowedMachines: z.array(dispatchTargetID).max(64).refine(uniqueStrings).nullable().optional(),
         allowedAgentsChanges: z.array(dotAllowedAgentsChange).min(1).max(32).refine(uniqueMachines).optional(),
+        dispatchModelPolicy: z.object({ automatic: z.boolean(), fixed: machineDefault.extend({
+            defaults: dotDispatchDefaults.pick({ agent: true, model: true, effort: true }).strict().nullable(),
+        }).optional() }).strict().optional(),
         machineDispatchChanges: z.array(machineDefault).min(1).max(32).refine(uniqueMachines).optional(),
         shortcuts: z.array(dotShortcutInput).max(16).optional(),
         projectSelection: dotProjectSelection.optional() }).strict()
         .refine(value => {
+            if (value.dispatchModelPolicy && !value.dispatchModelPolicy.fixed && (value.machineDispatchChanges || value.allowedAgentsChanges)) {
+                return !!value.expectedEditVersion && !!value.dotSessionId && Object.keys(value).every(key =>
+                ['schemaVersion', 'requestId', 'action', 'dotId', 'dotSessionId', 'expectedEditVersion', 'dispatchModelPolicy',
+                    'machineDispatchChanges', 'allowedAgentsChanges', 'shortcuts', 'defaultMachineID', 'allowedMachines'].includes(key));
+            }
+            if (value.dispatchModelPolicy) return !!value.expectedEditVersion && !!value.dotSessionId && Object.keys(value).every(key =>
+                ['schemaVersion', 'requestId', 'action', 'dotId', 'dotSessionId', 'expectedEditVersion', 'dispatchModelPolicy'].includes(key));
             if (value.dispatchChanges && (value.dispatchDefaults !== undefined || value.dispatchTarget || value.projectSelection || value.machineDispatchChanges)) return false;
             if (value.machineDispatchChanges && (value.dispatchDefaults !== undefined || value.dispatchTarget)) return false;
             const hasUnifiedMachineConfig = value.defaultMachineID !== undefined || value.allowedMachines !== undefined

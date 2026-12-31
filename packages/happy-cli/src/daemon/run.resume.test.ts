@@ -61,7 +61,7 @@ vi.mock('@/utils/tmux', () => ({
 }));
 vi.mock('@/resume/localHappyAgentAuth', () => ({ detectResumeSupport: () => ({}), hasLocalHappyAgentAuth: () => false }));
 vi.mock('./happyTerminalBoot', () => ({ startHappyTerminalDaemon: vi.fn() }));
-vi.mock('./dotDispatchModels', () => ({ createDotDispatchModelsReader: () => ({ get: async () => ({ version: 1, agents: [] }) }) }));
+vi.mock('./dotDispatchModels', () => ({ createDotDispatchModelsReader: () => ({ get: async () => ({ version: 1, agents: [{ agent: 'codex', hiddenModels: [], hiddenEfforts: {}, defaultEffort: 'max' }] }) }) }));
 vi.mock('./automationWorker', () => ({ startDaemonAutomation: mocks.startAutomation }));
 vi.mock('./codexSleep', async original => ({
   ...await original<typeof import('./codexSleep')>(),
@@ -119,6 +119,7 @@ vi.mock('./spawnModeArgs', async (importOriginal) => {
 });
 // The real launch guard requires a discovered model and its supported efforts.
 const codexMachine = { cliAvailability: { codex: true }, codexModels: {
+  currentCode: 'gpt-6.2-sol',
   options: ['gpt-6.2-sol','gpt-6.1-sol'].map(code => ({ code, value:code, thinkingLevels:['medium','high','max'] })),
 } };
 vi.mock('@/api/api', () => ({ ApiClient: { create: async () => ({
@@ -459,6 +460,46 @@ describe('daemon resume fallback', () => {
     }
   });
 
+  it('passes confirmed AGY variants without a native default to the session CLI', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'happy-automation-spawn-'));
+    mocks.happyHomeDir = home;
+    try {
+      const models = ['gemini-4-neon-high', 'gemini-4-carbon-high', 'gemini-4-carbon-low'];
+      Object.assign(codexMachine, { cliAvailability: { agy: true }, agyModels: { options: models.map(code => ({ code, value: code })) } });
+      mocks.spawn.mockImplementation((_args, options) => {
+        const [requestID, launchID] = options.env[AUTOMATION_CREATE_ENV].split(':');
+        queueMicrotask(() => mocks.webhook('new-session', { ...metadata, hostPid: 12345 },
+          { ...fallback, encryptionKey: dataKey }, { requestID, launchID }));
+        return { pid: 12345, on: vi.fn() };
+      });
+      await boot({ automation: {
+        endpoint: 'https://fixture.invalid/happy-control/v1', report: vi.fn(),
+        identity: { id: 'worker', sign: async () => Buffer.alloc(0) },
+        registration: {
+          id: 'worker', userID: 'owner', name: 'Fixture Worker', publicKey: 'fixture', machineID: 'machine-1',
+          projects: [], methods: [], protocol: 1,
+          launchOptions: { version: 1, agents: [{ agent: 'agy', modelSource: 'machine', models: [], permissionModes: ['default'] }] },
+        },
+      } });
+      for (const [index, model] of models.entries()) {
+        const effort = index === 2 ? 'low' : 'high';
+        const reply = await mocks.handlers.automationControl({ version: 1, operation: 'create',
+          requestID: 'variant-' + index, directory: '/project', options: { agent: 'agy', model } });
+        expect(reply).toMatchObject({ state: 'confirmed', options: { agent: 'agy', model, effort, permissionMode: 'default' } });
+        expect(mocks.spawn.mock.calls.at(-1)?.[0]).toEqual(
+          ['agy', '--happy-starting-mode', 'remote', '--started-by', 'daemon', '--permission-mode', 'default', '--model', model, '--effort', effort]);
+      }
+      expect(await mocks.handlers.automationControl({ version: 1, operation: 'create',
+        requestID: 'missing', directory: '/project', options: { agent: 'agy' } })).toMatchObject({ errorCode: 'OPTION_DENIED' });
+      expect(mocks.spawn).toHaveBeenCalledTimes(models.length);
+    } finally {
+      codexMachine.cliAvailability = { codex: true };
+      Reflect.deleteProperty(codexMachine, 'agyModels');
+      mocks.happyHomeDir = testHome;
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it.each(['pre-request-exit', 'unverified-exit', 'late-registration', 'agy-incompatible'])(
     'reconciles a claimed REST create with a real child and %s', async (scenario) => {
       const fixturePath = new URL('../../../happy-agent/examples/rest-fixture.ts', import.meta.url).pathname;
@@ -472,7 +513,7 @@ describe('daemon resume fallback', () => {
       try {
         if (agy) {
           // Make AGY the daemon's ambient executor for this isolated child.
-          Object.assign(codexMachine, { cliAvailability: { agy: true }, agyModels: { options: [{ code: 'gemini-helium-xhigh', value: 'Helium' }] } });
+          Object.assign(codexMachine, { cliAvailability: { agy: true }, agyModels: { currentCode: 'gemini-helium-xhigh', options: [{ code: 'gemini-helium-xhigh', value: 'Helium' }] } });
         }
         await boot();
         rig.transport.rpc = async (_machine: unknown, input: unknown) => await mocks.handlers.automationControl(input);

@@ -18,6 +18,7 @@ import { machineLabels } from '@/sync/machineLabel';
 import { DotAvatar } from './DotAvatar';
 import { DotDispatchDefaultsFields } from './DotDispatchDefaultsFields';
 import { dotPermissionModeLabel } from './dotPermissionLabels';
+import { DotModelPolicy } from './DotModelPolicy';
 import { DotMachinesAndDispatchPanel, type DotMachinesDispatchEditor } from './DotMachinesAndDispatchPanel';
 import {
     buildDotDispatchUpdatePayload,
@@ -323,7 +324,7 @@ export function DotAboutPanel({ simple = false, machinesOpen, setMachinesOpen, c
                     <Text style={value ? valueText : muted}>{value ? executorLabel(value.agent) : '沿用执行端默认'}</Text>
                 </View>
                 <View style={{ flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', columnGap: 12, rowGap: 2 }}>
-                    <Text style={muted}>模型与推理强度跟随「设置 → Agents」</Text>
+                    <Text style={muted}>请在「本 Dot」首页核对当前选模方式</Text>
                     {value?.speed && <Text style={valueText}>{value.speed === 'fast' ? '⚡ Fast' : '标准'}</Text>}
                 </View>
                 <View style={{ flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', columnGap: 12, rowGap: 2 }}>
@@ -455,13 +456,13 @@ export function DotAboutPanel({ simple = false, machinesOpen, setMachinesOpen, c
     const defaults = machine?.defaultDispatch;
     const catalog = machine?.catalog;
     const agent = catalog?.agents.find(item => item.agent === (defaults?.agent ?? catalog.defaultAgent));
-    const summary = machine ? [machineSummary, agent?.agent, '模型与强度跟随 Agents'].filter(Boolean).join(' · ') : machineSummary;
+    const summary = machine ? [machineSummary, !config?.automaticDispatch && agent?.agent].filter(Boolean).join(' · ') : machineSummary;
     const current = workerDraft || reading === 'worker' ? entries.worker : null;
 
     return <View testID="dot-about-panel" style={{ gap: 12, paddingBottom: 16 }}>
         {[{ machineID: '本 Dot', defaults: dot.dispatchDefaults }, ...machineDefaults ?? []].map(({ machineID, defaults }) =>
             defaults && (defaults.model || defaults.effort) ? <View key={machineID}>
-                <Text style={muted}>旧派活偏好（已停用）· {machineLabel(machineID)} · {[defaults.agent, defaults.model, defaults.effort].filter(Boolean).join(' / ')}</Text>
+                <Text style={muted}>旧模型与强度（未启用）· {machineLabel(machineID)} · {[defaults.agent, defaults.model, defaults.effort].filter(Boolean).join(' / ')}</Text>
                 {machinesDispatchEditor?.onOpenDispatchModelsSettings
                     ? editButton('在 Agents 核对', () => machinesDispatchEditor.onOpenDispatchModelsSettings?.({
                         ...defaults, machineID: machineID === '本 Dot' ? undefined : machineID,
@@ -488,6 +489,9 @@ export function DotAboutPanel({ simple = false, machinesOpen, setMachinesOpen, c
                 {!draft && !reading && startDuty && editButton('编辑职责', startDuty, editor?.blocked, true)}
             </View>
         </View>
+        {unified && config?.automaticDispatch !== undefined && <DotModelPolicy
+            config={config} editor={machinesDispatchEditor} onRefresh={onMachinesSaved} errorText={dispatchSaveError}
+            onDuty={startDuty} onGlobal={global && globalInstructions.value ? () => setReading('global') : undefined} />}
         {!simple && global && <>
             <Text accessibilityRole="header" style={subheading}>通用设置 · 所有 Dot 生效</Text>
             <View testID="dot-about-worker-section" style={card}>

@@ -51,7 +51,7 @@ const DELIVERY_MODE_LABELS: Record<string, string> = {
     immediate: '立即补充（steer）', queue: '排队发送', continue: '中断续办', 'turn-only': '仅限本轮',
 };
 const SOURCE_LABELS: Record<string, string> = {
-    single: '本轮单次覆盖', pending: '延续选择', dot: '本 Dot', machine: '机器保存值', account: '账号保存值',
+    single: '本轮单次覆盖', pending: '延续选择', dot: '本 Dot', machine: '机器保存值', account: 'Agents 账号偏好',
     auto: '自动建议', fixed: '固定执行器', worker: 'Worker 默认', catalog: '目录匹配', unknown: '来源未知',
 };
 const LEGACY_SOURCE_LABELS: Record<string, string> = {
@@ -530,7 +530,7 @@ export function DotDispatchDetail(props: Props) {
                 ? fields.map(k => sel.suggestion[k] ?? '—').join(' / ') : '未提供';
             const hostStr = fields.map(k => sel.host[k] ?? '默认').join(' / ');
             const workerStr = sel.worker ? fields.map(k => sel.worker?.[k] ?? '未确认').join(' / ') : '未确认';
-            summary = `建议 ${sugStr} → 宿主 ${hostStr} → Worker ${workerStr}`;
+            summary = `建议 ${sugStr} → 宿主 ${hostStr} → Worker ${workerStr} · 来源 ${fields.map(k => SOURCE_LABELS[sel.sources[k]]).join(' / ')}`;
 
             if (sel.mismatched) {
                 nodeTone = 'error';
@@ -565,7 +565,7 @@ export function DotDispatchDetail(props: Props) {
             children: <View style={{ gap: 8 }}>
                 {sel ? <>
                     <View style={{ gap: 4 }}>
-                        <Text style={[muted, { fontWeight: '600' }]}>1. 自动建议（Dot 策略 / 账号模型策略）</Text>
+                        <Text style={[muted, { fontWeight: '600' }]}>1. 自动建议（由 Dot 按任务选择）</Text>
                         <Text selectable style={body}>
                             {fields.some(k => sel.suggestion[k])
                                 ? fields.map(k => `${fieldNames[k]}：${sel.suggestion[k] ?? '未提供'}`).join(' · ')

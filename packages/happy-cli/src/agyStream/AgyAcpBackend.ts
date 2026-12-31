@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import type { ContentBlock, PromptResponse, SessionConfigOption, SessionUpdate } from '@agentclientprotocol/sdk';
 import { redact } from 'happy-agent/automation';
+import { agyDispatchVariant } from '@slopus/happy-wire';
 
 import { AcpBackend, type AcpPermissionHandler } from '@/agent/acp/AcpBackend';
 import { extractConfigOptionsFromPayload, flattenConfigSelectOptions, type AcpSessionConfigSnapshot } from '@/agent/acp/sessionConfigMetadata';
@@ -264,12 +265,14 @@ export class AgyAcpBackend {
     const priorModel = this.selector('model');
     const previousModel = priorModel?.type === 'select' ? priorModel.currentValue : undefined;
     let requestedEffort = this.effort;
+    let embeddedEffort: string | undefined;
     if (this.model) {
       const isExactModel = priorModel?.type === 'select' && flattenConfigSelectOptions(priorModel.options).some(
         option => [option.code, option.value].some(value => value.toLowerCase() === this.model!.toLowerCase()),
       );
       await this.select('model', isExactModel ? this.model : variant?.[1] ?? this.model);
       if (!isExactModel && variant) requestedEffort = variant[2] ?? variant[3];
+      if (isExactModel) embeddedEffort = agyDispatchVariant(this.model).effort;
     }
     const effortSelector = this.selector('thought_level');
     const activeModel = this.selector('model');
@@ -277,7 +280,8 @@ export class AgyAcpBackend {
       this.defaultEffort = effortSelector?.type === 'select' ? effortSelector.currentValue : undefined;
     }
     const effort = requestedEffort === null && effortSelector ? this.defaultEffort : requestedEffort;
-    if (effort) await this.select('thought_level', effort);
+    // A combined ACP model can already encode the only level and expose no separate selector.
+    if (effort && (effortSelector || effort !== embeddedEffort)) await this.select('thought_level', effort);
     this.appliedPermissionMode = permissionMode;
   }
 

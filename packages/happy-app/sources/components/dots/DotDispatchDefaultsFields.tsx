@@ -182,7 +182,7 @@ export function DotDispatchDefaultsFields({ value, onChange, options, disabled, 
                     disabled={locked || !agentChoices.length} onSelect={chooseAgent} />
             </View>
             {agent && !agentState.invalid && <>
-                <Text style={text}>模型与强度使用「设置 → Agents」中的账号偏好。</Text>
+                <Text style={text}>模型与强度请在「本 Dot → 自动选择模型」核对，缺省项跟随 Agents。</Text>
                 <CodexSpeedPicker title="默认派活速度" value={value?.speed} disabled={locked}
                     supported={dispatchSupportsFast(agent)}
                     onChange={speed => onChange({ ...value, agent: agent.agent, speed })} />

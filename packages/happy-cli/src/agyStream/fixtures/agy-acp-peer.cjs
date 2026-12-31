@@ -11,10 +11,10 @@ let active;
 const choices = { model: 'gemini-4-neon', thought_level: 'high', mode: 'default' };
 const config = () => ({
   configOptions: [
-    ['model', [['gemini-4-neon', 'Gemini 4 Neon'], ['gemini-pro-orchestrator-neon', 'Orchestrator (Neon)'], ['gemini-4-hydrogen', 'Gemini 4 Hydrogen'], ['gemini-3.8-flash', 'Gemini 3.8 Flash']]],
+    ['model', [['gemini-4-neon', 'Gemini 4 Neon'], ['gemini-4-carbon-high', 'Gemini Carbon (High)'], ['gemini-pro-orchestrator-neon', 'Orchestrator (Neon)'], ['gemini-4-hydrogen', 'Gemini 4 Hydrogen'], ['gemini-3.8-flash', 'Gemini 3.8 Flash']]],
     ['thought_level', [['low', 'Low'], ['medium', 'Medium'], ['high', 'High']]],
     ['mode', [['default', 'Default'], ['plan', 'Plan']]],
-  ].filter(([id]) => id !== 'thought_level' || choices.model !== 'gemini-pro-orchestrator-neon').map(([id, options]) => ({
+  ].filter(([id]) => id !== 'thought_level' || !['gemini-pro-orchestrator-neon', 'gemini-4-carbon-high'].includes(choices.model)).map(([id, options]) => ({
     id, category: id, type: 'select', currentValue: choices[id],
     options: options.map(([value, name]) => ({ value, name })),
   })),
