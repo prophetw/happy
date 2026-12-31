@@ -78,6 +78,7 @@ vi.mock('@/daemon/controlClient', () => ({
     requestCodexSessionSleep: mocks.requestSleep,
 }));
 vi.mock('@/utils/createSessionMetadata', () => ({
+    isAutomationExecution: () => Boolean(process.env.HAPPY_TASK_ID || process.env.HAPPY_AUTOMATION_EXECUTION === '1'),
     createSessionMetadata: ({ startedBy }: { startedBy: string }) => ({ metadata: { startedBy, hostPid: process.pid, flavor: 'codex' }, state: {} }),
 }));
 vi.mock('@/utils/setupOfflineReconnection', () => ({
@@ -294,7 +295,7 @@ describe('Codex resume startup readiness', () => {
         });
         await runCodex({ credentials, startedBy: 'daemon' });
         expect(mocks.notify.mock.calls.map(([event]) => event.kind)).toEqual(['failed', 'done']);
-        expect(mocks.notify.mock.calls[0][0].data.errorCode).toBe('serverOverloaded');
+        expect(mocks.notify.mock.calls[0][0].data.errorCode).toBe('rateLimited');
     });
 
     it('does not send a success notification for a user cancellation', async () => {
@@ -762,14 +763,21 @@ describe('background Codex sleep handoff', () => {
         expect(mocks.sendTurn.mock.calls[1][0]).toContain('Queued follow-up');
     });
 
-    it('keeps an async question online and sleeps after the answer completes its own turn', async () => {
+    it('keeps an async question online and sleeps after its bound turn completes', async () => {
         vi.stubEnv('HAPPY_CODEX_IDLE_SLEEP_MS', '1000');
         vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
         mocks.requestSleep.mockResolvedValue({ status: 'accepted' });
+        let finish!: () => void;
+        mocks.steerTurn.mockResolvedValue(true);
         mocks.sendTurn.mockImplementationOnce(async () => {
+            mocks.liveTurnId = 'first';
+            mocks.eventHandler!({ type: 'task_started', turn_id: 'first' });
             mocks.eventHandler!({ type: 'agent_message', delivery: 'async', thread_id: 'native-thread', turn_id: 'first',
                 item_id: 'color', questions: [{ title: 'Which color?', options: ['Blue'] }] });
-            return completeTurn();
+            await new Promise<void>(resolve => { finish = resolve; });
+            mocks.liveTurnId = null;
+            mocks.eventHandler!({ type: 'task_complete', status: 'completed', turn_id: 'first' });
+            return { aborted: false };
         });
         const run = runCodex({ credentials, startedBy: 'daemon' });
         await vi.waitFor(() => expect(mocks.eventHandler).not.toBeNull());
@@ -781,13 +789,15 @@ describe('background Codex sleep handoff', () => {
         const [, answer] = mocks.session.rpcHandlerManager.registerHandler.mock.calls.find(([name]) => name === 'communication')!;
         const id = 'codex-async:native-thread:color';
         await answer({ id, kind: 'form', status: 'answered', answers: { [`${id}:0`]: { options: ['Blue'] } } });
-        await vi.waitFor(() => expect(mocks.sendTurn).toHaveBeenCalledTimes(2));
+        expect(mocks.steerTurn).toHaveBeenCalledWith(expect.stringContaining('Blue'), [],
+            { expectedTurnId: 'first', reportRejection: true });
+        finish();
         await vi.advanceTimersByTimeAsync(1000);
         await vi.waitFor(() => expect(mocks.requestSleep).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
             trigger: 'idle', afterSeq: 11,
         })));
         await run;
-        expect(mocks.sendTurn.mock.calls[1][0]).toContain('Blue');
+        expect(mocks.sendTurn).toHaveBeenCalledOnce();
     });
 
     it('starts idle countdown after a failed turn and cancels it when a newer turn arrives before expiry', async () => {

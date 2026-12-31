@@ -51,17 +51,20 @@ function parseRetryDelayMs(message: unknown): number | undefined {
 }
 
 /** Parse bounded retry and recovery signals from Codex JSON stderr lines. */
-export function readHostedModelTrace(line: string): HostedModelTrace | undefined {
+export function readHostedModelTrace(line: string, worker = false): HostedModelTrace | undefined {
     if (line.length > 64 * 1024 || line[0] !== '{') return;
     try {
         const record = JSON.parse(line);
         const fields = record?.fields;
-        if (!fields || !Array.isArray(record.spans)) return;
-        const turnId = record.spans.find((span: any) => span?.name === 'run_sampling_request')?.turn_id;
+        if (!fields) return;
+        const spans = Array.isArray(record.spans) ? record.spans : [];
+        // With a narrow Worker log filter, 0.177.4 supplies the turn directly on sampling retries.
+        const turnId = spans.find((span: any) => span?.name === 'run_sampling_request')?.turn_id
+            ?? (worker && record.target === 'codex_core::responses_retry' && fields.request === 'Sampling'
+                ? fields.turn_id : undefined);
         if (typeof turnId !== 'string' || !turnId) return;
-
         if (record.target === 'codex_core::client' && fields.message === 'falling back to HTTP'
-            && record.spans.some((span: any) => span?.name === 'handle_response_stream_error')) {
+            && spans.some((span: any) => span?.name === 'handle_response_stream_error')) {
             return { kind: 'fallback', turnId };
         }
         if (record.target === 'codex_core::responses_retry') {
@@ -74,7 +77,8 @@ export function readHostedModelTrace(line: string): HostedModelTrace | undefined
                 const samplingError = typeof fields.sampling_error === 'string' ? fields.sampling_error : '';
                 const attempt = positiveSafeInt(fields.retries);
                 const maxAttempts = positiveSafeInt(fields.max_retries);
-                const delayMs = parseRetryDelayMs(fields.message);
+                const delayMs = typeof fields.delay === 'string' && /^\d+(?:\.\d+)?(?:ms|s)$/.test(fields.delay)
+                    ? parseRetryDelayMs('in ' + fields.delay) : parseRetryDelayMs(fields.message);
                 return {
                     kind: 'retry_info',
                     turnId,

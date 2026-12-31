@@ -424,6 +424,12 @@ Happy 使用官方 `@modelcontextprotocol/server@2.4.0` 的 SEP-2640 SkillsExten
 
 手机与Web的批准页面在本仓库 `packages/happy-app/sources/`；Expo `app.config.js` 当前 runtime=21，个人preview目标为 owner `prophetwayen`、项目 `1d018bd8-34db-4b57-a0a9-61f24671153e`、channel/environment `preview`、iOS bundle `com.prophetwayen.happy.preview`。app.config.js 缺少个人覆盖时仍会回到上游默认；preview-store/submit 不能直接照搬，发布前须按 AGENTS.md 核验。本轮改动为JS页面与适配，没有新增原生模块；这不替代实际手机runtime/连通性验收。本次未执行Expo/native/OTA构建或发布。
 
+## Codex 执行会话的模型等待诊断
+
+Worker 启动的 Codex 会话在 Happy 本地会话日志中写入 `[CodexModel]`。按轮次摘要关联事件。连续 60 秒没有进展时，`tool_wait` 表示尚有工具未完成，`model_wait` 表示暂未观察到输出，`retry_wait` 表示重试后仍在等待。每段静默只提示一次。单凭静默不能判定断流。
+
+`ws_idle_timeout` 来自原生超时事件，`requestMs` 从请求发出开始计算，`reused` 来自原生连接标记。`stream_retry` 记录原生重试序号、原因分类与计划延迟。重发后收到模型内容或新工具调用才记 `model_recovered`。诊断不记录原始标识、错误文本、请求或工具内容，不中断执行或重发任务。进程退出清除观察状态。
+
 ## Worker 观察与健康日志（2026-11-10 优化版，已部署）
 
 Worker 对普通会话采用按消息序号递增的进程内观察缓存，仅保留最新 turn、输入序号与游标，不缓存消息正文。缓存最多 1,000 个会话；进程重启、会话路径/进程/密钥变化或会话序号回退时，从头重新核对历史。完整分页成功后才更新缓存，分页失败不跳过未核验消息。进程状态、所有权证明和任务授权仍实时检查，不能用缓存恢复发送或取消权限。

@@ -763,7 +763,7 @@ export async function runCodex(opts: {
 
     client = restriction
         ? createRestrictedTaskClient(taskSleepSupported)
-        : new CodexAppServerClient(sandboxConfig, { excludeResumeTurns: wakeAfterSeq !== undefined, taskSleep: taskSleepSupported });
+        : new CodexAppServerClient(sandboxConfig, { workerDiagnostics: automation, excludeResumeTurns: wakeAfterSeq !== undefined, taskSleep: taskSleepSupported });
     session.rpcHandlerManager.registerHandler('dot-steer', createCodexDotSteerHandler(() => session, client, () => {
         if (!wakeReady || isSleepClosing() || shouldExit || killRequested || abortInProgress || turnOutcome) return;
         return { originalSeq: activeTurnInput?.originalSeq, turnID: currentTurnId };

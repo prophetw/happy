@@ -17,6 +17,7 @@ import { execSync, type ChildProcess } from 'node:child_process';
 import { spawn as crossSpawn } from 'cross-spawn';
 import { createInterface, type Interface as ReadlineInterface } from 'node:readline';
 import { logger } from '@/ui/logger';
+import { WorkerModelDiagnostics } from './workerModelDiagnostics';
 import type {
     InitializeParams,
     NewConversationParams,
@@ -318,8 +319,12 @@ export class CodexAppServerClient {
         for (const id of ids) this.userInputResolvedHandler?.(String(id));
     }
 
-    constructor(sandboxConfig?: SandboxConfig, private readonly host?: { executable?: string; args?: string[]; env?: Record<string, string>; cwd?: string; config?: Record<string, unknown>; instructions?: string; excludeResumeTurns?: boolean; taskSleep?: boolean; disableApplyPatch?: boolean; onNotification?: (method: string, params: any) => void; onStderrLine?: (line: string) => void; onExit?: () => void; notificationTransaction?: (dispatch: () => void) => void }) {
+    private readonly modelDiagnostics?: WorkerModelDiagnostics;
+
+    constructor(sandboxConfig?: SandboxConfig, private readonly host?: { workerDiagnostics?: boolean; executable?: string; args?: string[]; env?: Record<string, string>; cwd?: string; config?: Record<string, unknown>; instructions?: string; excludeResumeTurns?: boolean; taskSleep?: boolean; disableApplyPatch?: boolean; onNotification?: (method: string, params: any) => void; onStderrLine?: (line: string) => void; onExit?: () => void; notificationTransaction?: (dispatch: () => void) => void }) {
         this.sandboxConfig = sandboxConfig;
+        if (host?.workerDiagnostics) this.modelDiagnostics = new WorkerModelDiagnostics(
+            event => logger.debug('[CodexModel] ' + JSON.stringify(event)));
     }
 
     get threadId(): string | null {
@@ -845,7 +850,7 @@ export class CodexAppServerClient {
         // Native child_process.spawn fails with ENOENT for .cmd shims (issues #980, #1016).
         const proc = crossSpawn(command, args, {
             stdio: ['pipe', 'pipe', 'pipe'],
-            env: { ...env, ...this.host?.env },
+            env: { ...env, ...this.host?.env, ...this.modelDiagnostics?.env },
             ...(this.host?.cwd ? { cwd: this.host.cwd } : {}),
             windowsHide: true,
         });
@@ -865,6 +870,7 @@ export class CodexAppServerClient {
                 return;
             }
             this.connected = false;
+            this.modelDiagnostics?.stop();
             this.host?.onExit?.();
             const finishExit = () => {
             if (this.process !== proc || this.processEpoch !== epoch) return;
@@ -896,9 +902,11 @@ export class CodexAppServerClient {
             else finishExit();
         });
 
-        if (this.host?.onStderrLine && proc.stderr) {
+        if ((this.modelDiagnostics || this.host?.onStderrLine) && proc.stderr) {
             createInterface({ input: proc.stderr }).on('line', line => {
-                if (this.process === proc && this.processEpoch === epoch) this.host?.onStderrLine?.(line);
+                if (this.process !== proc || this.processEpoch !== epoch) return;
+                this.modelDiagnostics?.stderr(line);
+                this.host?.onStderrLine?.(line);
             });
         } else {
             proc.stderr?.on('data', (chunk: Buffer) => {
@@ -975,6 +983,7 @@ export class CodexAppServerClient {
         const epoch = this.processEpoch;
         logger.debug(`[CodexAppServer] Disconnecting; pid=${pid ?? 'none'}`);
 
+        this.modelDiagnostics?.stop();
         this.readline?.close();
         this.readline = null;
 
@@ -1936,6 +1945,9 @@ export class CodexAppServerClient {
 
     private handleNotification(method: string, params: any): void {
         this.host?.onNotification?.(method, params);
+        if (this.modelDiagnostics && params?.threadId === this._threadId) {
+            this.modelDiagnostics.notify(method, params);
+        }
         if (method === 'serverRequest/resolved') {
             if (this.submittedUserInputIds.delete(params.requestId)) {
                 this.userInputReceipt?.(String(params.requestId), true);

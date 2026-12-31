@@ -21,7 +21,7 @@ export function createRestrictedTaskClient(taskSleep = false) {
         chmodSync(target, 0o600);
     }
     return new CodexAppServerClient(undefined, {
-        env: { CODEX_HOME: home }, disableApplyPatch: true, taskSleep,
+        env: { CODEX_HOME: home }, workerDiagnostics: true, disableApplyPatch: true, taskSleep,
         config: {
             features: { ...Object.fromEntries(disabledTaskFeatures.map(feature => [feature, false])), skip_host_skill_discovery: true },
             web_search: 'disabled', project_doc_max_bytes: 0,
