@@ -282,7 +282,7 @@ export function DotObservationPanel({ sessionId, workspaceId, dotId, dotSessionI
             {(['dot', 'user'] as const).map(value => {
                 const selected = memoryScope === value;
                 return <Pressable key={value} accessibilityRole="button" accessibilityLabel={value === 'dot' ? 'Dot级记忆' : '用户级记忆'}
-                    accessibilityState={{ selected }} onPress={() => {
+                    aria-selected={selected} accessibilityState={{ selected }} onPress={() => {
                         if (!selected) { setMemoryScope(value); setCatalogStart(null); }
                         setOpenedMemory(null);
                     }} style={{ paddingHorizontal: 10, paddingVertical: compactList ? 6 : 10, minHeight: compactList ? 40 : undefined,

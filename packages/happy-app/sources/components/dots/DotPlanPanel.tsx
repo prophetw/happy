@@ -395,7 +395,8 @@ export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onSource
     const muted = { color: ink.secondary, fontSize: 13, lineHeight: 20 };
     const title = { color: colors.text, fontSize: 20, lineHeight: 28, fontWeight: '600' as const };
     const button = (label: string, onPress: () => void, name = label, primary = false, compact = false, scopeButton = false) =>
-        <Pressable accessibilityRole="button" accessibilityState={scopeButton ? { selected: primary } : undefined} accessibilityLabel={name} disabled={busy || savingRef.current} onPress={onPress}
+        <Pressable accessibilityRole="button" accessibilityLabel={name} disabled={busy || savingRef.current} onPress={onPress}
+            aria-selected={scopeButton ? primary : undefined} accessibilityState={scopeButton ? { selected: primary } : undefined}
             style={{
                 minHeight: compact ? 32 : 40,
                 justifyContent: 'center',
