@@ -238,6 +238,7 @@ function UserTextBlock(props: {
   };
   const saveToNote = React.useContext(DotNoteSaveContext);
   const clips = React.useContext(DotClipContext);
+  const clipId = clips?.ordinary ? props.message.id : props.message.serverId;
   const copyTargetStyle = isOtherParticipantMessage(props.message)
     ? styles.userCopyTargetOther
     : styles.userCopyTarget;
@@ -303,12 +304,12 @@ function UserTextBlock(props: {
     );
   }
 
-  const Bubble = clips && props.message.serverId && Platform.OS === 'ios' ? View : LongPressCopyable;
+  const Bubble = clips && clipId && Platform.OS === 'ios' ? View : LongPressCopyable;
 
   return (
     <UserMessageFrame pending={props.message.pending} queuedWhileBusy={props.message.meta?.queuedWhileBusy} createdAt={props.message.createdAt} sendError={props.message.sendError} hostedStatus={hostedStatus?.text} hostedAlert={hostedStatus?.alert} author={props.message.author}>
       <Bubble style={copyTargetStyle} text={parsed.text}>
-        <DotClipBody kind="user" sessionId={props.sessionId} id={props.message.serverId} at={props.message.createdAt} text={parsed.text}>
+        <DotClipBody kind="user" sessionId={props.sessionId} id={clipId} at={props.message.createdAt} text={parsed.text}>
           <View style={[styles.userMessageBubble, styles.userMessageBubbleSolid, bubbleStyle]}>
             <MarkdownView externalCopyHandler markdown={parsed.text} onOptionPress={handleOptionPress} sessionId={props.sessionId} />
           </View>
@@ -340,6 +341,7 @@ function AgentTextBlock(props: {
   const saveToNote = React.useContext(DotNoteSaveContext);
 
   const clips = React.useContext(DotClipContext);
+  const clipId = clips?.ordinary ? props.message.id : props.message.serverId;
   // Hide thinking messages
   if (props.message.isThinking) {
     return null;
@@ -354,8 +356,8 @@ function AgentTextBlock(props: {
     <View style={styles.agentMessageContainer}>
       {preview ? <ToolPreview key={props.sessionId + ':' + props.message.id} message={props.message}
         sessionId={props.sessionId} metadata={props.metadata} state={props.previewState} />
-        : <DotClipBody kind="dot" sessionId={props.sessionId} id={props.message.serverId} at={props.message.createdAt} text={props.message.text}>
-            <MarkdownView externalCopyHandler={!!clips && !!props.message.serverId && Platform.OS === 'ios'}
+        : <DotClipBody kind="dot" sessionId={props.sessionId} id={clipId} at={props.message.createdAt} text={props.message.text}>
+            <MarkdownView externalCopyHandler={!!clips && !!clipId && Platform.OS === 'ios'}
               markdown={props.message.text} onOptionPress={handleOptionPress} sessionId={props.sessionId} />
           </DotClipBody>}
       {!preview && <MessageInbox message={props.message} />}

@@ -9,7 +9,7 @@ import { getServerUrl } from '@/sync/serverConfig';
 import { discoverDotsWorkspaces } from '@/sync/testloopDotsEntry';
 import type { FileDirectory, FileDot, FilePage } from './dotFileBrowser';
 
-async function directory(known: OutputWorkspace[] | undefined, current: () => boolean): Promise<FileDirectory> {
+export async function readDotDirectory(known: OutputWorkspace[] | undefined, current: () => boolean): Promise<FileDirectory> {
     const encryption = sync.encryption, serverUrl = getServerUrl();
     const found = known ? undefined : await discoverDotsWorkspaces({
         refreshSessions: sync.refreshDotsSessions,
@@ -44,7 +44,7 @@ export function useDotFilePages(dot: FileDot | undefined, known: OutputWorkspace
         setLoading(true);
         try {
             const scope = dot ? { dots: [dot], workspaces: [dot], partial: false }
-                : !reloadDirectory && sources.current ? sources.current : await directory(known, current);
+                : !reloadDirectory && sources.current ? sources.current : await readDotDirectory(known, current);
             if (!current()) return;
             if (!dot && scope !== sources.current) choices(scope.dots);
             sources.current = scope;

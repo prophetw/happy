@@ -93,6 +93,7 @@ import { RigActivityBar } from '@/components/RigActivityBar';
 import { AnimatedFade } from '@/components/AnimatedOverlay';
 import { DotsWorkspacePanel, DotWorkspaceHeaderLink, DotWorkColumnToggle } from './DotsWorkspacePanel';
 import { DotExecutionSupplement } from '@/components/dots/DotWorkSupplement';
+import { SessionClips } from '@/components/dots/SessionClips';
 import { DotSessionContent, type DotComposerFilesBridge } from '@/components/dots/DotSessionContent';
 import type { DotDispatchOverride } from '@slopus/happy-wire';
 import { readTestloopDotsMetadata, type TestloopDotsMetadata } from '@/sync/testloopDots';
@@ -709,22 +710,23 @@ export const SessionView = React.memo((props: { id: string; dotExecution?: boole
                                 onClearDotDispatchOverride={dotDispatch?.onClearDispatchOverride}
                                 dotFiles={dotFiles}
                             />}
-                        </DotSessionContent> : <SessionViewLoaded
-                            key={routeId}
-                            sessionId={sessionId}
-                            session={session}
-                            pending={pendingChat}
-                            dotExecution={props.dotExecution}
-                            dotTaskId={props.dotTaskId}
-                            dotSendRequestId={props.dotSendRequestId}
-                            dotSessionId={props.dotSessionId}
-                            dotTurnId={props.dotTurnId}
-                            active={isFocused}
-                            headerAccessoryHeight={tabStripHeight}
-                            onHeaderBackdropVisibilityChange={contentRunsUnderHeader
-                                ? setHeaderBackdropVisible
-                                : undefined}
-                        />}
+                        </DotSessionContent> : <SessionClips key={routeId} sessionId={sessionId} active={isFocused}>
+                            <SessionViewLoaded
+                                sessionId={sessionId}
+                                session={session}
+                                pending={pendingChat}
+                                dotExecution={props.dotExecution}
+                                dotTaskId={props.dotTaskId}
+                                dotSendRequestId={props.dotSendRequestId}
+                                dotSessionId={props.dotSessionId}
+                                dotTurnId={props.dotTurnId}
+                                active={isFocused}
+                                headerAccessoryHeight={tabStripHeight}
+                                onHeaderBackdropVisibilityChange={contentRunsUnderHeader
+                                    ? setHeaderBackdropVisible
+                                    : undefined}
+                            />
+                        </SessionClips>}
                     </View>
                 ) : (
                     <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center' }}>

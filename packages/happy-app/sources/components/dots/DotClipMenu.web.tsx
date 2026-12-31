@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { useUnistyles } from 'react-native-unistyles';
-import { clipActions, type ClipAction, type ClipSource } from '@/sync/dotClip';
+import { clipActions, sessionClipActions, type ClipMenu, type ClipSource } from '@/sync/dotClip';
 
 const { createPortal } = require('react-dom');
 
@@ -28,7 +28,7 @@ function readSelection(sessionId: string) {
     if (text.trim()) return { source, text, rect, root };
 }
 
-export function DotClipMenu({ sessionId, act }: { sessionId: string; act: ClipAction }) {
+export function DotClipMenu({ sessionId, act, ordinary }: ClipMenu & { sessionId: string }) {
     const { theme: { colors } } = useUnistyles();
     const [clip, setClip] = React.useState<ReturnType<typeof readSelection>>();
     const used = React.useRef(false);
@@ -66,17 +66,17 @@ export function DotClipMenu({ sessionId, act }: { sessionId: string; act: ClipAc
     }, [sessionId]);
     if (!clip || !clip.root.isConnected || clip.source.sessionId !== sessionId) return null;
     const { rect } = clip;
-    const width = Math.min(innerWidth - 16, 366);
+    const width = Math.min(innerWidth - 16, ordinary ? 228 : 366);
     const gap = matchMedia('(pointer: coarse)').matches ? 38 : 10;
     const left = Math.max(8, Math.min(innerWidth - width - 8, rect.left + (rect.width - width) / 2));
-    const height = width < 320 ? 90 : 48;
+    const height = width < (ordinary ? 200 : 320) ? 90 : 48;
     const top = rect.top > gap + height + 8 ? rect.top - height - gap : Math.min(rect.bottom + gap, innerHeight - height - 8);
     return createPortal(<div data-clip-menu role="toolbar" aria-label="选文操作"
         onMouseDown={e => e.preventDefault()} onPointerDown={e => e.stopPropagation()}
         style={{ position: 'fixed', left, top, width, boxSizing: 'border-box', zIndex: 2147483647, display: 'flex',
             flexWrap: 'wrap', padding: 3, userSelect: 'none', borderRadius: 13, background: colors.surface,
             border: '1px solid ' + colors.divider, boxShadow: '0 4px 22px #0003' }}>
-        {clipActions.map(label => <button key={label} type="button"
+        {(ordinary ? sessionClipActions : clipActions).map(label => <button key={label} type="button"
             style={{ flex: '1 0 auto', padding: '0 4px', minHeight: 40, fontSize: 13, border: 0, borderRadius: 9,
                 background: 'transparent', color: label === '加入待继续' ? colors.textLink : colors.text, cursor: 'pointer' }}
             onMouseEnter={e => e.currentTarget.style.background = colors.surfaceHigh}

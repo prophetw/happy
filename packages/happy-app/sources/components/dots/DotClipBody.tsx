@@ -3,19 +3,19 @@ import { Modal, Platform, Pressable, Text, TextInput, View } from 'react-native'
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { useUnistyles } from 'react-native-unistyles';
 import { LongPressCopyable } from '../LongPressCopyable';
-import { clipActions, type ClipAction, type ClipSource } from '@/sync/dotClip';
+import { clipActions, sessionClipActions, type ClipMenu, type ClipSource } from '@/sync/dotClip';
 
-export const DotClipContext = React.createContext<ClipAction | null>(null);
+export const DotClipContext = React.createContext<ClipMenu | null>(null);
 
 export function DotClipBody({ children, text, id, sessionId, kind, at }: {
     children: React.ReactNode; text: string; id?: string; sessionId: string; kind: ClipSource['kind']; at: number;
 }) {
-    const act = React.useContext(DotClipContext);
+    const menu = React.useContext(DotClipContext);
     const [open, setOpen] = React.useState(false);
     const [selection, setSelection] = React.useState('');
     const { theme: { colors } } = useUnistyles();
     const pending = React.useRef<(() => void) | undefined>(undefined);
-    if (!act || !id || !text || !Number.isFinite(at)) return <>{children}</>;
+    if (!menu || !id || !text || !Number.isFinite(at)) return <>{children}</>;
     const source = { kind, id, sessionId, at: new Date(at).toISOString() };
     if (Platform.OS === 'web') return <div data-dot-clip={JSON.stringify(source)} style={{ minWidth: 0 }}>{children}</div>;
     if (Platform.OS !== 'ios') return <>{children}</>;
@@ -32,11 +32,11 @@ export function DotClipBody({ children, text, id, sessionId, kind, at }: {
                     style={{ flex: 1, fontSize: 17, lineHeight: 26, marginVertical: 20, color: colors.text }}
                     onSelectionChange={({ nativeEvent: { selection: { start, end } } }) => setSelection(text.slice(start, end))} />
                 <View style={{ flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center' }}>
-                    {clipActions.map(label => <Pressable key={label} accessibilityRole="button"
+                    {(menu.ordinary ? sessionClipActions : clipActions).map(label => <Pressable key={label} accessibilityRole="button"
                         disabled={label !== '复制' && !selection.trim()} style={{ padding: 12 }}
                         onPress={() => {
                             if (pending.current) return;
-                            pending.current = () => act(label, source, selection || text);
+                            pending.current = () => menu.act(label, source, selection || text);
                             setOpen(false);
                         }}>
                         <Text style={{ color: selection.trim() || label === '复制' ? colors.textLink : colors.textSecondary }}>

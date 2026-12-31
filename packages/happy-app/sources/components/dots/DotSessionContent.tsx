@@ -1361,7 +1361,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
         setExpanded(!columnVisible);
     };
     const searching = search && !retired && memoryBindingIsCurrent();
-    return <DotClipContext.Provider value={active && own && !retired ? clipAction : null}>
+    return <DotClipContext.Provider value={active && own && !retired ? { act: clipAction } : null}>
         {active && own && !retired && <DotClipMenu sessionId={session.id} act={clipAction} />}
         <View onLayout={event => setWidth(event.nativeEvent.layout.width)} style={{ flex: 1, minHeight: 0, paddingTop: topInset }}>
         {searching && <DotSearch sessionId={session.id} metadata={metadata}

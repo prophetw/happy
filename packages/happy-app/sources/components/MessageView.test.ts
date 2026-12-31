@@ -93,7 +93,7 @@ it('hands off one iOS selection after dismissal and never sends it', () => {
     let renderer!: ReturnType<typeof create>;
     const message = { ...base, text: '前文\n摘录🙂\n第二行\n后文', serverId: 'persisted' };
     act(() => {
-        renderer = create(React.createElement(DotClipContext.Provider, { value: handle },
+        renderer = create(React.createElement(DotClipContext.Provider, { value: { act: handle } },
             React.createElement(MessageView, { sessionId: 'session', message, metadata: null })));
     });
     renderers.push(renderer);
@@ -107,6 +107,29 @@ it('hands off one iOS selection after dismissal and never sends it', () => {
     act(() => renderer.root.findByType('Modal').props.onDismiss());
     expect(handle).toHaveBeenCalledTimes(1);
     expect(handle).toHaveBeenCalledWith('加入待继续', expect.objectContaining({ kind: 'user', id: 'persisted' }), '摘录🙂\n第二行');
+    expect(sync.sendMessage).not.toHaveBeenCalled();
+});
+
+it.each(['user-text', 'agent-text'] as const)('retains the ordinary iOS %s selection without a hosted server ID', kind => {
+    const selected = '正文\n\n    WAN\n     |\n  +--+--+';
+    const message = { ...base, kind, text: '前文\n' + selected + '\n后文' };
+    const handle = vi.fn();
+    let renderer!: ReturnType<typeof create>;
+    act(() => {
+        renderer = create(React.createElement(DotClipContext.Provider, { value: { act: handle, ordinary: true } },
+            React.createElement(MessageView, { sessionId: 'session', message, metadata: null })));
+    });
+    renderers.push(renderer);
+    act(() => renderer.root.findByType('LongPressCopyable').props.onSelect());
+    const input = renderer.root.findByType('TextInput');
+    act(() => input.props.onSelectionChange({ nativeEvent: { selection: { start: 3, end: 3 + selected.length } } }));
+    const modal = renderer.root.findByType('Modal');
+    const actions = modal.findAllByType('Pressable');
+    expect(actions.map((p: any) => p.findByType('Text').props.children)).toEqual(['关闭', '复制', '存随记', '存记忆']);
+    act(() => actions[3].props.onPress());
+    expect(handle).not.toHaveBeenCalled();
+    act(() => modal.props.onDismiss());
+    expect(handle).toHaveBeenCalledWith('存记忆', expect.objectContaining({ sessionId: 'session' }), selected);
     expect(sync.sendMessage).not.toHaveBeenCalled();
 });
 
