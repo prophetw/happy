@@ -82,7 +82,7 @@ function Remove-LocalClient {
         $path = "$root\" + $file.Replace('/','\')
         $dir = [IO.Path]::GetDirectoryName($path)
         if ([IO.Directory]::Exists($dir)) {
-            [IO.File]::Delete($path)
+            if (-not $file.EndsWith('/')) { [IO.File]::Delete($path) }
             while ($dir -ne $root -and $dirs.Add($dir)) { $dir = [IO.Path]::GetDirectoryName($dir) }
         }
     }

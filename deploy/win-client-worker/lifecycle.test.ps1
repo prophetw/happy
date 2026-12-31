@@ -59,7 +59,19 @@ try {
     Remove-HappyLegacyChunks $root "$root\legacy.txt"
     if ([IO.File]::Exists("$dist\old-12345678.mjs") -or ![IO.File]::Exists("$dist\edited-12345678.cjs") -or
         ![IO.File]::Exists("$dist\current-12345678.mjs")) { throw 'legacy migration' }
-    Test-Command 'uninstall' '-Confirmed' 0
+    [void][IO.Directory]::CreateDirectory("$root\worker-win\empty\leaf")
+    'worker-win/empty/leaf/' | Add-Content "$root\program-files.txt" -Encoding UTF8
+    # Execute the exact installed wrapper, including the self-deletion case.
+    $source = Get-Content "$PSScriptRoot\scripts\install.ps1" -Encoding UTF8 -Raw
+    $cmd = ($source -split '(?m)^\$uninstallCmd = @''\r?\n')[1].Split("'")[0]
+    $cmd | Set-Content "$root\Uninstall-Happy.cmd" -Encoding ASCII
+    foreach ($option in '-NonInteractive','-Confirmed') {
+        $p = Start-Process $env:ComSpec -WorkingDirectory $root -Wait -PassThru -NoNewWindow -ArgumentList ('/d /c ""{0}\Uninstall-Happy.cmd" {1}"' -f $root,$option) -RedirectStandardOutput "$root\out" -RedirectStandardError "$root\err"
+        if ($p.ExitCode -ne [int]($option -eq '-NonInteractive') -or ($p.ExitCode -eq 0 -and (Get-Item "$root\err").Length)) {
+            throw "Unexpected uninstall $option exit $($p.ExitCode) $(Get-Content "$root\err" -Raw)"
+        }
+    }
+    if (Test-Path "$root\worker-win\empty") { throw 'empty program directory remains' }
     foreach ($path in 'workspace\keep.txt','worker-win\user.txt','state\happy\access.key','config.json') {
         if (-not (Test-Path "$root\$path")) { throw "removed $path" }
     }

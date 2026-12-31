@@ -452,6 +452,8 @@ EOF
     find scripts launcher runtime-win -type f
     cd "$STAGE"
     find worker-win -type f
+    # Some package-manager directories contain no files, even after extraction.
+    find worker-win -type d -empty -printf '%p/\n'
 ) | LC_ALL=C sort > "$STAGE/pkg/program-files.txt"
 
 # Zero-secret & personal-host sanity guard

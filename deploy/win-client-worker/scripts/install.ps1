@@ -1044,15 +1044,14 @@ $statusCmd     = "@echo off`r`nsetlocal`r`npowershell.exe -NoProfile -ExecutionP
 $openWebCmd    = "@echo off`r`nsetlocal`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0scripts\start.ps1`" -InstallDir `"%~dp0.`" -OpenBrowser %*`r`n$cmdErrorTail"
 $openConsoleCmd = "@echo off`r`nsetlocal`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0scripts\start.ps1`" -InstallDir `"%~dp0.`" -OpenConsole -LauncherOnly %*`r`n$cmdErrorTail"
 $repairCmd     = "@echo off`r`nsetlocal`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0scripts\repair.ps1`" -InstallDir `"%~dp0.`" %*`r`nset `"EXIT_CODE=%ERRORLEVEL%`"`r`nif `"%HAPPY_NON_INTERACTIVE%`"==`"`" pause`r`nexit /b %EXIT_CODE%`r`n"
+# Leave the batch context before PowerShell removes this .cmd. Returning
+# with exit /b after self-deletion makes cmd report a missing batch file.
 $uninstallCmd = @'
 @echo off
-setlocal EnableDelayedExpansion
-(
-  powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\uninstall.ps1" %*
-  set "code=!errorlevel!"
-  if not defined HAPPY_NON_INTERACTIVE pause
-  exit /b !code!
-)
+if defined HAPPY_NON_INTERACTIVE goto unattended
+(goto) 2>nul & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\uninstall.ps1" -ShowResult %*
+:unattended
+(goto) 2>nul & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\uninstall.ps1" %*
 '@
 
 if ($resolvedRuntimeMode -eq "windows") {
