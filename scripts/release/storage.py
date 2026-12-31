@@ -14,7 +14,7 @@ import sys
 import time
 
 from artifacts import HOME, require, output, read, sha
-from main import inventory, write
+from main import artifact_matches, inventory, write
 
 STATE = HOME / '.local/state/happy-release'
 TESTLOOP = STATE.parent / 'testloop-dot-releases'
@@ -724,6 +724,9 @@ def failed_builds(targets, now=None, record_interrupted=False, only=None, quick_
                 skipped.append({'target': target, 'path': str(d), 'reason': str(exc)})
                 continue
             import retention as policy
+            if target == 'web' and os.path.lexists(TESTLOOP/d.name/'retired.json'):
+                # Only redundant() may reconcile this export under the Web switch lock.
+                continue
             if os.path.lexists(policy.receipt(target, d.name)) or list((STATE/target).glob(d.name+'.*pending')):
                 skipped.append(dict(target=target, path=str(d), reason='存在交付或切换记录'))
                 continue
@@ -770,7 +773,7 @@ def failed_builds(targets, now=None, record_interrupted=False, only=None, quick_
                     require(not os.path.lexists(DOWNLOADS/target/d.name), '交付目录仍在')
                     meta = policy.sealed_build(d, target, rec['seal'])
                     require(meta['sourceSHA'] == rec['sourceSHA'] and identity(artifact) == meta['artifactIdentity']
-                            and inventory(artifact, target == '8989') == read(d/'manifest.json'), '未发布构建已变化')
+                            and artifact_matches(artifact, target, d/'manifest.json'), '未发布构建已变化')
                     jobs[artifact] = (sha(status_file), target == '8989', target == '8989')
                 except Exception as exc:
                     skipped.append(dict(target=target, path=str(d), reason=str(exc)))

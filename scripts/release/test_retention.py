@@ -126,6 +126,44 @@ class Rotation(unittest.TestCase):
         m.run(a)
         self.assertEqual((root/'current/artifact/file').read_text(), '6'*40)
 
+    def test_web_quick_order_and_legacy_retired_copy(self):
+        a = self.make(1, 'web')
+        artifact, manifest, meta = a.out/'artifact', a.out/'manifest.json', a.out/'release.json'
+        (artifact/'Z').write_text('asset')
+        manifest.write_text(json.dumps(list(reversed(m.inventory(artifact)))))
+        meta.write_text(json.dumps(dict(s.read(meta), manifestSHA256=m.sha(manifest))))
+        s.record_build_status(a.out, state='built', target='web', request=a.request,
+                              finishedAt=time.time(), sourceSHA=self.rev, seal=m.sha(meta))
+        later = time.time() + 90000
+        self.assertIn(artifact, s.failed_builds(['web'], now=later)[0])
+        (artifact/'Z').write_text('other')
+        self.assertFalse(s.failed_builds(['web'], now=later)[0])
+        (artifact/'Z').write_text('asset')
+        root = s.TESTLOOP/a.request
+        root.mkdir(parents=True, mode=0o700)
+        receipt = root/'receipt.json'
+        target = dict(indexSHA256='a'*64, sourceSHA=self.rev)
+        m.write(receipt, dict(component='web', requestId=a.request, direction='forward', storageVersion=1,
+                status='deployed_pending_acceptance', artifact=str(root/'web-artifact'), target=target,
+                readback=target, pins=dict(manifestSHA256=m.sha(manifest))))
+        m.write(root/'web-stage-result.json', dict(id=a.request, state='released', sourceSHA=self.rev,
+                                                receiptSHA256=m.sha(receipt)))
+        plan = lambda: r.redundant('web', later, [])
+        self.assertFalse(plan())
+        self.assertFalse(s.failed_builds(['web'], now=later)[0])
+        marker = root/'retired.json'
+        m.write(marker, dict(state='retired', scope='web', id=a.request, hash=m.sha(receipt),
+                             paths=[str(root/'web-artifact/artifact')]))
+        self.assertFalse(r.redundant('web', time.time(), []))
+        self.assertIn(artifact, plan())
+        (root/'.keep').touch()
+        self.assertFalse(plan())
+        (root/'.keep').unlink()
+        with receipt.open('a') as f:
+            f.write(' ')
+        self.assertFalse(plan())
+        self.assertTrue(artifact.exists())
+
     def test_unpublished_web_after_interrupted_stage(self):
         a = self.make(1, 'web')
         s.record_build_status(a.out, state='built', target='web', request=a.request,

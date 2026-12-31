@@ -1,5 +1,5 @@
 """Retention follows actual transitions. Legacy or unrelated directories never become owned."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import gzip
 import json
 import os
@@ -978,6 +978,34 @@ def accepted_8989_copy(out, pub):
     return True
 
 
+def retired_web_copy(out, now):
+    """Legacy exports can lack published.json. Bind both TestLoop seals without rewriting them."""
+    path = receipt('web', out.name)
+    root = s.private(path.parent)
+    marker = root/'retired.json'
+    status = out/'build-status.json'
+    for file in (path, marker, status):
+        s.identity(file)
+    rec, retired, build = read(path), read(marker), read(status)
+    require(not os.path.lexists(out/'accepted.json') and not list(root.glob('web-retry*.json'))
+            and not list(out.parent.parent.glob(out.name + '.*pending'))
+            and now - max(marker.stat().st_mtime, status.stat().st_mtime, build['finishedAt']) >= s.DAY
+            and build['state'] == 'built' and build['target'] == 'web' and build.get('request') in (None, out.name),
+            'Web 构建归属或退役保留期未确认')
+    meta = sealed_build(out, 'web', build['seal'])
+    artifact = out/'artifact'
+    require(retired['state'] == 'retired' and retired['scope'] == 'web' and not retired.get('pending')
+            and retired['id'] == rec['requestId'] == out.name and retired['hash'] == sha(path)
+            and str(root/'web-artifact/artifact') in retired['paths'] and rec['component'] == 'web'
+            and rec['pins']['manifestSHA256'] == meta['manifestSHA256']
+            and rec['target']['sourceSHA'] == meta['sourceSHA'] == build['sourceSHA']
+            and accepted_web_copy(path, rec, dict(sourceSHA=meta['sourceSHA'], request=out.name,
+                                                 receipt=retired['hash']), now)
+            and s.identity(artifact) == meta['artifactIdentity']
+            and artifact_matches(artifact, 'web', out/'manifest.json'), '退役 Web 构建或验收凭据不符')
+    return s.fingerprint([sha(status), sha(marker), sha(path), sha(root/'web-stage-result.json')]), False
+
+
 def redundant(target, now, skipped, request=None):
     """Only disposable copies. Installed software has its own verified rollback chain."""
     root = s.STATE / target / 'builds'
@@ -993,9 +1021,13 @@ def redundant(target, now, skipped, request=None):
         if request is not None and out.name != request:
             continue
         artifact = entry if aside else out / 'artifact'
-        if not aside and (not artifact.is_dir() or out.is_symlink() or not (out / 'published.json').is_file()):
+        if not aside and (not artifact.is_dir() or out.is_symlink()):
             continue
         try:
+            if not aside and not (out / 'published.json').is_file():
+                if target == 'web' and not os.path.lexists(out/'published.json') and (s.TESTLOOP/out.name/'retired.json').exists():
+                    jobs[artifact] = retired_web_copy(out, now)
+                continue
             if aside:
                 require(s.private(entry).stat().st_ino == int(aside[2]) and not os.path.lexists(entry/'.keep'),
                         '未发布目录身份不符或标记保留')
@@ -1211,7 +1243,8 @@ def _maintain(apply=False, now=None):
             continue
         lock_file = s.STATE / target / 'release.lock'
         try:
-            with s.locked([p for p in (quick, lock_file) if p.exists()]):
+            with s.locked([p for p in (quick, lock_file) if p.exists()]), (
+                    locks(target) if target == 'web' and s.TESTLOOP.exists() else nullcontext()):
                 jobs, skipped_builds = s.failed_builds([target], now=now, record_interrupted=apply, quick_locked=quick.exists())
                 for item in skipped_builds:
                     summary['skipped'].append({'category': cat, **item})
