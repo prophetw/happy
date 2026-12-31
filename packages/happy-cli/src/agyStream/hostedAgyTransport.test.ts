@@ -1,9 +1,15 @@
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { promisify } from 'node:util';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { expect, it, vi } from 'vitest';
 import { openHostedAgyTransport, type HostedAgyMcpToolEvent } from './hostedAgyTransport';
+
+const execFileAsync = promisify(execFile);
+const launcherSource = resolve(__dirname, '../../scripts/hosted-agy-launcher.py');
 
 it('binds gateway calls to the prompt and retries only the failed MCP close', async () => {
     const root = await mkdtemp(join(tmpdir(), 'hosted-agy-authority-'));
@@ -118,6 +124,89 @@ for await(const text of createInterface({input:process.stdin})) {
     }
 });
 
+it.runIf(process.platform === 'linux' && existsSync('/usr/bin/bwrap'))(
+    'hosted-agy-launcher resolves auto/symlinked/explicit AGY binaries in bwrap while enforcing credential and profile boundaries',
+    async () => {
+        const root = await mkdtemp(join(tmpdir(), 'hosted-agy-launcher-'));
+        try {
+            const launcher = join(root, 'hosted-agy-launcher.py');
+            await copyFile(launcherSource, launcher);
+            await chmod(launcher, 0o700);
+            const configFile = join(root, 'hosted-agy-launcher.json');
+            const oauth = join(root, 'oauth-token');
+            await writeFile(oauth, 'oauth-fixture', { mode: 0o600 });
+            const profile = join(root, 'hosted-profile');
+            await mkdir(profile, { mode: 0o700 });
+            await writeFile(join(profile, 'role.md'), 'role-v1', { mode: 0o600 });
+            await writeFile(join(profile, 'policy.json'), '{"useG1Credits":false}', { mode: 0o600 });
+
+            const fakeBinDir = join(root, 'fake-home/.local/bin');
+            await mkdir(fakeBinDir, { recursive: true, mode: 0o700 });
+            const realBin = join(root, 'agy-1.6.7');
+            await writeFile(realBin, '#!/bin/sh\nprintf "%s|%s|%s\\n" "$*" "$(cat /project/.agents/agents/happy-hosted-dot.md)" "$(cat "$HOME/.gemini/antigravity-cli/antigravity-oauth-token")"\n', { mode: 0o700 });
+            const linkedBin = join(fakeBinDir, 'agy');
+            await symlink(realBin, linkedBin);
+
+            // 1. Verify resolve_hosted_binary supports omitted, "auto", symlinked explicit path, and rejects invalid paths.
+            const { stdout: resolvedJson } = await execFileAsync('/usr/bin/python3', ['-c', `
+import importlib.util, json, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location('launcher', sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+home = Path(sys.argv[2])
+real_bin = sys.argv[3]
+linked_bin = sys.argv[4]
+print(json.dumps({
+    'omitted': str(mod.resolve_hosted_binary(None, home)),
+    'auto': str(mod.resolve_hosted_binary('auto', home)),
+    'explicit': str(mod.resolve_hosted_binary(real_bin, home)),
+    'symlink': str(mod.resolve_hosted_binary(linked_bin, home)),
+    'relative': mod.resolve_hosted_binary('bin/agy', home),
+    'missing': mod.resolve_hosted_binary('/nonexistent/agy', home),
+}))
+`, launcher, join(root, 'fake-home'), realBin, linkedBin], { env: { PATH: '/usr/bin:/bin', LANG: 'C.UTF-8' } });
+            expect(JSON.parse(resolvedJson)).toEqual({
+                omitted: realBin,
+                auto: realBin,
+                explicit: realBin,
+                symlink: realBin,
+                relative: null,
+                missing: null,
+            });
+
+            // 2. Verify real bwrap execution with a symlinked binary mounts role.md & oauthFile cleanly and passes ACP flags.
+            await writeFile(configFile, JSON.stringify({ binary: linkedBin, oauthFile: oauth }), { mode: 0o600 });
+            const { stdout: bwrapOut } = await execFileAsync(launcher, ['--profile', profile], {
+                env: { PATH: '/usr/bin:/bin', LANG: 'C.UTF-8' },
+            });
+            expect(bwrapOut.trim()).toBe('acp --disable-telemetry --agent happy-hosted-dot|role-v1|oauth-fixture');
+
+            // 3. Verify fail-closed checks: symlinked oauthFile, non-executable binary, and relative binary are rejected.
+            const linkedOauth = join(root, 'oauth-link');
+            await symlink(oauth, linkedOauth);
+            await writeFile(configFile, JSON.stringify({ binary: realBin, oauthFile: linkedOauth }), { mode: 0o600 });
+            await expect(execFileAsync(launcher, ['--profile', profile], {
+                env: { PATH: '/usr/bin:/bin', LANG: 'C.UTF-8' },
+            })).rejects.toThrow();
+
+            const nonExec = join(root, 'not-exec');
+            await writeFile(nonExec, '#!/bin/sh\n', { mode: 0o600 });
+            await writeFile(configFile, JSON.stringify({ binary: nonExec, oauthFile: oauth }), { mode: 0o600 });
+            await expect(execFileAsync(launcher, ['--profile', profile], {
+                env: { PATH: '/usr/bin:/bin', LANG: 'C.UTF-8' },
+            })).rejects.toThrow();
+
+            await writeFile(configFile, JSON.stringify({ binary: 'relative/agy', oauthFile: oauth }), { mode: 0o600 });
+            await expect(execFileAsync(launcher, ['--profile', profile], {
+                env: { PATH: '/usr/bin:/bin', LANG: 'C.UTF-8' },
+            })).rejects.toThrow();
+        } finally {
+            await rm(root, { recursive: true, force: true });
+        }
+    },
+);
+
 it('reports dot_memory business isError results and thrown errors without leaking bearer tokens', async () => {
     const root = await mkdtemp(join(tmpdir(), 'hosted-agy-events-'));
     const executable = join(root, 'agent.mjs'), gateway = join(root, 'gateway.mjs');
@@ -208,3 +297,86 @@ for await(const text of createInterface({input:process.stdin})) {
         await rm(root, { recursive: true, force: true });
     }
 });
+
+it.runIf(process.platform === 'linux' && existsSync('/usr/bin/bwrap'))(
+    'hosted-agy-launcher resolves auto/symlinked/explicit AGY binaries in bwrap while enforcing credential and profile boundaries',
+    async () => {
+        const root = await mkdtemp(join(tmpdir(), 'hosted-agy-launcher-'));
+        try {
+            const launcher = join(root, 'hosted-agy-launcher.py');
+            await copyFile(launcherSource, launcher);
+            await chmod(launcher, 0o700);
+            const configFile = join(root, 'hosted-agy-launcher.json');
+            const oauth = join(root, 'oauth-token');
+            await writeFile(oauth, 'oauth-fixture', { mode: 0o600 });
+            const profile = join(root, 'hosted-profile');
+            await mkdir(profile, { mode: 0o700 });
+            await writeFile(join(profile, 'role.md'), 'role-v1', { mode: 0o600 });
+            await writeFile(join(profile, 'policy.json'), '{"useG1Credits":false}', { mode: 0o600 });
+
+            const fakeBinDir = join(root, 'fake-home/.local/bin');
+            await mkdir(fakeBinDir, { recursive: true, mode: 0o700 });
+            const realBin = join(root, 'agy-1.6.7');
+            await writeFile(realBin, '#!/bin/sh\nprintf "%s|%s|%s\\n" "$*" "$(cat /project/.agents/agents/happy-hosted-dot.md)" "$(cat "$HOME/.gemini/antigravity-cli/antigravity-oauth-token")"\n', { mode: 0o700 });
+            const linkedBin = join(fakeBinDir, 'agy');
+            await symlink(realBin, linkedBin);
+
+            // 1. Verify resolve_hosted_binary supports omitted, "auto", symlinked explicit path, and rejects invalid paths.
+            const { stdout: resolvedJson } = await execFileAsync('/usr/bin/python3', ['-c', `
+import importlib.util, json, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location('launcher', sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+home = Path(sys.argv[2])
+real_bin = sys.argv[3]
+linked_bin = sys.argv[4]
+print(json.dumps({
+    'omitted': str(mod.resolve_hosted_binary(None, home)),
+    'auto': str(mod.resolve_hosted_binary('auto', home)),
+    'explicit': str(mod.resolve_hosted_binary(real_bin, home)),
+    'symlink': str(mod.resolve_hosted_binary(linked_bin, home)),
+    'relative': mod.resolve_hosted_binary('bin/agy', home),
+    'missing': mod.resolve_hosted_binary('/nonexistent/agy', home),
+}))
+`, launcher, join(root, 'fake-home'), realBin, linkedBin], { env: { PATH: '/usr/bin:/bin', LANG: 'C.UTF-8' } });
+            expect(JSON.parse(resolvedJson)).toEqual({
+                omitted: realBin,
+                auto: realBin,
+                explicit: realBin,
+                symlink: realBin,
+                relative: null,
+                missing: null,
+            });
+
+            // 2. Verify real bwrap execution with a symlinked binary mounts role.md & oauthFile cleanly and passes ACP flags.
+            await writeFile(configFile, JSON.stringify({ binary: linkedBin, oauthFile: oauth }), { mode: 0o600 });
+            const { stdout: bwrapOut } = await execFileAsync(launcher, ['--profile', profile], {
+                env: { PATH: '/usr/bin:/bin', LANG: 'C.UTF-8' },
+            });
+            expect(bwrapOut.trim()).toBe('acp --disable-telemetry --agent happy-hosted-dot|role-v1|oauth-fixture');
+
+            // 3. Verify fail-closed checks: symlinked oauthFile, non-executable binary, and relative binary are rejected.
+            const linkedOauth = join(root, 'oauth-link');
+            await symlink(oauth, linkedOauth);
+            await writeFile(configFile, JSON.stringify({ binary: realBin, oauthFile: linkedOauth }), { mode: 0o600 });
+            await expect(execFileAsync(launcher, ['--profile', profile], {
+                env: { PATH: '/usr/bin:/bin', LANG: 'C.UTF-8' },
+            })).rejects.toThrow();
+
+            const nonExec = join(root, 'not-exec');
+            await writeFile(nonExec, '#!/bin/sh\n', { mode: 0o600 });
+            await writeFile(configFile, JSON.stringify({ binary: nonExec, oauthFile: oauth }), { mode: 0o600 });
+            await expect(execFileAsync(launcher, ['--profile', profile], {
+                env: { PATH: '/usr/bin:/bin', LANG: 'C.UTF-8' },
+            })).rejects.toThrow();
+
+            await writeFile(configFile, JSON.stringify({ binary: 'relative/agy', oauthFile: oauth }), { mode: 0o600 });
+            await expect(execFileAsync(launcher, ['--profile', profile], {
+                env: { PATH: '/usr/bin:/bin', LANG: 'C.UTF-8' },
+            })).rejects.toThrow();
+        } finally {
+            await rm(root, { recursive: true, force: true });
+        }
+    },
+);

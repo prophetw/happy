@@ -74,7 +74,7 @@ async function initialize() {
     const initialized = await peer.whileAlive(peer.connection.initialize({ protocolVersion: 1,
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } }));
     observed.version = initialized.agentInfo?.version;
-    if (initialized.protocolVersion !== 1 || !['1.5.27', '1.6.4'].includes(observed.version) || !initialized.agentCapabilities?.loadSession) throw Error();
+    if (initialized.protocolVersion !== 1 || !initialized.agentCapabilities?.loadSession) throw Error();
 }
 
 try {
@@ -96,7 +96,7 @@ try {
     await initialize();
     phase = 'load';
     const loaded = await peer.whileAlive(peer.connection.loadSession({ ...options, sessionId }));
-    observed.sameNativeSession = loaded.sessionId === sessionId;
+    observed.sameNativeSession = loaded.sessionId === undefined || loaded.sessionId === sessionId;
     if (!observed.sameNativeSession || observed.toolCalls) throw Error();
     console.log(JSON.stringify(observed));
 } catch {

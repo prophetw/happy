@@ -109,6 +109,32 @@ it('keeps completed legacy history linear without changing unknown recovery evid
     } finally { rmSync(dir, { recursive: true }); }
 });
 
+it('validates and persists optional threadInstructionsThreadId and bounded pendingContinuation', async () => {
+    const { HostedDotJournal, HOSTED_PENDING_CONTINUATION_MAX_BYTES } = await import('./hostedDotState');
+    const dir = mkdtempSync(join(tmpdir(), 'hosted-continuation-')), file = join(dir, 'state.json'), c = config();
+    try {
+        const state = loadHostedState(file, c);
+        state.threadId = 'native-thread-1';
+        state.threadInstructionsDigest = hash('v1');
+        state.threadInstructionsThreadId = 'native-thread-1';
+        state.pendingContinuation = '<hosted_thread_continuation>\n历史上下文\n</hosted_thread_continuation>';
+        saveHostedStorage(file, state);
+        const reloaded = loadHostedState(file, c);
+        expect(reloaded.threadInstructionsThreadId).toBe('native-thread-1');
+        expect(reloaded.pendingContinuation).toBe(state.pendingContinuation);
+
+        expect(() => HostedDotJournal.parse({ ...reloaded, pendingContinuation: '' })).toThrow();
+        expect(() => HostedDotJournal.parse({
+            ...reloaded,
+            pendingContinuation: '中'.repeat(Math.floor(HOSTED_PENDING_CONTINUATION_MAX_BYTES / 3) + 1),
+        })).toThrow();
+        expect(HostedDotJournal.parse({
+            ...reloaded,
+            pendingContinuation: 'a'.repeat(HOSTED_PENDING_CONTINUATION_MAX_BYTES),
+        }).pendingContinuation).toHaveLength(HOSTED_PENDING_CONTINUATION_MAX_BYTES);
+    } finally { rmSync(dir, { recursive: true }); }
+});
+
 it('links interleaved and late report blocks by native turn, preserves batches and ignores missing metadata', () => {
     const dir = mkdtempSync(join(tmpdir(), 'dot-report-'));
     try {

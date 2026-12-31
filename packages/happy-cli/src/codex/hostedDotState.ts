@@ -7,6 +7,7 @@ import { hostedAbsolutePathSchema, isHostedPrivateFileStat, readHostedProcessIde
 import { readHostedStorage, hostedHistoryOutput, hostedStorageReadDirectory, assertHostedStorageReadyForStart, HOSTED_INPUT_MAX_ROWS, HOSTED_OUTPUT_MAX_ROWS } from './hostedDotStorage';
 
 export const HOSTED_STATE_MAX_BYTES = 128 * 1024 * 1024;
+export const HOSTED_PENDING_CONTINUATION_MAX_BYTES = 32 * 1024;
 
 export const hostedDotIdSchema = z.string().uuid();
 export const hostedSessionIdSchema = z.string().min(1);
@@ -183,6 +184,11 @@ export const HostedDotJournal = z.object({ authority: HostedAuthorityMetadata.op
     version: z.literal(1), binding: z.string(), epoch: z.number().int().nonnegative(),
     threadId: z.string().nullable(), threadTurns: z.number().int().nonnegative().optional(),
     threadInstructionsDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+    threadInstructionsThreadId: z.string().min(1).optional(),
+    pendingContinuation: z.string().min(1).refine(
+        value => Buffer.byteLength(value, 'utf8') <= HOSTED_PENDING_CONTINUATION_MAX_BYTES,
+        'hosted_pending_continuation_too_large',
+    ).optional(),
     creating: z.boolean(), afterSeq: z.number().int().nonnegative(),
     relayAnchor: HostedRelayAnchor.optional(),
     relayReconciliation: HostedRelayReconciliation.optional(),

@@ -6,6 +6,7 @@ import { classifyAgyFailure, classifyExecutorServiceError, createEnvelope, execu
 import { redact, redactValue } from 'happy-agent/automation';
 import { flattenConfigSelectOptions } from '../agent/acp/sessionConfigMetadata';
 import { AgyHostedLaunch, hash, hostedDotEffortSchema, type AgyHostedDotConfig } from '../codex/hostedDotState';
+import { formatStateContinuationText } from '../codex/hostedThreadMaintenance';
 import { CodexSessionTextStream } from '../codex/utils/sessionTextStream';
 import type { HostedDotBackend, HostedDotBackendHost, HostedDotInputRow, HostedDotSettings, HostedModelOption } from '../codex/hostedDotBackend';
 import { requireAgyAcp } from './engine';
@@ -152,10 +153,13 @@ class AgySession {
         if (!prior) beforeNew?.();
         const result = prior ? await rpc(c.loadSession({ ...params, sessionId: prior }), c.signal, 30_000)
             : await rpc(c.newSession(params), c.signal, 30_000);
-        // AGY 1.5.27 echoes the loaded ID although base ACP makes it optional in the load response.
-        if (!('sessionId' in result) || typeof result.sessionId !== 'string' || !result.sessionId ||
-            prior && result.sessionId !== prior) throw Error('hosted_native_thread_mismatch');
-        this.id = result.sessionId;
+        // AGY typically echoes the loaded ID although base ACP makes it optional in the load response.
+        const resolvedId = prior
+            ? (!('sessionId' in result) || result.sessionId === undefined ? prior
+                : typeof result.sessionId === 'string' && result.sessionId === prior ? result.sessionId : undefined)
+            : ('sessionId' in result && typeof result.sessionId === 'string' && result.sessionId ? result.sessionId : undefined);
+        if (!resolvedId) throw Error('hosted_native_thread_mismatch');
+        this.id = resolvedId;
         this.options = result.configOptions ?? [];
     }
 
@@ -366,10 +370,17 @@ export function createAgyHostedBackend(host: HostedDotBackendHost, config: AgyHo
         await old.transport.close();
         if (session === old) session = undefined;
     }
-    async function open(nextServers: Servers, instructions: string) {
+    async function open(
+        nextServers: Servers,
+        instructions: string,
+        options?: { forceNew?: boolean; pendingContinuation?: string },
+    ) {
         await disconnect();
-        if (!state.threadId && (state.creating || state.inputs.some(row => ['dispatching', 'accepted', 'unknown'].includes(row.status))))
+        const forceNew = options?.forceNew === true;
+        const priorThreadId = state.threadId;
+        if (!priorThreadId && (state.creating || state.inputs.some(row => ['dispatching', 'accepted', 'unknown'].includes(row.status))))
             throw Error('hosted_thread_creation_unconfirmed');
+        const createNew = forceNew || !priorThreadId;
         let native!: AgySession;
         const onMcpToolEvent = (event: HostedAgyMcpToolEvent) => {
             if (session !== native) return;
@@ -406,13 +417,34 @@ export function createAgyHostedBackend(host: HostedDotBackendHost, config: AgyHo
         native = new AgySession(await openHostedAgyTransport({ executable: config.executable, agyHome: config.agyHome,
             instructions, servers: nextServers, currentServers, onMcpToolEvent }), update);
         try {
-            await native.start(state.threadId ?? undefined, () => { state.creating = true; host.persist(); });
-            // Persist the returned anchor as soon as new/load succeeds, before a separate model RPC can fail.
-            state.threadId = native.id!;
-            state.creating = false;
-            state.threadInstructionsDigest = hash(instructions);
-            host.persist();
-            await native.apply(host.getSettings());
+            await native.start(
+                createNew ? undefined : priorThreadId ?? undefined,
+                !priorThreadId ? () => { state.creating = true; host.persist(); } : undefined,
+            );
+            if (forceNew) {
+                // Validate settings before switching the durable thread anchor so a failed rotation keeps the prior thread intact.
+                await native.apply(host.getSettings());
+                state.threadId = native.id!;
+                state.creating = false;
+                state.threadInstructionsDigest = hash(instructions);
+                state.threadInstructionsThreadId = native.id!;
+                if (options?.pendingContinuation) state.pendingContinuation = options.pendingContinuation;
+                else delete state.pendingContinuation;
+                host.persist();
+            } else {
+                // Persist the returned anchor as soon as new/load succeeds, before a separate model RPC can fail.
+                state.threadId = native.id!;
+                state.creating = false;
+                if (createNew) {
+                    state.threadInstructionsDigest = hash(instructions);
+                    state.threadInstructionsThreadId = native.id!;
+                } else if (state.threadInstructionsThreadId !== state.threadId) {
+                    // Legacy native threads predate thread-bound instruction tracking; clear the digest to trigger one self-healing rotation.
+                    delete state.threadInstructionsDigest;
+                }
+                host.persist();
+                await native.apply(host.getSettings());
+            }
             session = native;
             servers = nextServers;
             currentInstructions = instructions;
@@ -449,32 +481,55 @@ export function createAgyHostedBackend(host: HostedDotBackendHost, config: AgyHo
                 throw Error('hosted_project_mcp_unavailable');
         },
         async rotateNativeThreadIfNeeded(next, instructions) {
-            if (instructions && hash(instructions) !== state.threadInstructionsDigest) {
-                await open(next, instructions); return { metadataDirty: true };
+            if (!instructions) return { metadataDirty: false };
+            if (live || (host.canRotate && !host.canRotate(true)) || !state.threadId || !host.admissionPermits(false)) {
+                return { metadataDirty: false };
             }
-            return { metadataDirty: false };
+            const digest = hash(instructions);
+            if (state.threadInstructionsDigest === digest && state.threadInstructionsThreadId === state.threadId) {
+                return { metadataDirty: false };
+            }
+            const pendingContinuation = formatStateContinuationText(state) ?? state.pendingContinuation;
+            try {
+                await open(next, instructions, { forceNew: true, pendingContinuation });
+                return { metadataDirty: true };
+            } catch {
+                throw Error('hosted_instruction_thread_unavailable');
+            }
         },
-        async applySettings(next) { await session!.apply(next); },
+        async applySettings(next) {
+            if (!session) {
+                await open(servers, currentInstructions || await instructionsNow());
+                return;
+            }
+            await session.apply(next);
+        },
         async reconnectAndResume(next) { await open(next, await instructionsNow()); return true; },
         async ensureMemoryPolicy() {},
         async startTurn({ row, promptText, inputItems, settings }) {
             const native = session;
-            if (!native || live || !state.threadId || native.id !== state.threadId) throw Error('hosted_agy_not_connected');
-            const content: ContentBlock[] = promptText ? [{ type: 'text', text: promptText }] : [];
+            if (!native || live || !state.threadId || native.id !== state.threadId) {
+                if (!native && !live && state.threadId) { host.onTransportLost(); host.wakeLoop(); }
+                throw Error('hosted_agy_not_connected');
+            }
             const images = host.readPreparedImages(inputItems);
             if (images.length && !native.images) {
                 host.rejectInput(row, { code: 'hosted_model_image_unsupported', reason: '当前 AGY 模型不支持图片输入。' }); host.persist(); return;
             }
-            for (const image of images) content.push({ type: 'image', data: image.data, mimeType: image.mediaType });
-            if (!content.length) throw Error('hosted_agy_empty_input');
+            if (!promptText && !images.length) throw Error('hosted_agy_empty_input');
             if (hash(currentServers()) !== hash(servers) ||
                 !host.admissionPermits(false) || host.isStopping() || session !== native) return;
             native.assertSettings(settings);
+            const continuation = state.pendingContinuation;
+            const effectiveText = continuation ? (promptText ? `${continuation}\n\n${promptText}` : continuation) : promptText;
+            const content: ContentBlock[] = effectiveText ? [{ type: 'text', text: effectiveText }] : [];
+            for (const image of images) content.push({ type: 'image', data: image.data, mimeType: image.mediaType });
             let settled!: () => void;
             const closed = new Promise<void>(resolve => { settled = resolve; });
             const turn: LiveTurn = { id: 'agy-' + hash([state.epoch, row.id]), row, started: false, number: 0, text: '',
                 warning: false, textStream: new CodexSessionTextStream(), closed, mcpCalls: new Map() };
             row.status = 'dispatching'; row.turnId = turn.id; row.beforeTurns = []; state.status = 'running';
+            if (continuation !== undefined) delete state.pendingContinuation;
             host.persist(); // Durable intent precedes the only native send. Never replay it from session/load history.
             live = turn;
             const nativeAgyOutputFailure = (text: string): ExecutorFailure | undefined => {

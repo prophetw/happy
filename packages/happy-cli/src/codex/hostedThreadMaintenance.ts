@@ -1,7 +1,7 @@
 import { lstatSync, readdirSync, unlinkSync, type Dirent } from 'node:fs';
 import { join } from 'node:path';
 import type { ThreadTurn } from './codexAppServerTypes';
-import type { HostedState } from './hostedDotState';
+import { HOSTED_PENDING_CONTINUATION_MAX_BYTES, type HostedState } from './hostedDotState';
 import { stripHappySystemBlocks } from '@/utils/happySystemBlock';
 
 export const HOSTED_THREAD_READ_TIMEOUT_MS = 120_000;
@@ -152,14 +152,19 @@ function extractCompactionSummary(turn: ThreadTurn): string | null {
 }
 
 function extractFallbackStatePairs(state: HostedState): Array<{ user?: string; assistant?: string }> {
-    const completedUsers = state.inputs
+    const completedUsers = (state.inputs ?? [])
         .filter(row => row.epoch === state.epoch && row.status === 'completed' && (row.origin ?? 'user') === 'user' && row.text.trim())
         .slice(-6)
         .map(row => truncateText(stripHappySystemBlocks(row.text)));
     const agentTexts: string[] = [];
-    for (const row of state.outputs) {
-        const env = row.envelope as { ev?: { t?: string; text?: string }; role?: string } | undefined;
-        if (env?.role === 'agent' && env.ev?.t === 'text' && typeof env.ev.text === 'string' && env.ev.text.trim()) {
+    for (const row of state.outputs ?? []) {
+        const env = row.envelope as {
+            ev?: { t?: string; text?: string; thinking?: boolean; textOffset?: number; textSnapshot?: boolean };
+            role?: string;
+        } | undefined;
+        if (env?.role === 'agent' && env.ev?.t === 'text' && !env.ev.thinking
+            && (env.ev.textSnapshot === true || env.ev.textOffset === undefined)
+            && typeof env.ev.text === 'string' && env.ev.text.trim()) {
             agentTexts.push(truncateText(env.ev.text));
         }
     }
@@ -229,4 +234,40 @@ export function buildThreadContinuationItems(
     }
 
     return [...selectedReversed.reverse(), boundary];
+}
+
+function truncateUtf8Bytes(text: string, maxBytes: number): string {
+    if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+    const suffix = '\n…[truncated]';
+    const budget = Math.max(0, maxBytes - Buffer.byteLength(suffix, 'utf8'));
+    let low = 0;
+    let high = text.length;
+    while (low < high) {
+        const mid = (low + high + 1) >>> 1;
+        if (Buffer.byteLength(text.slice(0, mid), 'utf8') <= budget) low = mid;
+        else high = mid - 1;
+    }
+    let slice = text.slice(0, low);
+    if (/[\uD800-\uDBFF]$/.test(slice)) slice = slice.slice(0, -1);
+    return slice + suffix;
+}
+
+export function formatStateContinuationText(state: HostedState): string | undefined {
+    const items = buildThreadContinuationItems(undefined, state);
+    const history = items.filter(item => item.role !== 'developer');
+    if (!history.length) return undefined;
+    const boundary = items
+        .find(item => item.role === 'developer')
+        ?.content.map(part => part.text).join('\n').trim();
+    const sections: string[] = ['<hosted_thread_continuation>'];
+    for (const item of history) {
+        const text = item.content.map(part => part.text).join('\n').trim();
+        if (!text) continue;
+        const label = item.role === 'user' ? '用户' : '助手';
+        sections.push(`[${label}]\n${text}`);
+    }
+    if (sections.length === 1) return undefined;
+    if (boundary) sections.push(`[说明]\n${boundary}`);
+    sections.push('</hosted_thread_continuation>');
+    return truncateUtf8Bytes(sections.join('\n\n'), HOSTED_PENDING_CONTINUATION_MAX_BYTES);
 }

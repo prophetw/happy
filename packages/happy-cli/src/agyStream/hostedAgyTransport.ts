@@ -42,7 +42,7 @@ function nativeMcpCall(tool: Record<string, unknown>): McpCall | undefined {
     return isDeepStrictEqual(tool.args, call) && isDeepStrictEqual(tool.rawInput, call) ? call : undefined;
 }
 
-/** AGY 1.5.27 carries its typed tool identity in extension fields removed by the generic ACP SDK. */
+/** AGY ACP carries its typed tool identity in extension fields removed by the generic ACP SDK. */
 class AgyApprovals {
     private session?: string;
     private request: unknown;
@@ -129,7 +129,7 @@ export async function openHostedAgyTransport(options: Options): Promise<{
 }> {
     if (!isAbsolute(options.executable) || !isAbsolute(options.agyHome) || !options.instructions.trim()) throw Error('hosted_agy_profile_invalid');
     const servers = HostedTaskGateway.shape.servers.parse(options.servers);
-    // AGY 1.5.27 rejects mcp_<server>_<tool> names longer than 64 characters.
+    // AGY ACP rejects mcp_<server>_<tool> names longer than 64 characters.
     // Stable aliases keep UUID-based Hosted gateway names out of that limit across session/load.
     const gateways = new Map(Object.entries(servers).map(([sourceName, config]) => {
         const alias = 'g' + createHash('sha256').update(sourceName).digest('hex').slice(0, 12);

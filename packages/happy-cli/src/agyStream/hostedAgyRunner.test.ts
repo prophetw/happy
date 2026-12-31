@@ -1,6 +1,6 @@
 import { beforeEach, expect, it, vi } from 'vitest';
 import type { HostedDotBackendHost, HostedDotInputRow } from '../codex/hostedDotBackend';
-import { AgyHostedDotConfig, type HostedState } from '../codex/hostedDotState';
+import { AgyHostedDotConfig, hash, type HostedState } from '../codex/hostedDotState';
 import { createAgyHostedBackend, probeAgyHostedModels } from './hostedAgyRunner';
 
 import type { HostedAgyMcpToolEvent } from './hostedAgyTransport';
@@ -12,26 +12,33 @@ const config = AgyHostedDotConfig.parse({ runner: 'agy', version: 1, dotId: '000
     directory: '/tmp/fixture-dot', sessionId: 'happy-session', happyHome: '/tmp/fixture-happy', agyHome: '/tmp/private-agy',
     executable: '/fixture/isolated-launcher', serverUrl: 'http://127.0.0.1:8123', instruction: 'Test role', model, effort: 'high' });
 
-function setup(protocolVersion = 1, loadSession = true) {
-    const prompts: any[] = [], loads: string[] = [], events: any[] = [], saved: Array<{ status: string; input?: string }> = [];
-    let send!: (value: object) => void, cut!: () => void, promptId: number;
-    let terminal = 'end_turn', echoLoad = true, respond = true, modelVisible = true;
+function setup(protocolVersion = 1, loadSession = true, agentVersion = '1.6.7') {
+    const prompts: any[] = [], loads: string[] = [], news: string[] = [], events: any[] = [], saved: Array<{ status: string; input?: string; pendingContinuation?: string }> = [];
+    let send!: (value: object) => void, cut!: () => void, promptId: number, activeSessionId = originalId, newCount = 0;
+    let terminal = 'end_turn', loadSessionIdMode: 'echo' | 'mismatch' | 'omit' = 'echo', respond = true, modelVisible = true;
+    let failNextNew = false, allowRotate = true, allowAdmission = true;
     let emitMcpEvent: ((event: HostedAgyMcpToolEvent) => void) | undefined;
     const aliases = new Map<string, string>();
-    const state = { epoch: 0, threadId: null, inputs: [], creating: false, status: 'starting' } as unknown as HostedState;
+    const state = { epoch: 0, threadId: null, inputs: [], outputs: [], creating: false, status: 'starting' } as unknown as HostedState;
     const host = { dir: config.directory, config, state, getSettings: () => ({ model, effort: 'high' }),
         currentInstructions: () => 'Test role', readGlobalInstructions: async () => ({}),
-        notificationTransaction: (fn: () => void) => fn(), addOutput: (event: unknown) => { events.push(event); return true; },
-        persist: () => { saved.push({ status: state.status, input: state.inputs[0]?.status }); },
+        notificationTransaction: (fn: () => void) => fn(),
+        addOutput: (event: any) => {
+            events.push(event);
+            state.outputs.push({ localId: `hosted:${state.epoch}:${event.id}`, envelope: event, sent: true });
+            return true;
+        },
+        persist: () => { saved.push({ status: state.status, input: state.inputs.at(-1)?.status, pendingContinuation: state.pendingContinuation }); },
         onTurnStarted: (row: HostedDotInputRow) => { row.status = 'accepted'; },
         finishInput: (row: HostedDotInputRow, outcome: { status: HostedDotInputRow['status'] }) => { row.status = outcome.status; },
         markUnconfirmed: (row: HostedDotInputRow) => { row.status = 'unknown'; state.status = 'blocked'; },
-        saveModelsCatalog: vi.fn(), onTransportLost: vi.fn(), wakeLoop: vi.fn(), isStopping: () => false, admissionPermits: () => true,
+        canRotate: () => allowRotate,
+        saveModelsCatalog: vi.fn(), onTransportLost: vi.fn(), wakeLoop: vi.fn(), isStopping: () => false, admissionPermits: () => allowAdmission,
         readPreparedImages: () => [], rejectInput: vi.fn() } as unknown as HostedDotBackendHost;
     mocks.open.mockImplementation(async ({ agyHome, onMcpToolEvent }) => {
         if (agyHome === config.agyHome) emitMcpEvent = onMcpToolEvent;
         let emit!: (value: object) => void, close!: () => void;
-        let selected = 'other', effort = 'low', closed = false;
+        let selected = 'other', effort = 'low', closed = false, connSessionId = originalId;
         const options = () => [
             { id: 'model', type: 'select', name: 'Model', currentValue: selected,
                 options: [{ value: 'other', name: 'Other' }, ...(modelVisible ? [{ value: model, name: 'Claude Sonnet 5.5' }] : [])] },
@@ -44,14 +51,31 @@ function setup(protocolVersion = 1, loadSession = true) {
         } });
         const writable = new WritableStream({ write(msg) {
             const reply = (result: object) => emit({ id: msg.id, result });
-            if (msg.method === 'initialize') reply({ protocolVersion, agentInfo: { name: 'Antigravity ACP Server', version: '9.8.7' },
+            if (msg.method === 'initialize') reply({ protocolVersion, agentInfo: { name: 'Antigravity ACP Server', version: agentVersion },
                 agentCapabilities: { loadSession, promptCapabilities: { image: true } } });
-            if (msg.method === 'session/new') reply({ sessionId: originalId, configOptions: options() });
+            if (msg.method === 'session/new') {
+                if (agyHome === config.agyHome && failNextNew) {
+                    failNextNew = false;
+                    emit({ id: msg.id, error: { code: -32000, message: 'new session failed' } });
+                    return;
+                }
+                const createdId = agyHome === config.agyHome
+                    ? (++newCount === 1 ? originalId : `${originalId}-${newCount}`)
+                    : 'probe-session';
+                connSessionId = createdId;
+                if (agyHome === config.agyHome) { activeSessionId = createdId; news.push(createdId); }
+                reply({ sessionId: createdId, configOptions: options() });
+            }
             if (msg.method === 'session/load') {
                 loads.push(msg.params.sessionId);
-                emit({ method: 'session/update', params: { sessionId: originalId, update: { sessionUpdate: 'agent_message_chunk',
+                connSessionId = msg.params.sessionId;
+                if (agyHome === config.agyHome) activeSessionId = msg.params.sessionId;
+                emit({ method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'agent_message_chunk',
                     content: { type: 'text', text: 'Old transcript' } } } });
-                reply({ sessionId: echoLoad ? originalId : 'foreign-session', configOptions: options() });
+                const loadReply: Record<string, unknown> = { configOptions: options() };
+                if (loadSessionIdMode === 'echo') loadReply.sessionId = msg.params.sessionId;
+                else if (loadSessionIdMode === 'mismatch') loadReply.sessionId = 'foreign-session';
+                reply(loadReply);
             }
             if (msg.method === 'session/set_config_option') {
                 if (msg.params.configId === 'model') selected = msg.params.value; else effort = msg.params.value;
@@ -60,7 +84,7 @@ function setup(protocolVersion = 1, loadSession = true) {
             if (msg.method === 'session/prompt') {
                 promptId = msg.id; prompts.push({ ...msg.params, persisted: saved.at(-1) });
                 if (respond) {
-                    emit({ method: 'session/update', params: { sessionId: originalId, update: { sessionUpdate: 'agent_message_chunk',
+                    emit({ method: 'session/update', params: { sessionId: connSessionId, update: { sessionUpdate: 'agent_message_chunk',
                         content: { type: 'text', text: 'Hello' } } } });
                     reply({ stopReason: terminal });
                 }
@@ -79,14 +103,21 @@ function setup(protocolVersion = 1, loadSession = true) {
     const backend = createAgyHostedBackend(host, config, () => servers);
     const row: HostedDotInputRow = { id: 'happy-input', seq: 1, epoch: 0, text: 'hello', delivery: 'queue', status: 'queued' };
     state.inputs.push(row);
-    const start = () => backend.startTurn({ row, promptText: row.text, inputItems: [], settings: host.getSettings() });
-    return { backend, state, row, host, events, prompts, loads, start, saved, cut: () => cut(),
+    const start = (targetRow = row) => backend.startTurn({ row: targetRow, promptText: targetRow.text, inputItems: [], settings: host.getSettings() });
+    return { backend, state, row, host, events, prompts, loads, news, start, saved, cut: () => cut(),
         end: () => send({ id: promptId, result: { stopReason: 'end_turn' } }),
-        wait: () => { respond = false; }, mismatch: () => { echoLoad = false; }, hideModel: () => { modelVisible = false; },
+        wait: () => { respond = false; },
+        mismatch: () => { loadSessionIdMode = 'mismatch'; },
+        omitLoadSessionId: () => { loadSessionIdMode = 'omit'; },
+        hideModel: () => { modelVisible = false; },
+        showModel: () => { modelVisible = true; },
+        failNew: () => { failNextNew = true; },
+        setCanRotate: (value: boolean) => { allowRotate = value; },
+        setAdmission: (value: boolean) => { allowAdmission = value; },
         gateway: (next: Record<string, unknown>) => { servers = next; }, stopWith: (reason: string) => { terminal = reason; },
         alias: (short: string, source: string) => { aliases.set(short, source); },
         mcpEvent: (event: HostedAgyMcpToolEvent) => emitMcpEvent?.(event),
-        update: (update: object) => send({ method: 'session/update', params: { sessionId: originalId, update } }) };
+        update: (update: object) => send({ method: 'session/update', params: { sessionId: activeSessionId, update } }) };
 }
 beforeEach(() => { mocks.open.mockReset(); });
 
@@ -115,9 +146,25 @@ it('holds a live prompt, unloads after completion and loads the original AGY ses
     await f.backend.disconnect();
 });
 
-it('persists handoff, streams only live output, reloads policy in the same native session, and retains legacy metadata', async () => {
+it.each(['1.5.27', '1.6.4', '1.6.5', '1.6.7', '9.8.7'] as const)(
+    'accepts ACP-capable AGY %s and supports omitted optional sessionId on session/load', async version => {
+        const f = setup(1, true, version);
+        await f.backend.connect({});
+        expect(f.state.threadId).toBe(originalId);
+        expect(f.state.threadInstructionsThreadId).toBe(originalId);
+        expect(f.state.threadInstructionsDigest).toBe(hash('Test role'));
+        f.omitLoadSessionId();
+        await f.backend.reconnectAndResume({});
+        expect(f.state.threadId).toBe(originalId);
+        expect(f.loads).toEqual([originalId]);
+        await f.backend.disconnect();
+    });
+
+it('persists handoff, streams only live output, rotates to a fresh native session with continuation on instruction change, and retains legacy metadata', async () => {
     const f = setup();
     await f.backend.connect({});
+    expect(f.state.threadInstructionsDigest).toBe(hash('Test role'));
+    expect(f.state.threadInstructionsThreadId).toBe(originalId);
     expect(await f.backend.readModels()).toEqual([{ code: 'other', value: 'Other', thinkingLevels: ['none'], defaultThinkingLevel: 'none' },
         { code: model, value: 'Claude Sonnet 5.5', thinkingLevels: ['low', 'high'],
         defaultThinkingLevel: 'high', isDefault: true }]);
@@ -129,12 +176,129 @@ it('persists handoff, streams only live output, reloads policy in the same nativ
     expect(f.backend.sessionMetadataPatch(f.host.getSettings())).toMatchObject({ hostedDotAgent: 'agy', hostedDotThreadId: originalId,
         hostedDotSettings: { model, effort: 'high' } });
     expect(f.backend.sessionMetadataPatch(f.host.getSettings()).hostedDotSettings).not.toHaveProperty('agent');
+
     const next = { dot_memory: {} };
-    f.gateway(next); await f.backend.applyTaskServers(next, {});
-    await f.backend.rotateNativeThreadIfNeeded(next, 'Updated test role');
-    expect(f.loads).toEqual([originalId, originalId]); expect(f.prompts).toHaveLength(1);
+    f.gateway(next);
+    await f.backend.applyTaskServers(next, {});
+    expect(f.loads).toEqual([originalId]);
+    expect(f.state.threadId).toBe(originalId);
+    expect(f.state.threadInstructionsDigest).toBe(hash('Test role'));
     expect(f.events.some(e => e.ev.text === 'Old transcript')).toBe(false);
+
+    const rotated = await f.backend.rotateNativeThreadIfNeeded(next, 'Updated test role');
+    expect(rotated).toEqual({ metadataDirty: true });
+    expect(f.loads).toEqual([originalId]);
+    expect(f.news).toEqual([originalId, `${originalId}-2`]);
+    expect(f.state.threadId).toBe(`${originalId}-2`);
+    expect(f.state.threadInstructionsDigest).toBe(hash('Updated test role'));
+    expect(f.state.threadInstructionsThreadId).toBe(`${originalId}-2`);
+    expect(f.state.pendingContinuation).toContain('hello');
+    expect(f.state.pendingContinuation).toContain('Hello');
     expect(mocks.open.mock.lastCall?.[0]).toMatchObject({ instructions: 'Updated test role', servers: next });
+
+    // Guarded bail-out must not prematurely consume pendingContinuation.
+    const row2: HostedDotInputRow = { id: 'happy-input-2', seq: 2, epoch: 0, text: 'second turn', delivery: 'queue', status: 'queued' };
+    f.state.inputs.push(row2);
+    f.setAdmission(false);
+    await f.start(row2);
+    expect(f.prompts).toHaveLength(1);
+    expect(f.state.pendingContinuation).toBeDefined();
+
+    // First turn on rotated thread prepends continuation and persists its removal atomically with dispatching.
+    f.setAdmission(true);
+    await f.start(row2);
+    expect(f.prompts).toHaveLength(2);
+    expect(f.prompts[1].sessionId).toBe(`${originalId}-2`);
+    expect(f.prompts[1].prompt[0].text).toContain('<hosted_thread_continuation>');
+    expect(f.prompts[1].prompt[0].text).toContain('hello');
+    expect(f.prompts[1].prompt[0].text).toContain('second turn');
+    expect(f.prompts[1].persisted).toMatchObject({ input: 'dispatching', status: 'running', pendingContinuation: undefined });
+    expect(f.state.pendingContinuation).toBeUndefined();
+
+    // Subsequent turn does not repeat continuation.
+    const row3: HostedDotInputRow = { id: 'happy-input-3', seq: 3, epoch: 0, text: 'third turn', delivery: 'queue', status: 'queued' };
+    f.state.inputs.push(row3);
+    await f.start(row3);
+    expect(f.prompts[2].prompt[0].text).toBe('third turn');
+    await f.backend.disconnect();
+});
+
+it('does not overwrite digest on session/load and self-heals legacy threads missing threadInstructionsThreadId', async () => {
+    const f = setup();
+    const legacyId = 'legacy-agy-session';
+    // Simulate a legacy persisted AGY thread created before threadInstructionsThreadId existed.
+    f.state.threadId = legacyId;
+    f.state.threadInstructionsDigest = hash('Test role');
+    f.state.inputs[0].status = 'completed';
+    f.state.outputs.push({ localId: 'hosted:0:old', envelope: { role: 'agent', ev: { t: 'text', text: 'Legacy answer' } }, sent: true });
+
+    await f.backend.connect({});
+    expect(f.loads).toEqual([legacyId]);
+    expect(f.news).toEqual([]);
+    expect(f.state.threadId).toBe(legacyId);
+    // Clearing digest on legacy session/load schedules a single self-healing rotation before the next turn.
+    expect(f.state.threadInstructionsDigest).toBeUndefined();
+
+    const healed = await f.backend.rotateNativeThreadIfNeeded({}, 'Test role');
+    expect(healed).toEqual({ metadataDirty: true });
+    expect(f.state.threadId).toBe(originalId);
+    expect(f.state.threadInstructionsDigest).toBe(hash('Test role'));
+    expect(f.state.threadInstructionsThreadId).toBe(originalId);
+    expect(f.state.pendingContinuation).toContain('Legacy answer');
+
+    // Subsequent session/load when instructions are unchanged must preserve digest and avoid re-rotating.
+    await f.backend.reconnectAndResume({});
+    expect(f.state.threadInstructionsDigest).toBe(hash('Test role'));
+    expect(await f.backend.rotateNativeThreadIfNeeded({}, 'Test role')).toEqual({ metadataDirty: false });
+    expect(f.news).toEqual([originalId]);
+
+    // If global instructions change while offline, reconnectAndResume must NOT stamp the new digest on session/load.
+    f.host.currentInstructions = () => 'Updated while offline';
+    await f.backend.reconnectAndResume({});
+    expect(f.state.threadInstructionsDigest).toBe(hash('Test role'));
+    expect(await f.backend.rotateNativeThreadIfNeeded({}, 'Updated while offline')).toEqual({ metadataDirty: true });
+    expect(f.state.threadId).toBe(`${originalId}-2`);
+    expect(f.state.threadInstructionsDigest).toBe(hash('Updated while offline'));
+    expect(f.state.threadInstructionsThreadId).toBe(`${originalId}-2`);
+    await f.backend.disconnect();
+});
+
+it('preserves old threadId and instruction state on rotation failure and throws hosted_instruction_thread_unavailable', async () => {
+    const f = setup();
+    await f.backend.connect({});
+    const oldDigest = f.state.threadInstructionsDigest;
+    expect(f.state.threadId).toBe(originalId);
+
+    // Case 1: session/new fails during rotation.
+    f.failNew();
+    await expect(f.backend.rotateNativeThreadIfNeeded({}, 'Updated role v2')).rejects.toThrow('hosted_instruction_thread_unavailable');
+    expect(f.state.threadId).toBe(originalId);
+    expect(f.state.creating).toBe(false);
+    expect(f.state.threadInstructionsDigest).toBe(oldDigest);
+    expect(f.state.threadInstructionsThreadId).toBe(originalId);
+    expect(f.state.pendingContinuation).toBeUndefined();
+
+    // Case 2: session/new succeeds but model/effort apply fails during rotation -> still preserves old threadId.
+    f.hideModel();
+    await expect(f.backend.rotateNativeThreadIfNeeded({}, 'Updated role v2')).rejects.toThrow('hosted_instruction_thread_unavailable');
+    expect(f.state.threadId).toBe(originalId);
+    expect(f.state.creating).toBe(false);
+    expect(f.state.threadInstructionsDigest).toBe(oldDigest);
+    expect(f.state.threadInstructionsThreadId).toBe(originalId);
+    expect(f.state.pendingContinuation).toBeUndefined();
+
+    // If instructions revert while disconnected after a failed rotation, startTurn signals transport loss instead of spinning silently.
+    await expect(f.start()).rejects.toThrow('hosted_agy_not_connected');
+    expect(f.host.onTransportLost).toHaveBeenCalledTimes(1);
+    expect(f.host.wakeLoop).toHaveBeenCalledTimes(1);
+
+    // Recovery and retry succeed once the model is available again.
+    f.showModel();
+    await f.backend.reconnectAndResume({});
+    expect(await f.backend.rotateNativeThreadIfNeeded({}, 'Updated role v2')).toEqual({ metadataDirty: true });
+    expect(f.state.threadId).toBe(`${originalId}-3`);
+    expect(f.state.threadInstructionsDigest).toBe(hash('Updated role v2'));
+    expect(f.state.threadInstructionsThreadId).toBe(`${originalId}-3`);
     await f.backend.disconnect();
 });
 
