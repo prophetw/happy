@@ -1,3 +1,6 @@
+import type { DotTodoScope } from '@/sync/dotTodos';
+import type { ReferenceDraft } from './noteReference';
+import { AccountInstructionDocument } from './AccountInstructionDocument';
 import * as React from 'react';
 import { Pressable, Text, View } from 'react-native';
 import { useUnistyles } from 'react-native-unistyles';
@@ -103,7 +106,7 @@ type DispatchDraft = {
     error?: string;
 };
 
-export function DotAboutPanel({ simple = false, machinesOpen, setMachinesOpen, config, configLoading, defaultMachineID, onMachinesSaved, dot, editor, global, workerGlobal, workerEditor, dispatchEditor, machinesDispatchEditor, machineDefaults, projects }: {
+export function DotAboutPanel({ simple = false, machinesOpen, setMachinesOpen, config, configLoading, defaultMachineID, onMachinesSaved, dot, editor, global, noteScope, referenceDraft, onDraftOpened, workerEditor, dispatchEditor, machinesDispatchEditor, machineDefaults, projects }: {
     simple?: boolean;
     machinesOpen: boolean;
     setMachinesOpen: (open: boolean) => void;
@@ -113,8 +116,10 @@ export function DotAboutPanel({ simple = false, machinesOpen, setMachinesOpen, c
     onMachinesSaved: () => void;
     dot: TestloopDot;
     editor?: InstructionEditor;
-    global?: { server: string; token: string; openEditor: () => void };
-    workerGlobal?: { server: string; token: string; openEditor: () => void };
+    global?: { server: string; token: string };
+    noteScope?: DotTodoScope;
+    referenceDraft?: ReferenceDraft;
+    onDraftOpened: () => void;
     workerEditor?: WorkerInstructionEditor;
     dispatchEditor?: DispatchDefaultsEditor;
     machinesDispatchEditor?: DotMachinesDispatchEditor;
@@ -130,9 +135,19 @@ export function DotAboutPanel({ simple = false, machinesOpen, setMachinesOpen, c
     const [workerEdit, setWorkerEdit] = React.useState<Draft | null>(null);
     const [dispatchEdit, setDispatchEdit] = React.useState<DispatchDraft | null>(null);
     const globalInstructions = useDotGlobalInstructions(global?.server ?? '', global?.token);
-    const workerAccountInstructions = useDotWorkerInstructions(workerGlobal?.server ?? '', workerGlobal?.token);
+    const workerAccountInstructions = useDotWorkerInstructions(global?.server ?? '', global?.token);
     const saving = React.useRef<string | null>(null);
     const workerSaving = React.useRef<string | null>(null);
+    const [insert, setInsert] = React.useState<string>();
+    React.useEffect(() => {
+        if (!referenceDraft) return;
+        const { target, token } = referenceDraft;
+        if (target === 'duty' && editor) setEdit({ scope: editor.scope, original: dot.instruction, text: [dot.instruction, token].filter(Boolean).join('\n\n') });
+        if (target === 'worker' && workerEditor) setWorkerEdit({ scope: workerEditor.scope, original: dot.workerInstruction ?? '', text: [dot.workerInstruction, token].filter(Boolean).join('\n\n') });
+        if (target === 'global' || target === 'account') setInsert(token);
+        setReading(target);
+        onDraftOpened();
+    }, [referenceDraft]);
     const dispatchSaving = React.useRef<string | null>(null);
     const instruction = dot.instruction ?? '';
     const summaryText = React.useMemo(() => stripMarkdown(instruction) || instruction.trim(), [instruction]);
@@ -156,7 +171,7 @@ export function DotAboutPanel({ simple = false, machinesOpen, setMachinesOpen, c
         if (!draft?.requestId || !result) return;
         saving.current = null;
         if (result.status === 'applied') {
-            setEdit(null);
+            setReading('duty'); setEdit(null);
         } else if (result.status === 'rejected') {
             const error = result.error === 'dot_instruction_intervening_edit'
                 ? '职责已在其他位置更新。草稿已保留，请核对当前正文。'
@@ -169,7 +184,7 @@ export function DotAboutPanel({ simple = false, machinesOpen, setMachinesOpen, c
         if (!workerDraft?.requestId || !workerResult) return;
         workerSaving.current = null;
         if (workerResult.status === 'applied') {
-            setWorkerEdit(null);
+            setReading('worker'); setWorkerEdit(null);
         } else if (workerResult.status === 'rejected') {
             const error = workerResult.error === 'dot_worker_instruction_intervening_edit'
                 ? '执行要求已在其他位置更新。草稿已保留，请核对当前正文。'
@@ -326,7 +341,7 @@ export function DotAboutPanel({ simple = false, machinesOpen, setMachinesOpen, c
         </View>
     );
 
-    const close = React.useCallback(() => { setReading(null); setEdit(null); setWorkerEdit(null); }, []);
+    const close = React.useCallback(() => { setReading(null); setInsert(undefined); setEdit(null); setWorkerEdit(null); }, []);
     const unified = machinesDispatchEditor && !unifiedUnsupported;
     if (machinesOpen && !simple) return <View style={{ gap: 8 }}>
         {editButton('‹  本 Dot', () => setMachinesOpen(false), !!dispatchDraft?.requestId, false, '返回本 Dot 总览')}
@@ -407,8 +422,8 @@ export function DotAboutPanel({ simple = false, machinesOpen, setMachinesOpen, c
     const workerVersion = dot.workerInstructionVersion ?? (dotWorkerInstruction ? 1 : -1);
     const workerScope = '当前 Dot 派出的新任务会同时收到通用执行要求和这里的补充。首次派发时确定版本，不改变权限。留空保存即可清空。';
     const entries = {
-        global: { title: '全局偏好', scope: '所有 Dot 都遵循的要求', source: globalInstructions, edit: global?.openEditor },
-        account: { title: '通用执行要求', scope: '所有 Dot 派出的任务都遵循', source: workerAccountInstructions, edit: workerGlobal?.openEditor },
+        global: { title: '全局偏好', scope: '所有 Dot 都遵循的要求', source: globalInstructions },
+        account: { title: '通用执行要求', scope: '所有 Dot 派出的任务都遵循', source: workerAccountInstructions },
         worker: { title: '执行要求', scope: '为当前 Dot 派出的任务补充要求',
             source: { value: { text: dotWorkerInstruction, version: workerVersion }, reload: undefined },
             edit: startWorker },
@@ -454,7 +469,7 @@ export function DotAboutPanel({ simple = false, machinesOpen, setMachinesOpen, c
         defaults?.effort || catalog?.fixedAgent ? effort && '强度 ' + effort
             : reasoning.known && !reasoning.values.length ? null : '强度自动选择',
     ].filter(Boolean).join(' · ') : machineSummary;
-    const current = workerDraft ? entries.worker : reading && reading !== 'duty' ? entries[reading] : null;
+    const current = workerDraft || reading === 'worker' ? entries.worker : null;
 
     return <View testID="dot-about-panel" style={{ gap: 12, paddingBottom: 16 }}>
         <View style={[row, { paddingVertical: 4, gap: 12 }]}>
@@ -477,11 +492,11 @@ export function DotAboutPanel({ simple = false, machinesOpen, setMachinesOpen, c
                 {!draft && !reading && startDuty && editButton('编辑职责', startDuty, editor?.blocked, true)}
             </View>
         </View>
-        {!simple && (global || workerGlobal) && <>
+        {!simple && global && <>
             <Text accessibilityRole="header" style={subheading}>通用设置 · 所有 Dot 生效</Text>
             <View testID="dot-about-worker-section" style={card}>
                 {global && entry('global', 'globe-outline')}
-                {workerGlobal && entry('account', 'people-outline', !!global)}
+                {global && entry('account', 'people-outline', !!global)}
             </View>
         </>}
         {!simple && <>
@@ -503,7 +518,10 @@ export function DotAboutPanel({ simple = false, machinesOpen, setMachinesOpen, c
                 </Pressable>
             </View>
         </>}
-        {(reading === 'duty' || draft) && <DotInstructionDocument title="Dot 职责" scope={dutyScope} saved={instruction}
+        {global && (reading === 'global' || reading === 'account') && <AccountInstructionDocument key={reading}
+            kind={reading} account={global} source={reading === 'global' ? globalInstructions : workerAccountInstructions}
+            noteScope={noteScope} insert={insert} close={close} />}
+        {(reading === 'duty' || draft) && <DotInstructionDocument noteScope={noteScope} privateAllowed title="Dot 职责" scope={dutyScope} saved={instruction}
             onClose={close} onEdit={startDuty} editLabel="编辑职责" blocked={editor?.blocked}
             edit={draft ? {
                 testID: 'dot-about-instruction-editor', label: '职责', text: draft.text, original: draft.original, limit: 2000,
@@ -514,11 +532,9 @@ export function DotAboutPanel({ simple = false, machinesOpen, setMachinesOpen, c
                 checkReceipt: draft.requestId ? () => void editor?.checkReceipt(draft.requestId!) : undefined,
                 rebase: changed && !draft.requestId ? () => setEdit({ ...draft, original: instruction, error: undefined }) : undefined,
             } : undefined} />}
-        {current && <DotInstructionDocument title={current.title}
-            scope={current === entries.worker
-                ? workerScope + (workerDraft ? '\n例如，修改 Dot 功能后，同步更新 Web 和 iOS' : '')
-                    + (workerVersion >= 0 ? '\n当前版本 · v' + workerVersion : '')
-                : current.scope}
+        {current && <DotInstructionDocument noteScope={noteScope} title={current.title}
+            scope={workerScope + (workerDraft ? '\n例如，修改 Dot 功能后，同步更新 Web 和 iOS' : '')
+                    + (workerVersion >= 0 ? '\n当前版本 · v' + workerVersion : '')}
             saved={current.source.value?.text ?? ''} onClose={close}
             onEdit={current.edit && (() => { setReading(null); current.edit?.(); })}
             editLabel={'编辑' + current.title}

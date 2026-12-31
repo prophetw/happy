@@ -22,6 +22,7 @@ describe('dotGlobalInstructions and dotWorkerInstructions', () => {
     it('decodes UTF-8 instructions while preserving whitespace and enforces max length', () => {
         const sample = '  第一行\n\n  保留缩进 ✨';
         expect(decodeDotGlobalInstructions(encode(sample))).toBe(sample);
+        expect(decodeDotGlobalInstructions(encode(sample.repeat(200)))).toBe(sample.repeat(200));
         expect(decodeDotWorkerInstructions(encode(sample))).toBe(sample);
         expect(dotGlobalInstructionsText.safeParse('x'.repeat(DOT_GLOBAL_INSTRUCTIONS_MAX_LENGTH)).success).toBe(true);
         expect(dotGlobalInstructionsText.safeParse('x'.repeat(DOT_GLOBAL_INSTRUCTIONS_MAX_LENGTH + 1)).success).toBe(false);

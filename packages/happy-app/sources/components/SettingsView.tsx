@@ -1,3 +1,4 @@
+import { SettingsInstructionDocument } from './dots/SettingsInstructionDocument';
 import { NativeScrollEvent, NativeSyntheticEvent, View, ScrollView, Pressable, Platform } from 'react-native';
 import { openExternalUrl } from '@/utils/openExternalUrl';
 import { Image } from 'expo-image';
@@ -142,6 +143,7 @@ export const SettingsView = React.memo(function SettingsView({
     ].filter(Boolean).join(' / ');
     const versionSubtitle = formatBuildSubtitle(getBuildConfig());
     const auth = useAuth();
+    const [instructions, setInstructions] = React.useState<'global' | 'account'>();
     const [devModeEnabled, setDevModeEnabled] = useLocalSettingMutable('devModeEnabled');
     const simple = useLocalSetting('menuMode') === 'simple';
     const isPro = __DEV__ || useEntitlement('pro');
@@ -403,6 +405,7 @@ export const SettingsView = React.memo(function SettingsView({
                 />
             </ItemGroup> */}
 
+            {instructions && <SettingsInstructionDocument kind={instructions} close={() => setInstructions(undefined)} />}
             <ItemGroup title="个人助理">
                 <Pressable accessibilityRole="button" accessibilityLabel="Dots 工作台" testID="settings-dots-entry"
                     onPress={() => router.push('/dots')} style={{ flexDirection: 'row', alignItems: 'center',
@@ -419,10 +422,10 @@ export const SettingsView = React.memo(function SettingsView({
                     onPress={() => router.push({ pathname: '/dots', params: { connections: '1' } })} />}
                 {!simple && auth.isAuthenticated && <Item title="全局偏好" subtitle="所有 Dot 都遵循的要求"
                     icon={<Ionicons name="document-text-outline" size={29} color="#6650b7" />}
-                    onPress={() => router.push('/settings/global-instructions' as Href)} />}
+                    onPress={() => setInstructions('global')} />}
                 {!simple && auth.isAuthenticated && <Item title="通用执行要求" subtitle="所有 Dot 派出的任务都遵循"
                     icon={<Ionicons name="send-outline" size={29} color="#6650b7" />}
-                    onPress={() => router.push('/settings/worker-instructions' as Href)} />}
+                    onPress={() => setInstructions('account')} />}
                 {!simple && auth.isAuthenticated && <Item title="Dot 派发模型" subtitle="按机器设置模型、推理档位和权限，或继承账号默认值"
                     icon={<Ionicons name="hardware-chip-outline" size={29} color="#6650b7" />}
                     onPress={() => router.push('/settings/dispatch-models' as Href)} />}

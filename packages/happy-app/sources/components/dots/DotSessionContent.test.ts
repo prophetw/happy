@@ -286,7 +286,9 @@ it.each(['web', 'ios'])('reads only the bound Dot in the shared detail tab on %s
     await pressControl(renderer, '查看全局偏好');
     expect(renderer.root.findByType('ReportMarkdown').props.markdown).toBe('账号默认\n  保留缩进');
     await pressControl(renderer, '编辑全局偏好');
-    expect(mocks.push).toHaveBeenCalledWith('/settings/global-instructions');
+    expect(mocks.push).not.toHaveBeenCalled();
+    expect(renderer.root.findByProps({ testID: 'global-instructions-input' }).props.value).toBe('账号默认\n  保留缩进');
+    await pressControl(renderer, '取消');
     await act(async () => renderer.update(React.createElement(DotSessionContent, { ...props,
         session: { ...props.session, id: second.sessionId }, metadata: { ...props.metadata, dotId: otherId } })));
     expect(text()).toContain('回归助理');
@@ -1422,7 +1424,10 @@ it('separates Dot instructions from receiving-agent instructions in DotAboutPane
     await pressControl(renderer, '查看通用执行要求');
     expect(renderer.root.findByType('ReportMarkdown').props.markdown).toBe('账号接单默认\n  保留接单缩进');
     await pressControl(renderer, '编辑通用执行要求');
-    expect(mocks.push).toHaveBeenCalledWith('/settings/worker-instructions');
+    expect(mocks.push).not.toHaveBeenCalled();
+    expect(byId('worker-instructions-input').props.value).toBe(mocks.workerInstructions?.text);
+    await pressControl(renderer, '取消');
+    await pressControl(renderer, '关闭全文');
 
     // Edit & submit supplement in a document update, verify conflict draft preservation on rejection
     await pressControl(renderer, '查看执行要求');

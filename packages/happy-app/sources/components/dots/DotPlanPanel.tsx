@@ -1,3 +1,6 @@
+import { noteReference, visibleReferences, type ReferenceDraft } from './noteReference';
+import type { TestloopDot } from '@/sync/testloopDots';
+import { useDotGlobalInstructions, useDotWorkerInstructions } from '@/sync/dotGlobalInstructions';
 import * as Clipboard from 'expo-clipboard';
 import * as React from 'react';
 import { AppState, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
@@ -11,7 +14,7 @@ import { pendingNoteSave, sendNoteSave, type NoteSave } from '@/sync/dotPlanSave
 import type { DotTodoScope } from '@/sync/dotTodos';
 import { NoteTags, TagChip } from './NoteTags';
 import { DotDocumentInput } from './DotDocumentInput';
-import { clipLabels, quoteClip, type ClipSource } from '@/sync/dotClip';
+import { clipLabels, type ClipSource } from '@/sync/dotClip';
 import { dotPanelColors } from './dotPanelColors';
 
 type Draft = {
@@ -53,17 +56,14 @@ const stamp = (date: string) => new Date(date).toLocaleString('zh-CN', {
     month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',
 });
 
-function formatQuoteForChat(title: string, body: string, id?: string): string {
-    const label = noteDisplayTitle(title, body);
-    const trimmed = body.trim();
-    const limit = 2000;
-    const excerpt = trimmed.length > limit ? `${trimmed.slice(0, limit)}\n…（完整内容见随记 ${id ?? ''}）` : trimmed;
-    return excerpt
-        ? `【引用随记】${label}\n${excerpt}\n\n`
-        : `【引用随记】${label}\n\n`;
-}
-
-export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onSource, onQuoteToChat }: {
+export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onSource, onQuoteToChat, account, dots, partial,
+    canEditDuty, canEditWorker, onReference }: {
+    account?: { server: string; token: string };
+    dots?: readonly TestloopDot[];
+    partial?: boolean;
+    canEditDuty?: boolean;
+    canEditWorker?: boolean;
+    onReference?: (draft: ReferenceDraft) => void;
     scope: DotTodoScope;
     dotName: string;
     visible: boolean;
@@ -336,18 +336,36 @@ export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onSource
         }
     };
 
-    const quoteNote = async (source: DotPlanRow | DotPlan) => {
-        if (!onQuoteToChat) return;
+    const [choosing, setChoosing] = React.useState(false);
+    const [copied, setCopied] = React.useState('');
+    const quoteNote = async (source: DotPlanRow) => {
+        try {
+            setBusy(true);
+            const full = await readDotPlan(scope, source.id);
+            setItem(full);
+            setChoosing(true);
+        } catch { setError('这条随记不可用，可能已删除、迁出或无权访问。'); }
+        finally { setBusy(false); }
+    };
+    React.useEffect(() => { if (!item) setChoosing(false); setCopied(''); }, [item?.id, item?.scope]);
+    const useNote = async (target: ReferenceDraft['target'] | 'chat') => {
+        if (!item) return;
         setBusy(true);
         try {
-            const full = await readDotPlan(scope, source.id);
-            onQuoteToChat(full.source ? quoteClip(full.source, full.body) : formatQuoteForChat(full.title, full.body, full.id));
+            const latest = await readDotPlan(scope, item.id);
+            if (latest.scope !== item.scope) throw Error();
+            if (target !== 'chat' && target !== 'duty' && latest.scope !== 'global') throw Error();
+            const token = noteReference(latest);
+            if (target === 'chat') onQuoteToChat?.(token);
+            else onReference?.({ target, token });
             setItem(undefined);
-        } catch {
-            setError('这条随记暂时无法引用，请刷新重试。');
-        } finally {
-            setBusy(false);
-        }
+        } catch { setError('随记已删除、迁出或无权访问，请刷新后重试。'); }
+        finally { setBusy(false); }
+    };
+    const copyReference = async () => {
+        if (!item) return;
+        try { setCopied(await Clipboard.setStringAsync(noteReference(item)) ? '已复制引用' : '复制失败'); }
+        catch { setCopied('复制失败'); }
     };
 
     const selectTag = (next: string) => {
@@ -449,6 +467,7 @@ export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onSource
                     : '这里可以自由记想法、草稿和链接，无需填标题或分类。也可以在对话消息下点击「存随记」或让 Dot 帮忙记下。'}
             </Text>
         )}
+        <Text style={muted}>引用随记后会按需读取最新内容，修改后无需重新引用。</Text>
         {list?.items.map(note => {
             const headline = noteDisplayTitle(note.title, note.preview);
             const snippet = note.preview && note.preview.trim() !== headline.replace(/…$/, '').trim() ? note.preview : '';
@@ -470,7 +489,7 @@ export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onSource
                         </Text> · {stamp(note.updatedAt)}
                     </Text>
                     {note.source && onSource && button('查看原文', () => onSource(note.source!), '查看原文', false, true)}
-                    {onQuoteToChat && button('引用到对话', () => void quoteNote(note), '引用随记到对话：' + headline, false, true)}
+                    {onQuoteToChat && button('引用随记', () => void quoteNote(note), '引用随记：' + headline, true, true)}
                 </View>
             </View>;
         })}
@@ -491,20 +510,18 @@ export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onSource
                                 </Text>
                                 {pending.current ? button('重试', () => void persistDraft(), '重试原操作', true, true) : draft ? (
                                     <>
-                                        {onQuoteToChat && (draft.title.trim() || draft.body.trim()) && button('引用到对话', async () => {
-                                            const ok = await persistDraft();
-                                            if (ok && itemRef.current) {
-                                                onQuoteToChat(itemRef.current.source ? quoteClip(itemRef.current.source, itemRef.current.body) : formatQuoteForChat(itemRef.current.title, itemRef.current.body, itemRef.current.id));
+                                        {onQuoteToChat && (draft.title.trim() || draft.body.trim()) && button('引用随记', async () => {
+                                            if (await persistDraft({ requireContent: true }) && itemRef.current) {
                                                 setDraft(undefined);
-                                                setItem(undefined);
+                                                setChoosing(true);
                                             }
-                                        }, '保存并引用到对话', false, true)}
+                                        }, '保存并引用随记', false, true)}
                                         {button('保存', () => void persistDraft({ requireContent: true }), '保存随记', true, true)}
                                         {button('完成', () => void close(), '完成编辑随记', false, true)}
                                     </>
                                 ) : item && (
                                     <>
-                                        {onQuoteToChat && button('引用到对话', () => void quoteNote(item), '引用随记到对话', false, true)}
+                                        {onQuoteToChat && button('引用随记', () => setChoosing(!choosing), '引用随记', true, true)}
                                         {button('编辑', startEdit, '编辑随记', true, true)}
                                         {button(global ? '全局删除' : '删除', () => void removeNote(item), '删除随记', false, true)}
                                         {button('关闭', () => void close(), '关闭随记', false, true)}
@@ -550,6 +567,21 @@ export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onSource
                                     onChangeText={body => setDraft(prev => prev && { ...prev, body, requestId: randomUUID() })}
                                 />
                             </> : item && <ScrollView contentContainerStyle={{ gap: 12, paddingBottom: 20 }}>
+                                {choosing && <View style={{ gap: 8 }}>
+                                    <Text style={muted}>按需读取最新内容，修改后无需重新引用。添加到指令后，请核对草稿再保存。</Text>
+                                    <View style={[row, { flexWrap: 'wrap' }]}>
+                                        {button('插入当前对话', () => void useNote('chat'), undefined, true)}
+                                        {global && button('添加到全局偏好', () => void useNote('global'))}
+                                        {canEditDuty && button('添加到本 Dot 职责', () => void useNote('duty'))}
+                                        {global && button('添加到通用执行要求', () => void useNote('account'))}
+                                        {global && canEditWorker && button('添加到本 Dot 执行要求', () => void useNote('worker'))}
+                                        {button('复制引用文本', () => void copyReference())}
+                                    </View>
+                                    {!global && <Text style={muted}>私有随记仅限本 Dot 的职责和对话，不发送给执行器。</Text>}
+                                    {!!copied && <Text accessibilityLiveRegion="polite" style={muted}>{copied}</Text>}
+                                </View>}
+                                {account && <InstructionUses id={item.id} account={account} partial={partial}
+                                    dots={dots?.filter(dot => global || dot.id === scope.dotId) ?? []} />}
                                 {item.title.trim().length > 0 && (
                                     <Text selectable accessibilityRole="header" style={title}>{item.title}</Text>
                                 )}
@@ -567,4 +599,18 @@ export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onSource
             </SafeAreaProvider>
         </Modal>}
     </View>;
+}
+
+function InstructionUses({ id, account, dots, partial }: {
+    id: string; account: { server: string; token: string }; dots: readonly TestloopDot[]; partial?: boolean;
+}) {
+    const { theme: { colors } } = useUnistyles();
+    const global = useDotGlobalInstructions(account.server, account.token).value;
+    const worker = useDotWorkerInstructions(account.server, account.token).value;
+    const instructions: [string, string | undefined][] = [['全局偏好', global?.text], ['通用执行要求', worker?.text]];
+    for (const dot of dots) instructions.push([dot.name + ' · 职责', dot.instruction], [dot.name + ' · 执行要求', dot.workerInstruction]);
+    const labels = visibleReferences(id, instructions);
+    return <Text style={{ color: colors.textSecondary, fontSize: 13 }}>
+        可见指令引用 · {labels.join('、') || '暂未发现'}{(partial || !global || !worker) && '（部分指令未加载）'}
+    </Text>;
 }

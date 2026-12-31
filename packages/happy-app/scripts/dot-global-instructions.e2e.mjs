@@ -143,7 +143,7 @@ try {
         return page;
     };
     const go = (page, path) => page.goto(fixture.webUrl + path, { waitUntil: 'domcontentloaded' });
-    const editor = page => page.getByRole('textbox', { name: '全局偏好原文', exact: true });
+    const editor = page => page.getByTestId('global-instructions-input');
     const click = async (page, name, role = 'button') => {
         const control = page.getByRole(role, { name, exact: true });
         await control.waitFor();
@@ -162,7 +162,8 @@ try {
     const saveText = async (page, text) => {
         await editor(page).fill(text);
         await click(page, '保存全局偏好');
-        await page.getByText('已保存，从各 Dot 的下一轮开始生效。', { exact: true }).waitFor();
+        await page.getByTestId('dot-instruction-document').getByText('已保存', { exact: true }).waitFor();
+        await click(page, '编辑全局偏好');
         assert.equal(await editor(page).inputValue(), text);
     };
     const enter = async (page, dot, text, version, global, held = false) => {
@@ -187,7 +188,7 @@ try {
     await editor(mobile).fill(staleText);
     await saveText(desktop, versionOne);
     await click(mobile, '保存全局偏好');
-    await mobile.getByText('全局偏好已在别处修改，你的草稿已保留。').waitFor();
+    await mobile.getByText('全局偏好已在别处修改，草稿已保留。请核对已保存版本。').waitFor();
     assert.equal(await editor(mobile).inputValue(), staleText);
     await mobile.screenshot({ path: join(artifacts, 'mobile-conflict.png') });
     assert.ok(report.expectedHttp.some(entry => entry.status === 409 && entry.keys?.includes('dots:global-instructions')));
@@ -219,7 +220,9 @@ try {
     await click(board, '新建 Dot');
     await board.getByRole('textbox', { name: 'Dot 名称', exact: true }).fill('隔离丙');
     await board.getByLabel('对话模型', { exact: true }).selectOption(model.model);
-    await board.getByRole('textbox', { name: 'Dot 长期职责', exact: true }).fill(duties[2]);
+    await click(board, '编辑Dot 长期职责');
+    await board.getByTestId('dots-form-duty').fill(duties[2]);
+    await click(board, '保存Dot 长期职责');
     await click(board, '创建 Dot');
     const c = await until(() => state().dots.items.find(dot => dot.name === '隔离丙'), 'created from the real board');
     await ready(c);

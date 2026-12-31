@@ -11,6 +11,7 @@ const dot = { id: '55555555-5555-4555-8555-555555555555', name: '写作助理', 
 const deleteRequest = { schemaVersion: 1 as const, requestId: '33333333-3333-4333-8333-333333333333',
     action: 'delete' as const, dotId: dot.id };
 
+vi.mock('./FormInstruction', () => ({ FormInstruction: 'FormInstruction' }));
 vi.mock('@/auth/AuthContext', () => ({ useAuth: () => ({ credentials: { token: 'test' } }) }));
 vi.mock('@/sync/dotDispatchModels', () => ({ useDotDispatchModelsPolicy: () => ({ value: { policy: { agents: [] } } }) }));
 vi.mock('react-native', async () => {
@@ -150,7 +151,7 @@ it('opens the existing edit form only for a Dot in the authorized directory', as
     mocks.data = null;
     await act(async () => renderer.update(React.createElement(DotsWorkspacePanel, props)));
     expect(management(renderer).props.visible).toBe(true);
-    expect(renderer.root.findAllByType('TextInput').find((node: any) => node.props.accessibilityLabel === 'Dot 长期职责').props.value).toBe(dot.instruction);
+    expect(renderer.root.findAllByType('FormInstruction').find((node: any) => node.props.duty).props.value).toBe(dot.instruction);
     await press(button(renderer, '关闭编辑表单'));
     await act(async () => renderer.update(React.createElement(DotsWorkspacePanel, props)));
     expect(management(renderer).props.visible).toBe(false);
@@ -172,7 +173,7 @@ it.each(['create', 'update'] as const)('keeps the first %s request and receipt w
     await press(button(renderer, action === 'create' ? '新建 Dot' : '管理 写作助理'));
     await act(async () => {
         renderer.root.findAllByType('TextInput').find((node: any) => node.props.accessibilityLabel === 'Dot 名称')!.props.onChangeText('新的助理名称');
-        renderer.root.findAllByType('TextInput').find((node: any) => node.props.accessibilityLabel === 'Dot 长期职责')!.props.onChangeText('整理通知');
+        renderer.root.findAllByType('FormInstruction').find((node: any) => node.props.duty)!.props.onChangeText('整理通知');
     });
     const save = button(renderer, action === 'create' ? '创建 Dot' : '保存 Dot');
     await act(async () => { save.props.onPress(); save.props.onPress(); });
@@ -339,7 +340,7 @@ it('opens the native edit modal, loads settings, and saves effort through the wo
     expect(button(renderer, '管理 写作助理').props.disabled).toBe(false);
     await press(button(renderer, '管理 写作助理'));
     expect(management(renderer).props.visible).toBe(true);
-    expect(renderer.root.findAllByType('TextInput').find((n: any) => n.props.accessibilityLabel === 'Dot 长期职责')?.props.value).toBe(dot.instruction);
+    expect(renderer.root.findAllByType('FormInstruction').find((n: any) => n.props.duty)?.props.value).toBe(dot.instruction);
     expect(texts(renderer)).toContain('GPT 6.1 Sol');
     expect(texts(renderer)).toContain('xhigh');
     expect(texts(renderer)).not.toContain('high');
@@ -637,7 +638,7 @@ it('separates Dot duty from workerInstruction on create/edit/clear when host adv
     let renderer!: ReturnType<typeof create>;
     await act(async () => { renderer = create(React.createElement(DotsWorkspacePanel, props)); });
     await press(button(renderer, '新建 Dot'));
-    expect(renderer.root.findAllByType('TextInput').find((n: any) => n.props.testID === 'dots-form-worker-instruction')).toBeUndefined();
+    expect(renderer.root.findAllByType('FormInstruction').find((n: any) => !n.props.duty)).toBeUndefined();
     await press(button(renderer, '关闭创建表单'));
 
     // 2. Host with workerInstructionEditor shows separate fields on create & edit and clears with null
@@ -653,8 +654,8 @@ it('separates Dot duty from workerInstruction on create/edit/clear when host adv
     expect(texts(renderer)).toContain('执行要求（可选，仅用于当前 Dot 派出的任务）');
     await act(async () => {
         renderer.root.findAllByType('TextInput').find((n: any) => n.props.accessibilityLabel === 'Dot 名称')!.props.onChangeText('新助理');
-        renderer.root.findAllByType('TextInput').find((n: any) => n.props.accessibilityLabel === 'Dot 长期职责')!.props.onChangeText('仅Dot职责');
-        renderer.root.findAllByType('TextInput').find((n: any) => n.props.testID === 'dots-form-worker-instruction')!.props.onChangeText('仅接单补充');
+        renderer.root.findAllByType('FormInstruction').find((n: any) => n.props.duty)!.props.onChangeText('仅Dot职责');
+        renderer.root.findAllByType('FormInstruction').find((n: any) => !n.props.duty)!.props.onChangeText('仅接单补充');
     });
     await press(button(renderer, '创建 Dot'));
     expect(mocks.submit).toHaveBeenLastCalledWith({
@@ -665,7 +666,7 @@ it('separates Dot duty from workerInstruction on create/edit/clear when host adv
     await press(button(renderer, '关闭创建表单'));
 
     await press(button(renderer, '管理 写作助理'));
-    const editBox = () => renderer.root.findAllByType('TextInput').find((n: any) => n.props.testID === 'dots-form-worker-instruction')!.props;
+    const editBox = () => renderer.root.findAllByType('FormInstruction').find((n: any) => !n.props.duty)!.props;
     expect(editBox().value).toBe('原管理补充');
     expect(button(renderer, '保存 Dot').props.disabled).toBe(true);
     await act(async () => { editBox().onChangeText('   '); });
@@ -716,7 +717,7 @@ it('selects claude on new Dot creation when agentModelOptions.claude is availabl
     await pick(renderer, '对话推理强度', 'max');
     await act(async () => {
         renderer.root.findAllByType('TextInput').find((n: any) => n.props.accessibilityLabel === 'Dot 名称')!.props.onChangeText('新 Claude');
-        renderer.root.findAllByType('TextInput').find((n: any) => n.props.accessibilityLabel === 'Dot 长期职责')!.props.onChangeText('claude duty');
+        renderer.root.findAllByType('FormInstruction').find((n: any) => n.props.duty)!.props.onChangeText('claude duty');
     });
     await press(button(renderer, '创建 Dot'));
     expect(mocks.submit).toHaveBeenLastCalledWith({
@@ -777,7 +778,7 @@ it('selects claude on new Dot creation when agentModelOptions.claude is availabl
     expect(picker('对话推理强度')?.props.selectedKey).toBe('low');
     await act(async () => {
         renderer.root.findAllByType('TextInput').find((n: any) => n.props.accessibilityLabel === 'Dot 名称')!.props.onChangeText('AGY 助理');
-        renderer.root.findAllByType('TextInput').find((n: any) => n.props.accessibilityLabel === 'Dot 长期职责')!.props.onChangeText('核对工作回执');
+        renderer.root.findAllByType('FormInstruction').find((n: any) => n.props.duty)!.props.onChangeText('核对工作回执');
     });
     await press(button(renderer, '创建 Dot'));
     expect(mocks.submit).toHaveBeenLastCalledWith(expect.objectContaining({
@@ -995,7 +996,7 @@ it.each([undefined, 1])('supports local Windows Dot creation following machine d
     // Fill name & duty -> enabled even without hosted-models.json, submits without settings!
     await act(async () => {
         renderer.root.findAllByType('TextInput').find((n: any) => n.props.accessibilityLabel === 'Dot 名称')!.props.onChangeText('测试一下');
-        renderer.root.findAllByType('TextInput').find((n: any) => n.props.accessibilityLabel === 'Dot 长期职责')!.props.onChangeText('负责日常问答');
+        renderer.root.findAllByType('FormInstruction').find((n: any) => n.props.duty)!.props.onChangeText('负责日常问答');
     });
     expect(renderer.root.findAllByType('Text').some((n: any) => n.props.testID === 'dots-form-required-hint')).toBe(false);
     expect(button(renderer, '创建 Dot').props.disabled).toBe(false);
@@ -1028,7 +1029,7 @@ it.each([undefined, 1])('supports local Windows Dot creation following machine d
     await pick(renderer, '对话推理强度', 'max');
     await act(async () => {
         renderer.root.findAllByType('TextInput').find((n: any) => n.props.accessibilityLabel === 'Dot 名称')!.props.onChangeText('深度助理');
-        renderer.root.findAllByType('TextInput').find((n: any) => n.props.accessibilityLabel === 'Dot 长期职责')!.props.onChangeText('复杂分析');
+        renderer.root.findAllByType('FormInstruction').find((n: any) => n.props.duty)!.props.onChangeText('复杂分析');
     });
     await press(button(renderer, '创建 Dot'));
     expect(mocks.submit).toHaveBeenLastCalledWith({

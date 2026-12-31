@@ -25,6 +25,7 @@ export interface TextInputState {
 
 export interface MultiTextInputHandle {
     getText: () => string;
+    getSelection?: () => { start: number; end: number } | null;
     setTextAndSelection: (text: string, selection: { start: number; end: number }) => void;
     focus: () => void;
     blur: () => void;
@@ -197,6 +198,7 @@ export const MultiTextInput = React.memo(React.forwardRef<MultiTextInputHandle, 
 
     // Imperative handle for direct control
     React.useImperativeHandle(ref, () => ({
+        getSelection: () => selectionRef.current,
         getText: () => latestTextRef.current,
         setTextAndSelection: (text: string, selection: { start: number; end: number }) => {
             latestTextRef.current = text;

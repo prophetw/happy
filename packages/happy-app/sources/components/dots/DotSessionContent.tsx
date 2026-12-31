@@ -1,4 +1,6 @@
 import { DotDispatchContext, type DispatchInput } from './DotDispatchContext';
+import { ChatNoteScope } from './NoteReferences';
+import type { ReferenceDraft } from './noteReference';
 import { DotOutputImages } from './DotOutputImages';
 import { DotInboxContext, disposition, workLabel, workReferenceLabel, type InboxWork } from './DotInbox';
 import type { InboxChange } from '@/sync/dotsWorkspaceCommand';
@@ -762,9 +764,13 @@ export function DotSessionContent({ session, metadata, active, children, search,
         }
         router.push({ pathname: '/session/[id]/message/[messageId]', params: { id: source.sessionId, messageId: source.id } });
     };
+    const [referenceDraft, setReferenceDraft] = React.useState<ReferenceDraft>();
     const notePanel = own && !retired && isAuthenticated && credentials?.token && dotRecordScope
         ? <DotPlanPanel key={JSON.stringify([server, dotRecordScope.encryption.anonID, metadata.workspaceSessionId, metadata.dotId, session.id])}
             scope={dotRecordScope} dotName={ownedDot!.name} visible={active && (!wide || expanded) && !toolOpen} refreshKey={noteRefreshKey}
+            account={{ server, token: credentials.token }} dots={snapshot?.dots} partial={snapshot?.truncated === true}
+            canEditDuty={!!snapshot?.instructionEditor} canEditWorker={!!snapshot?.workerInstructionEditor}
+            onReference={draft => { setReferenceDraft(draft); selectTab('about'); if (wide) setExpanded(true); }}
             onSource={source => void openSource(source)} onQuoteToChat={text => { toConversation(text); if (wide) setExpanded(false); }} />
         : <Text style={muted}>{data.ready ? '当前会话无法查看此 Dot 的随记。' : '正在读取随记…'}</Text>;
     const filesPanel = own && !retired && isAuthenticated && credentials?.token && dotRecordScope
@@ -798,10 +804,8 @@ export function DotSessionContent({ session, metadata, active, children, search,
             onMachinesSaved={() => { setShowMachines(false); void refreshDispatchConfig(); }}
             machineDefaults={snapshot?.dispatchByMachine?.[profileDot.id]}
             projects={snapshot?.projectBindings?.[profileDot.id]}
-            global={isAuthenticated && credentials?.token ? { server, token: credentials.token,
-                openEditor: () => router.push('/settings/global-instructions' as Href) } : undefined}
-            workerGlobal={isAuthenticated && credentials?.token ? { server, token: credentials.token,
-                openEditor: () => router.push('/settings/worker-instructions' as Href) } : undefined}
+            global={isAuthenticated && credentials?.token ? { server, token: credentials.token } : undefined}
+            noteScope={dotRecordScope ?? undefined} referenceDraft={referenceDraft} onDraftOpened={() => setReferenceDraft(undefined)}
             editor={canEditDotInAbout ? {
                 scope: memoryBinding, blocked: !!pending, resultFor: data.resultFor, checkReceipt: data.checkReceipt,
                 save: (requestId, expectedInstruction, instruction) => {
@@ -1482,6 +1486,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
                         revision: [inboxRevision, workView?.followTotal, workView?.historyTotal].join('/'), open: openInboxTask, actions: inboxActions,
                         pin: (id, text, at) => void changeInbox(randomUUID(), { operation: 'pin', message: {
                             id, excerpt: text.trim().slice(0, 200), createdAt: new Date(at).toISOString() } }) } : null}>
+                    <ChatNoteScope.Provider value={own && !retired ? dotRecordScope : null}>
                     <DotNoteSaveContext.Provider value={own && !retired && dotRecordScope ? saveMessageToNote : null}>
                     <ToolCallRendererContext.Provider value={renderDotMemoryTool}>
                         {children(composeRequest, !retired && loadDispatchConfig && !dispatchConfigUnsupported ? {
@@ -1520,6 +1525,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
                         } : undefined)}
                     </ToolCallRendererContext.Provider>
                     </DotNoteSaveContext.Provider>
+                    </ChatNoteScope.Provider>
                     </DotInboxContext.Provider>
                 </ChatContentWidthContext.Provider>
                 </DotDispatchContext.Provider>

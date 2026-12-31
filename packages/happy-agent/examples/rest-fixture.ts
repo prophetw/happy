@@ -26,7 +26,7 @@ import type { Transport } from '../src/automation/relay';
 import type { DecryptedSession, DecryptedMachine } from '../src/api';
 
 /** Isolated real loopback HTTP + real receipts + synthetic encrypted relay. Never reads Happy home. */
-export async function fixtureRig(options: { timeoutMs?: number; offerRetryMs?: number; clock?: () => number; externalIdentity?: import('../src/automation/rest/schema').ExternalIdentity;
+export async function fixtureRig(options: { firstSessionId?: string; timeoutMs?: number; offerRetryMs?: number; clock?: () => number; externalIdentity?: import('../src/automation/rest/schema').ExternalIdentity;
     origin?: string; additionalBrowserOrigins?: string[]; workerIntervalMs?: number; multipleProjects?: boolean; directorySelection?: boolean; serviceTokens?: import('../src/automation/rest/schema').ServiceTokensConfig;
     serviceTokenMcp?: boolean; projectConcurrency?: number; managedWorkspaceLaunch?: boolean; executeText?: (text: string, directory: string) => string; launchOptions?: LaunchOptionsPolicy; catalog?: () => OptionCatalogEntry[];
     dispatchModels?: () => Promise<import('@slopus/happy-wire').DotDispatchModelsPolicy | undefined> } = {}) {
@@ -82,7 +82,7 @@ export async function fixtureRig(options: { timeoutMs?: number; offerRetryMs?: n
                 launches.push({ directory, options: launch }); const number = ++spawnCount;
                 if (spawnBarrier) await spawnBarrier;
                 if (spawnDelay) await new Promise(r => setTimeout(r, spawnDelay));
-                return { type: 'success', sessionId: addSession(`session_${number}`, directory, launch.agent).id };
+                return { type: 'success', sessionId: addSession(number === 1 && options.firstSessionId || `session_${number}`, directory, launch.agent).id };
             };
             return options.managedWorkspaceLaunch ? withManagedWorkspaceLaunch(directory, start, machines) : start();
         },

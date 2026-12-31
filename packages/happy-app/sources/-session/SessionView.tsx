@@ -1,3 +1,5 @@
+import { ChatNoteScope, NoteChips, noteSuggestions } from '@/components/dots/NoteReferences';
+import { insertReference, references } from '@/components/dots/noteReference';
 import type { CodexSpeed } from '@/components/dots/CodexSpeedPicker';
 import { AgentContentView } from '@/components/AgentContentView';
 import { MobileGlassBackdrop } from '@/components/MobileGlass';
@@ -831,6 +833,7 @@ const ChatComposer = React.memo(function ChatComposer(props: ChatComposerProps) 
     ));
     const inputHandleRef = React.useRef<MultiTextInputHandle>(null);
     const [message, setMessage] = React.useState(initialDraft);
+    const noteScope = React.useContext(ChatNoteScope);
 
     const applyDraft = React.useCallback((text: string) => {
         inputHandleRef.current?.setTextAndSelection(text, { start: text.length, end: text.length });
@@ -856,6 +859,12 @@ const ChatComposer = React.memo(function ChatComposer(props: ChatComposerProps) 
         getMessage: () => inputHandleRef.current?.getText() ?? '',
         appendMessage: text => {
             const current = inputHandleRef.current?.getText() ?? '';
+            if (references(text)[0]?.token === text) {
+                const next = insertReference(current, text, inputHandleRef.current?.getSelection?.() ?? undefined);
+                inputHandleRef.current?.setTextAndSelection(next.text, next.selection);
+                inputHandleRef.current?.focus();
+                return;
+            }
             applyDraft(current.trim() ? `${current}\n\n${text}` : text);
         },
         clearMessage: () => {
@@ -877,6 +886,9 @@ const ChatComposer = React.memo(function ChatComposer(props: ChatComposerProps) 
 
     return (
         <>
+            {noteScope && <NoteChips scope={noteScope} text={message} privateAllowed change={(value, at) => {
+                if (inputHandleRef.current?.getText() === message) inputHandleRef.current.setTextAndSelection(value, { start: at, end: at });
+            }} />}
             {dotDraft && <DotDraftNotice draft={dotDraft} />}
             <AgentInput
                 {...rest}
@@ -1409,9 +1421,19 @@ export function SessionViewLoaded({
 
     // Nothing is fetched for a chat that does not exist, so there is nothing to
     // complete against either.
-    const handleAutocompleteSuggestions = React.useCallback((query: string) => (
-        sessionId ? getSuggestions(sessionId, query) : Promise.resolve([])
-    ), [sessionId]);
+    const noteScope = React.useContext(ChatNoteScope);
+    const handleAutocompleteSuggestions = React.useCallback(async (query: string) => {
+        if (!sessionId) return [];
+        if (!noteScope || !query.startsWith('@')) return getSuggestions(sessionId, query);
+        // Hosted Dots don't normally register session ripgrep. An unsupported RPC
+        // would hold note suggestions until the Relay timeout.
+        const filesAvailable = storage.getState().sessions[sessionId]?.metadata?.capabilities?.files.search === true;
+        const [files, notes] = await Promise.all([
+            filesAvailable ? getSuggestions(sessionId, query) : [],
+            noteSuggestions(noteScope, query).catch(() => []),
+        ]);
+        return [...files.slice(0, 3), ...notes, ...files.slice(3)];
+    }, [sessionId, noteScope]);
 
     const connectionStatus = React.useMemo(() => ({
         text: sessionStatus.statusText,

@@ -1,3 +1,4 @@
+import { FormInstruction } from './FormInstruction';
 import * as React from 'react';
 import { CodexSpeedPicker, type CodexSpeed } from './CodexSpeedPicker';
 import { ActivityIndicator, Modal as RNModal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
@@ -282,6 +283,11 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     const managementRequest = typeof manageDot === 'string' ? manageDot : undefined;
     const openedManagement = React.useRef<string | null>(null);
     const snapshot = data.projection?.snapshot;
+    const noteDot = editing ?? snapshot?.dots[0];
+    const noteScope = React.useMemo(() => noteDot && sync.encryption ? {
+        serverUrl: getServerUrl(), sessionId: session.id, workspaceId, encryption: sync.encryption,
+        dotId: noteDot.id, dotSessionId: noteDot.sessionId,
+    } : undefined, [session.id, workspaceId, noteDot?.id, noteDot?.sessionId, sync.encryption]);
     const supportsProjectSelection = snapshot?.projectSelectionEditor === 1;
     const supportsCloneDot = snapshot?.cloneDotEditor === 1;
     const projects = useDotProjectEditor(Boolean(active && data.ready && supportsProjectSelection && (creating || editing)),
@@ -678,16 +684,13 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                         discardChange={id => setDispatchChanges(rows => rows.filter(row => row.machineID !== id))}
                         options={dispatchOptions} disabled={!data.ready || Boolean(formPending)} />}
                     </>}
-                     <Text style={s.muted}>长期职责（仅用于本 Dot 的对话与任务安排）</Text><TextInput accessibilityLabel="Dot 长期职责" value={editing ? editInstruction : instruction}
-                        onChangeText={editing ? setEditInstruction : setInstruction} maxLength={2000} multiline editable={!formPending}
-                        style={[s.input, { minHeight: 110, textAlignVertical: 'top' }]} />
+                     <Text style={s.muted}>长期职责（仅用于本 Dot 的对话与任务安排）</Text>
+                    <FormInstruction duty editing={!!editing} noteScope={noteScope} value={editing ? editInstruction : instruction}
+                        onChangeText={editing ? setEditInstruction : setInstruction} disabled={!!formPending} />
                     {!simple && supportsWorkerInstruction && <>
                         <Text style={s.muted}>执行要求（可选，仅用于当前 Dot 派出的任务）</Text>
-                        <TextInput testID="dots-form-worker-instruction" accessibilityLabel="执行要求"
-                            value={workerInstructionInput}
-                            onChangeText={editing ? setEditWorkerInstruction : setWorkerInstruction}
-                            maxLength={2000} multiline editable={!formPending}
-                            style={[s.input, { minHeight: 96, textAlignVertical: 'top' }]} />
+                        <FormInstruction editing={!!editing} noteScope={noteScope} value={workerInstructionInput}
+                            onChangeText={editing ? setEditWorkerInstruction : setWorkerInstruction} disabled={!!formPending} />
                         <Text style={s.muted}>任务首次派发时附上，不改变权限或执行范围。留空保存即可清空。</Text>
                     </>}
                     {editing && !editVersion && <Text style={s.muted}>此宿主没有提供编辑版本。保存会同时提交名称和职责，请勿在多台设备同时修改。</Text>}

@@ -429,7 +429,7 @@ try {
     await desktop.getByText('所有 Dot 派出的任务都遵循', { exact: true }).waitFor();
     await desktop.getByText('通用执行要求', { exact: true }).click();
     await workerEditor(desktop).waitFor();
-    assert.equal(await desktop.getByTestId('worker-instructions-version').innerText(), '尚未设置（留空即不附）');
+    assert.equal(await workerEditor(desktop).inputValue(), '');
 
     // Open mobile on stale version (-1) before Desktop saves v0
     await go(mobile, '/settings/worker-instructions');
@@ -438,15 +438,15 @@ try {
 
     await workerEditor(desktop).fill(accountV0);
     await click(desktop, '保存通用执行要求');
-    await desktop.getByText('已保存，对所有 Dot 后续派出的新任务生效。', { exact: true }).waitFor();
-    await until(async () => await desktop.getByTestId('worker-instructions-version').innerText() === '当前已保存 · v0', 'v0 badge');
+    await desktop.getByText('已保存', { exact: true }).waitFor();
+    await desktop.getByTestId('dot-instruction-document').getByText(/· v0$/).waitFor();
     const desktopSettingsPng = join(artifacts, 'desktop-settings-worker-instructions.png');
     await desktop.screenshot({ path: desktopSettingsPng, fullPage: true });
     report.screenshots.desktopSettings = desktopSettingsPng;
 
     // Trigger 409 conflict on mobile and check draft preservation
     await click(mobile, '保存通用执行要求');
-    await mobile.getByText('通用执行要求已在别处修改，你的草稿已保留。', { exact: true }).waitFor();
+    await mobile.getByText('通用执行要求已在别处修改，草稿已保留。请核对已保存版本。', { exact: true }).waitFor();
     assert.equal(await workerEditor(mobile).inputValue(), staleDraft);
     assert.ok(report.expectedHttp.some(entry => entry.status === 409 && entry.keys?.includes('dots:worker-instructions')));
     await mobile.reload({ waitUntil: 'domcontentloaded' });
@@ -485,8 +485,12 @@ try {
     await click(desktop, '管理 ' + dot.name);
     await desktop.getByText('长期职责（仅用于本 Dot 的对话与任务安排）', { exact: true }).waitFor();
     await desktop.getByText('执行要求（可选，仅用于当前 Dot 派出的任务）', { exact: true }).waitFor();
-    assert.equal(await desktop.getByRole('textbox', { name: 'Dot 长期职责', exact: true }).inputValue(), dotDuty);
+    await click(desktop, '编辑Dot 长期职责');
+    assert.equal(await desktop.getByTestId('dots-form-duty').inputValue(), dotDuty);
+    await click(desktop, '取消');
+    await click(desktop, '编辑执行要求');
     assert.equal(await desktop.getByTestId('dots-form-worker-instruction').inputValue(), '');
+    await click(desktop, '取消');
     await click(desktop, '关闭编辑表单');
 
     // 3. Open Dot session, start active held turn so MCP dispatch has live owner + accepted user turn
@@ -515,7 +519,7 @@ try {
     await click(desktop, '编辑执行要求');
     await desktop.getByTestId('dot-about-worker-instruction-editor').fill(dotV1);
     await click(desktop, '保存执行要求');
-    await desktop.getByTestId('dot-instruction-document').waitFor({state: 'hidden'});
+    await click(desktop, '关闭全文');
     await readInstruction('执行要求', dotV1);
     const desktopDotAboutPng = join(artifacts, 'desktop-dot-about.png');
     await desktop.screenshot({ path: desktopDotAboutPng, fullPage: true });
@@ -568,14 +572,14 @@ try {
     await workerEditor(settingsPage2).waitFor();
     await workerEditor(settingsPage2).fill(accountV1);
     await click(settingsPage2, '保存通用执行要求');
-    await until(async () => await settingsPage2.getByTestId('worker-instructions-version').innerText() === '当前已保存 · v1', 'v1 badge');
+    await settingsPage2.getByTestId('dot-instruction-document').getByText(/· v1$/).waitFor();
     await settingsPage2.context().close();
 
     await click(desktop, '查看执行要求');
     await click(desktop, '编辑执行要求');
     await desktop.getByTestId('dot-about-worker-instruction-editor').fill(dotV2);
     await click(desktop, '保存执行要求');
-    await desktop.getByTestId('dot-instruction-document').waitFor({state: 'hidden'});
+    await click(desktop, '关闭全文');
     await readInstruction('执行要求', dotV2);
 
     const replay1Res = await callHostedHappyTool(root, dot.id, connectionID, 'happy_send', {
@@ -637,14 +641,14 @@ try {
     await workerEditor(settingsPage3).waitFor();
     await workerEditor(settingsPage3).fill('');
     await click(settingsPage3, '保存通用执行要求');
-    await until(async () => await settingsPage3.getByTestId('worker-instructions-version').innerText() === '当前已清空（v2）', 'v2 cleared badge');
+    await settingsPage3.getByTestId('dot-instruction-document').getByText(/· v2$/).waitFor();
     await settingsPage3.context().close();
 
     await click(desktop, '查看执行要求');
     await click(desktop, '编辑执行要求');
     await desktop.getByTestId('dot-about-worker-instruction-editor').fill('');
     await click(desktop, '保存执行要求');
-    await desktop.getByTestId('dot-instruction-document').waitFor({state: 'hidden'});
+    await click(desktop, '关闭全文');
     await readInstruction('执行要求', '暂无内容');
 
     const send3Res = await callHostedHappyTool(root, dot.id, connectionID, 'happy_send', {

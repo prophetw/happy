@@ -1,7 +1,7 @@
 import { z } from 'zod';
 
 export const DOT_GLOBAL_INSTRUCTIONS_KEY = 'dots:global-instructions';
-export const DOT_GLOBAL_INSTRUCTIONS_MAX_LENGTH = 2000;
+export const DOT_GLOBAL_INSTRUCTIONS_MAX_LENGTH = 12000;
 export const DOT_WORKER_INSTRUCTIONS_KEY = 'dots:worker-instructions';
 export const DOT_WORKER_INSTRUCTIONS_MAX_LENGTH = 2000;
 

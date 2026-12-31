@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { DotPlanPanel } from './DotPlanPanel';
 import type { DotTodoScope } from '@/sync/dotTodos';
 
+vi.mock('@/sync/dotGlobalInstructions', () => ({}));
 vi.mock('expo-clipboard', () => ({ setStringAsync: vi.fn() }));
 const rpc = vi.hoisted(() => vi.fn());
 vi.mock('react-native-mmkv', () => ({ MMKV: class extends Map {
