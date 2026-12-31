@@ -102,6 +102,7 @@ vi.mock('./DotDispatchDefaultsFields', () => ({
 }));
 
 import { DotMachinesAndDispatchPanel, type DotMachinesDispatchEditor } from './DotMachinesAndDispatchPanel';
+import { DotModelPolicy } from './DotModelPolicy';
 import { DotComposerDispatchBar } from './DotComposerDispatchBar';
 
 const allText = (root: any) => root.findAllByType('Text' as any)
@@ -195,6 +196,37 @@ function sampleConfig(overrides?: Partial<DotDispatchConfig>): DotDispatchConfig
         ...overrides,
     };
 }
+
+describe('DotModelPolicy', () => {
+    it('checks only active fixed preferences against a known catalog, including locked machines', async () => {
+        const config = sampleConfig({ automaticDispatch: true });
+        const machine = config.machines[0];
+        machine.fixedDispatch = { agent: 'codex', model: 'retired', effort: 'xhigh' };
+        const save = vi.fn();
+        const editor: DotMachinesDispatchEditor = {
+            scope: {}, workspaceSessionId: 'ws', blocked: false, editVersion: config.editVersion,
+            loadConfig: vi.fn(), save, resultFor: () => undefined, checkReceipt: vi.fn(),
+        };
+        let renderer: any;
+        const render = async () => {
+            const element = React.createElement(DotModelPolicy, { config, editor, onRefresh: vi.fn(), errorText: String });
+            await act(async () => { if (renderer) renderer.update(element); else renderer = create(element); });
+            return allText(renderer.root);
+        };
+        expect(await render()).not.toMatch(/失效|retired|xhigh/);
+        config.automaticDispatch = false;
+        expect(await render()).toContain('固定模型已失效');
+        machine.fixedDispatch.model = 'gpt-5';
+        expect(await render()).toContain('固定推理强度已失效');
+        machine.fixedDispatch.effort = 'low';
+        expect(await render()).not.toContain('失效');
+        machine.catalog!.fixedAgent = true;
+        expect(await render()).toContain('与机器锁定配置冲突');
+        machine.online = false;
+        expect(await render()).not.toMatch(/失效|锁定配置冲突/);
+        expect(save).not.toHaveBeenCalled();
+    });
+});
 
 describe('DotMachinesAndDispatchPanel', () => {
     beforeEach(() => {

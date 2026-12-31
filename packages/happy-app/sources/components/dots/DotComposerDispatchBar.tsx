@@ -156,9 +156,9 @@ export function DotComposerDispatchBar({
     const blocker = draftMachine && !draftCatalog ? '能力目录待刷新，请检查机器连接。'
         : draftMachine && !draftAgents.length ? '此 Dot 没有可用执行器，请在「执行机器与权限」检查授权。'
         : draft.agent && !draftAgents.some(row => row.agent === draft.agent) ? '执行器不可用，请检查安装与 Dot 授权。'
-        : draft.model && !draftModels.includes(draft.model) ? '模型不可用，请在「设置 → Agents」核对。'
+        : draft.model && !draftModels.includes(draft.model) ? '模型不可用，请重新选择本次派活选项。'
         : (draft.speed ?? inherited?.speed) === 'fast' && !canFast ? '当前模型或执行端未确认支持 Fast，请选择标准速度。'
-        : draft.effort && !draftReasoning.values.includes(draft.effort) ? '所选模型不支持该推理强度，请在「设置 → Agents」核对。'
+        : draft.effort && !draftReasoning.values.includes(draft.effort) ? '所选模型不支持该推理强度，请重新选择本次派活选项。'
         : draftPermission && !allowedDraftPermissions.has(draftPermission) ? '权限模式未授权，请在「执行机器与权限」核对或恢复继承。'
         : !draftPermission && savedDefaultPermissionInvalid ? '已保存的默认权限当前不可用或已撤销，请在「执行机器与权限」更新，或本轮显式选择可用权限（不会静默改用其他权限）。' : null;
 

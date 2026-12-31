@@ -44,7 +44,8 @@ const noopLoadDispatchOptions: ReadDotDispatchOptions = () => Promise.resolve({
     requestId: '00000000-0000-4000-8000-000000000000', dotId: '00000000-0000-4000-8000-000000000000', targets: [],
 });
 
-function dispatchSaveError(code: string | null | undefined) {
+function dispatchSaveError(code: string | null | undefined, fixed = false) {
+    const modelAction = fixed ? '请在「本 Dot → 自动选择模型」重新选择。' : '请在「设置 → Agents」核对。';
     switch (code) {
         case 'dot_edit_version_conflict':
             return '此 Dot 配置已在其他位置更新。草稿已保留，请核对当前设置后再试。';
@@ -55,12 +56,12 @@ function dispatchSaveError(code: string | null | undefined) {
         case 'hosted_task_agent_unavailable':
             return '所选执行器在目标机器上不可用或已被锁定。请在「执行机器与权限」核对。';
         case 'hosted_task_dispatch_model_unavailable':
-            return '所选模型在目标机器上不可用。请在「设置 → Agents」核对。';
+            return '所选模型在目标机器上不可用。' + modelAction;
         case 'dot_model_speed_unsupported':
         case 'SPEED_UNSUPPORTED':
         case 'hosted_task_dispatch_speed_unavailable': return '当前模型或执行端不支持所选速度，请核对目录或选择标准。';
         case 'hosted_task_dispatch_effort_unavailable':
-            return '所选推理强度在目标机器上不可用。请在「设置 → Agents」核对。';
+            return '所选推理强度在目标机器上不可用。' + modelAction;
         case 'hosted_task_dispatch_permission_unavailable':
             return '所选默认权限当前不在该机器与执行器的生效授权范围内（可能不支持或已撤销）。请重新选择或恢复跟随 Worker。';
         case 'assistant_dots_dispatch_target_required':
@@ -460,15 +461,6 @@ export function DotAboutPanel({ simple = false, machinesOpen, setMachinesOpen, c
     const current = workerDraft || reading === 'worker' ? entries.worker : null;
 
     return <View testID="dot-about-panel" style={{ gap: 12, paddingBottom: 16 }}>
-        {[{ machineID: '本 Dot', defaults: dot.dispatchDefaults }, ...machineDefaults ?? []].map(({ machineID, defaults }) =>
-            defaults && (defaults.model || defaults.effort) ? <View key={machineID}>
-                <Text style={muted}>旧模型与强度（未启用）· {machineLabel(machineID)} · {[defaults.agent, defaults.model, defaults.effort].filter(Boolean).join(' / ')}</Text>
-                {machinesDispatchEditor?.onOpenDispatchModelsSettings
-                    ? editButton('在 Agents 核对', () => machinesDispatchEditor.onOpenDispatchModelsSettings?.({
-                        ...defaults, machineID: machineID === '本 Dot' ? undefined : machineID,
-                    }))
-                    : <Text style={muted}>如需沿用，请在「设置 → Agents」选择。</Text>}
-            </View> : null)}
         <View style={[row, { paddingVertical: 4, gap: 12 }]}>
             <DotAvatar name={dot.name} />
             <Text accessibilityRole="header" style={{ flex: 1, color: colors.text, fontSize: 21, lineHeight: 28, fontWeight: '600' }}>{dot.name}</Text>
@@ -490,7 +482,7 @@ export function DotAboutPanel({ simple = false, machinesOpen, setMachinesOpen, c
             </View>
         </View>
         {unified && config?.automaticDispatch !== undefined && <DotModelPolicy
-            config={config} editor={machinesDispatchEditor} onRefresh={onMachinesSaved} errorText={dispatchSaveError}
+            config={config} editor={machinesDispatchEditor} onRefresh={onMachinesSaved} errorText={code => dispatchSaveError(code, true)}
             onDuty={startDuty} onGlobal={global && globalInstructions.value ? () => setReading('global') : undefined} />}
         {!simple && global && <>
             <Text accessibilityRole="header" style={subheading}>通用设置 · 所有 Dot 生效</Text>

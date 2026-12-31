@@ -3,7 +3,7 @@ import { Pressable, Switch, Text, View } from 'react-native';
 import { useUnistyles } from 'react-native-unistyles';
 import { randomUUID } from 'expo-crypto';
 import { getHarnessName } from '@/utils/harnessCatalog';
-import { dispatchModelEfforts, dispatchModelLabel, type DotDispatchValue } from '@/sync/testloopDots';
+import { dispatchModelEfforts, dispatchModelLabel, resolveDispatchCatalogModel, type DotDispatchValue } from '@/sync/testloopDots';
 import type { DotDispatchConfig } from '@/sync/dotsWorkspaceRead';
 import type { DotMachinesDispatchEditor, UnifiedMachinesDispatchPayload } from './DotMachinesAndDispatchPanel';
 import { DotChoicePicker } from './DotDispatchDefaultsFields';
@@ -43,7 +43,7 @@ export function DotModelPolicy({ config, editor, onDuty, onGlobal, onRefresh, er
         ?? machines.find(m => m.online && !m.taskBlocker) ?? machines[0];
     const catalog = machine?.online && !machine.taskBlocker ? machine.catalog : undefined;
     const agents = catalog?.agents ?? [];
-    const value = machine?.fixedDispatch;
+    const value = automatic ? undefined : machine?.fixedDispatch;
     const agent = agents.find(a => a.agent === (value?.agent ?? catalog?.defaultAgent));
     const reasoning = dispatchModelEfforts(catalog, agent, value?.model);
     const choices = agents.flatMap(a => {
@@ -52,6 +52,15 @@ export function DotModelPolicy({ config, editor, onDuty, onGlobal, onRefresh, er
             .map(model => ({ agent: a.agent, model, label: dispatchModelLabel(a, model) }));
     });
     const models = choices.filter(m => m.agent === agent?.agent);
+    const resolved = resolveDispatchCatalogModel(agent, value?.model);
+    const modelKey = resolved.status === 'matched' ? resolved.model : value?.model;
+    const locked = catalog?.fixedAgent ? agents.find(a => a.agent === catalog.defaultAgent) : undefined;
+    const invalidFixed = !catalog || !value ? null
+        : locked ? (value.agent !== locked.agent || (value.model && value.model !== locked.defaultModel)
+            || (value.effort && value.effort !== locked.defaultEffort) ? '选择与机器锁定配置冲突' : null)
+        : !agent ? '执行器已失效'
+        : modelKey && !models.some(m => m.model === modelKey) ? '模型已失效'
+        : value.effort && reasoning.known && !reasoning.values.includes(value.effort) ? '推理强度已失效' : null;
     const save = async (dispatchModelPolicy: UnifiedMachinesDispatchPayload['dispatchModelPolicy']) => {
         if (busy) return;
         const id = randomUUID();
@@ -105,18 +114,21 @@ export function DotModelPolicy({ config, editor, onDuty, onGlobal, onRefresh, er
                 {onGlobal && link('查看全局偏好', onGlobal)}
             </View>
         </View> : <View testID="dot-fixed-model-options" style={{ gap: 8 }}>
-            {catalog?.fixedAgent ? <Text style={muted}>机器已锁定执行器与模型 · {catalog.defaultAgent} / {agent?.defaultModel}</Text> : <>
+            {invalidFixed && <Text accessibilityRole="alert" style={{ color: colors.textDestructive }}>
+                本 Dot 的固定{invalidFixed}，请{!catalog?.fixedAgent && '在下方重新选择或'}恢复跟随 Agents。
+            </Text>}
+            {catalog?.fixedAgent ? <Text style={muted}>机器已锁定执行器与模型 · {catalog.defaultAgent} / {locked?.defaultModel}</Text> : <>
                 {field('默认执行器', value?.agent, '跟随机器默认', agents.map(a => ({ key: a.agent, label: getHarnessName(a.agent) })),
                     key => fix(key ? { agent: key } : null))}
-                {field('默认模型', value?.model, '跟随 Agents', models.map(m => ({ key: m.model, label: m.label })),
+                {field('默认模型', modelKey, '跟随 Agents', models.map(m => ({ key: m.model, label: m.label })),
                     key => agent && fix({ agent: agent.agent, model: key || undefined,
                         effort: dispatchModelEfforts(catalog, agent, key || undefined).values.includes(value?.effort ?? '') ? value?.effort : undefined }), !agent)}
                 {field('推理强度', value?.effort, '跟随 Agents', reasoning.values.map(key => ({ key, label: key })),
                     key => agent && fix({ agent: agent.agent, model: value?.model, effort: key || undefined }), !agent)}
                 {!!agent && !value?.model && !defaultAvailable && <Text style={{ color: colors.textDestructive }}>没有可确认的默认模型，请选择可用模型。</Text>}
                 {!!catalog && !agent && !value?.agent && <Text style={{ color: colors.textDestructive }}>默认执行器不可用，请选择已授权的执行器。</Text>}
-                {!!value && link('恢复跟随 Agents', () => fix(null))}
             </>}
+            {!!value && link('恢复跟随 Agents', () => fix(null))}
         </View>}
         {(!catalog || !choices.length) && <Text style={muted}>{!catalog ? '尚未读取到可用机器目录，请核对在线状态与权限。' : '没有可点名的模型，请检查授权和可见性。'}</Text>}
         {!!pending && <Text accessibilityLiveRegion="polite" style={muted}>正在保存…</Text>}

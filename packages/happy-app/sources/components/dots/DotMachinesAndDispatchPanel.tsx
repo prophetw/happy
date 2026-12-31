@@ -54,7 +54,7 @@ export type DotMachinesDispatchEditor = {
     onSavedConfig?: (config: DotDispatchConfig) => void;
     onOpenConnections?: () => void;
     onOpenAutomationSettings?: () => void;
-    onOpenDispatchModelsSettings?: (legacy?: { agent: string; model?: string; effort?: string; machineID?: string }) => void;
+    onOpenDispatchModelsSettings?: () => void;
 };
 
 type DraftState = {

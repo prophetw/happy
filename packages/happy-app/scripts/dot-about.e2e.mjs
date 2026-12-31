@@ -20,7 +20,7 @@ const { json, save, startHappyTaskFixture, until, openFixtureBrowser, fixtureCon
 const { taskModel } = await import(join(testloop, 'test/fixtures/hosted-task-model.mjs'));
 const { dotsWorkspaceCommandRPC, initializeDotsWorkspace } = await import(join(testloopDist, 'assistant-dots.js'));
 const { configureDotRuntimeDefaults, dotRuntimeStatus, stopHostedDots } = await import(join(testloopDist, 'assistant-dot-runtime.js'));
-const { readAssistantStore } = await import(join(testloopDist, 'assistant-store.js'));
+const { readAssistantStore, mutateAssistantStore } = await import(join(testloopDist, 'assistant-store.js'));
 const { startAssistantDaemon, stopAssistantDaemon } = await import(join(testloopDist, 'assistant-daemon.js'));
 const lifecycle = join(cli, 'dist/codex/hostedDotLifecycle.cjs');
 const report = { status: 'running', testloopDist, checks: [], errors: [], expectedHttp: [] };
@@ -34,7 +34,7 @@ try {
     // Only the Web bundle may come from a live entry. Auth and data stay isolated.
     const live = process.env.HAPPY_ABOUT_WEB;
     if (live) {
-        assert.ok(['http://localhost:8989', 'https://desktop-8ut4p0p.taild92624.ts.net/happy'].includes(live));
+        assert.ok(['http://localhost:8989', 'https://szsp.suitbim.com.cn:7100/happy', 'https://desktop-8ut4p0p.taild92624.ts.net/happy'].includes(live));
         fixture.webUrl = live;
     }
     report.web = fixture.webUrl;
@@ -89,6 +89,14 @@ try {
             settings: { agent: 'codex', model: model.model, effort: 'low' } },
     });
     assert.equal(created.data?.status, 'applied');
+    const policy = process.argv.includes('--model-policy');
+    const legacy = { agent: 'codex', effort: 'xhigh' };
+    if (policy) mutateAssistantStore(root, state => {
+        const [item] = state.dots.items;
+        item.dispatchDefaults = legacy;
+        item.dispatchByMachine = [{ machineID: 'demo', defaults: { agent: 'codex', model: 'retired' } }];
+        item.dispatchModelPolicy = { automatic: true, fixed: [] };
+    });
     await startAssistantDaemon(root, 0.3);
     const [dot] = state().dots.items;
     await until(() => {
@@ -141,6 +149,30 @@ try {
             await id('dot-about-panel').waitFor();
         };
         await open();
+        if (policy) {
+            const verify = async automatic => {
+                await id(automatic ? 'dot-auto-model-options' : 'dot-fixed-model-options').waitFor();
+                assert.doesNotMatch(await id('dot-about-panel').innerText(), /旧模型与强度|在 Agents 核对|如需沿用|xhigh|retired/);
+                const [saved] = state().dots.items;
+                assert.equal(saved.dispatchModelPolicy.automatic, automatic);
+                assert.deepEqual(saved.dispatchModelPolicy.fixed, []);
+                assert.deepEqual(saved.dispatchDefaults, legacy);
+                assert.equal(saved.dispatchByMachine[0].defaults.model, 'retired');
+                assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+            };
+            await verify(true);
+            for (const automatic of [false, true]) {
+                await id('dot-auto-model').click();
+                await verify(automatic);
+                await open();
+                await verify(automatic);
+            }
+            await id('dot-about-panel').screenshot({ path: join(artifacts, width + '-policy.png') });
+            check(width + ' 自动和手动保存重进，旧共用和机器偏好保留且未启用');
+            await context.close();
+            contexts.pop();
+            continue;
+        }
         assert.equal(await button('执行机器与模型').count(), 0);
         assert.equal(await id('dot-about-worker-section').count(), 0);
         await page.goto(fixture.webUrl + '/settings/menu', {waitUntil:'domcontentloaded'});

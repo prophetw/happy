@@ -16,6 +16,7 @@ export const dispatchRefusals: Record<string, string> = {
     hosted_task_fixed_agent_conflict: '所选执行器或模型与机器的固定配置冲突',
     hosted_task_dot_default_unavailable: '该机器上保存的派活默认值不可用',
     hosted_task_agent_unavailable: '该机器当前无法使用所选执行器',
+    hosted_task_dispatch_effort_unavailable: '所选模型不支持这个推理强度',
     hosted_task_dispatch_model_unavailable: '所选执行器无法使用这个模型',
     hosted_task_permission_mode_unavailable: '执行器不支持当前授权的权限模式',
     mandate_permission_escalation: '请求的权限超出持续授权范围',
@@ -24,6 +25,11 @@ export const dispatchRefusals: Record<string, string> = {
 
 export function dispatchGuidance(code: string) {
     switch (code) {
+        case 'hosted_task_dot_default_unavailable':
+            return '请在「本 Dot → 自动选择模型」核对固定偏好，或在「本 Dot → 执行机器与权限」核对授权。';
+        case 'hosted_task_dispatch_model_unavailable':
+        case 'hosted_task_dispatch_effort_unavailable':
+            return '请核对本次点名的模型和强度。若沿用账号偏好，请在「设置 → Agents」核对。';
         case 'mandate_session_operation_unknown':
         case 'mandate_operation_unknown':
             return '请让 Dot 在原连接核对上一次请求的回执和任务进度。确认前不要重复发送或另开会话。';
