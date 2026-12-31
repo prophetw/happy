@@ -74,7 +74,7 @@ export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onSource
     const { theme } = useUnistyles();
     const { colors } = theme, ink = dotPanelColors(theme);
     const [list, setList] = React.useState<PlanList>();
-    const [filter, setFilter] = React.useState<NoteScope | 'all'>('all');
+    const [filter, setFilter] = React.useState<NoteScope | 'all'>('dot');
     const [createScope, setCreateScope] = React.useState<NoteScope>('dot');
     const [confirmMove, setConfirmMove] = React.useState(false);
     const [query, setQuery] = React.useState('');
@@ -137,10 +137,13 @@ export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onSource
 
     React.useEffect(() => {
         const timer = setTimeout(() => {
+            if (activeQuery === query.trim()) return;
+            generation.current++;
+            setList(undefined);
             setActiveQuery(query.trim());
         }, 250);
         return () => clearTimeout(timer);
-    }, [query]);
+    }, [query, activeQuery]);
 
     React.useEffect(() => {
         if (!visible || showing) return;
@@ -391,8 +394,8 @@ export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onSource
     const row = { flexDirection: 'row' as const, alignItems: 'center' as const, gap: 8 };
     const muted = { color: ink.secondary, fontSize: 13, lineHeight: 20 };
     const title = { color: colors.text, fontSize: 20, lineHeight: 28, fontWeight: '600' as const };
-    const button = (label: string, onPress: () => void, name = label, primary = false, compact = false) =>
-        <Pressable accessibilityRole="button" accessibilityLabel={name} disabled={busy || savingRef.current} onPress={onPress}
+    const button = (label: string, onPress: () => void, name = label, primary = false, compact = false, scopeButton = false) =>
+        <Pressable accessibilityRole="button" accessibilityState={scopeButton ? { selected: primary } : undefined} accessibilityLabel={name} disabled={busy || savingRef.current} onPress={onPress}
             style={{
                 minHeight: compact ? 32 : 40,
                 justifyContent: 'center',
@@ -421,9 +424,9 @@ export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onSource
             {button(filter === 'global' ? '＋ 记全局' : '＋ 记一条', startCreate, filter === 'global' ? '新建全局随记' : '新建随记', true, true)}
         </View>
         <View style={row}>
-            {button('全部', () => selectFilter('all'), '全部随记', filter === 'all', true)}
-            {button('本 Dot', () => selectFilter('dot'), '本 Dot 随记', filter === 'dot', true)}
-            {button('全局', () => selectFilter('global'), '全局随记', filter === 'global', true)}
+            {button('本 Dot', () => selectFilter('dot'), '本 Dot 随记', filter === 'dot', true, true)}
+            {button('全局', () => selectFilter('global'), '全局随记', filter === 'global', true, true)}
+            {button('全部', () => selectFilter('all'), '全部随记', filter === 'all', true, true)}
         </View>
         <View style={[row, { gap: 6 }]}>
             <TextInput
@@ -448,7 +451,7 @@ export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onSource
                     fontSize: 14,
                 }}
             />
-            {query.length > 0 && button('清除', () => { setQuery(''); setActiveQuery(''); }, '清除随记搜索', false, true)}
+            {query.length > 0 && button('清除', () => { setQuery(''); }, '清除随记搜索', false, true)}
         </View>
         {(!!counts.length || !!tag) && <View style={[row, { flexWrap: 'wrap', gap: 6 }]}>
             {!!tag && <TagChip name={tag} suffix={' · ' + selectedCount + ' ×'} label="清除标签筛选"
@@ -464,6 +467,7 @@ export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onSource
             <Text style={muted}>
                 {activeQuery || tag
                     ? '没有匹配的随记。'
+                    : filter === 'dot' ? '本 Dot 暂无随记。' : filter === 'global' ? '暂无全局随记。'
                     : '这里可以自由记想法、草稿和链接，无需填标题或分类。也可以在对话消息下点击「存随记」或让 Dot 帮忙记下。'}
             </Text>
         )}

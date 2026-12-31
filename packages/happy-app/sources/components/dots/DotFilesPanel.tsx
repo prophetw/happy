@@ -488,7 +488,7 @@ function Browser({ scope, workspaces, onClose, visible, refreshKey = 0, onAttach
             renderItem={({ item }) => <View style={{ width: `${100 / columns}%`, padding: 4, paddingBottom: 8 }}>{renderRow(item)}</View>}
             ListFooterComponent={loading ? <ActivityIndicator /> : hasMore ? button('加载更多文件', () => void more())
                 : !rows.length && !data?.partial ? <Text style={[muted, { textAlign: 'center', padding: 20 }]}>
-                    {activeQuery || type !== '全部' ? '没有匹配的文件。' : '还没有文件。'}</Text> : null} />
+                    {activeQuery || type !== '全部' ? '没有匹配的文件。' : local ? '本 Dot 暂无文件。' : '还没有文件。'}</Text> : null} />
         {preview?.kind === 'image' ? <AttachmentImagePreview name={preview.name} uri={preview.uri} onClose={closePreview} />
             : preview && <Modal transparent visible animationType="fade" onRequestClose={closePreview}>
             <SafeAreaProvider>

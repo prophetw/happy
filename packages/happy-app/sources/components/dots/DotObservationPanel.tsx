@@ -235,6 +235,7 @@ export function DotObservationPanel({ sessionId, workspaceId, dotId, dotSessionI
     const action = (currentFailure?.query ?? shown?.query)?.action;
     const detail = action === 'turn' || action === 'memory' || action === 'work';
     const compactList = compactMemory && mode === 'memory';
+    const emptyMemory = memoryScope === 'dot' ? '本 Dot 暂无记忆。' : '暂无全局记忆。';
     const memoryAccess = facts?.memory?.access;
     const canReadMemory = memoryAccess?.includes('read');
     const memoryItems = result?.action === 'memories' ? result.page.items : [];
@@ -290,7 +291,7 @@ export function DotObservationPanel({ sessionId, workspaceId, dotId, dotSessionI
                     {compactList && <Ionicons accessible={false} name={value === 'dot' ? 'person-outline' : 'people-outline'}
                         size={15} color={selected ? colors.text : panelColors.secondary} />}
                     <Text style={[body, compactList && { color: selected ? colors.text : panelColors.secondary, fontWeight: selected ? '600' : '400' }]}>
-                        {compactList ? (value === 'dot' ? '当前 Dot' : '用户共享') : (value === 'dot' ? 'Dot级 · 私有' : '用户级 · 所有Dot共享')}
+                        {compactList ? (value === 'dot' ? '本 Dot' : '全局共享') : (value === 'dot' ? 'Dot级 · 私有' : '用户级 · 所有Dot共享')}
                     </Text>
                 </Pressable>;
             })}
@@ -337,7 +338,7 @@ export function DotObservationPanel({ sessionId, workspaceId, dotId, dotSessionI
                     <Text accessibilityRole="header" style={[body, { fontWeight: '600' }]}>已确认</Text>
                 </View>}
                 {!highlights.length && <Text style={muted}>{facts?.memory?.total
-                    ? '本页暂无已确认的偏好或职责，可查看全部记忆。' : '此范围暂无记忆。'}</Text>}
+                    ? '本页暂无已确认的偏好或职责，可查看全部记忆。' : emptyMemory}</Text>}
             </>}
             {(!compactList || catalogStart) && <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
                 <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, flex: 1 }}>
@@ -491,7 +492,7 @@ export function DotObservationPanel({ sessionId, workspaceId, dotId, dotSessionI
         </>}
         {result && 'page' in result && (!compactList || result.action !== 'memories' || catalogStart && canReadMemory) && <>
             {result.page.total === 0 ? (
-                <Text style={[muted, { textAlign: 'center', paddingVertical: 18 }]}>{compactActivity && result.action === 'activity' ? '当前 Dot 暂无活动记录。' : '当前没有此类记录。'}</Text>
+                <Text style={[muted, { textAlign: 'center', paddingVertical: 18 }]}>{compactActivity && result.action === 'activity' ? '当前 Dot 暂无活动记录。' : result.action === 'memories' && canReadMemory && !facts?.memory?.total ? emptyMemory : '当前没有此类记录。'}</Text>
             ) : (
                 (result.page.total > result.page.items.length || result.page.offset > 0) && <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingTop: 8 }}>
                     <Text style={muted}>共 {result.page.total} 条（第 {result.page.offset + 1}–{result.page.offset + result.page.items.length} 条）</Text>

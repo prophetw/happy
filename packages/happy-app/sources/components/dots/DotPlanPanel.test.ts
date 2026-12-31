@@ -49,6 +49,19 @@ afterEach(() => {
     vi.unstubAllGlobals();
 });
 
+it('reads only this Dot on entry and keeps the chosen scope on refresh', async () => {
+    const lastList = () => rpc.mock.calls.map(call => call[2]).filter(value => value.operation === 'list').at(-1);
+    expect(lastList()).not.toHaveProperty('scope');
+    expect(button('本 Dot 随记').props.accessibilityState.selected).toBe(true);
+    await press('全局随记');
+    await press('刷新随记');
+    expect(lastList().scope).toBe('global');
+    await press('全部随记');
+    expect(lastList().scope).toBe('all');
+    await press('本 Dot 随记');
+    expect(lastList()).not.toHaveProperty('scope');
+});
+
 it('moves the original and unsaved edit together, replays a lost response, then moves back', async () => {
     await press('查看随记：记录');
     const copy = vi.mocked((await import('expo-clipboard')).setStringAsync);

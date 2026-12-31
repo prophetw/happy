@@ -78,7 +78,7 @@ const workNeedingAttention = new Set(['blocked', 'paused', 'awaiting_user', 'awa
 const workInProgress = new Set(['preparing', 'creating', 'running', 'executing', 'reviewing', 'repairing', 'canceling']);
 type MemoryDraft = { binding: object; action: 'remember' | 'forget'; scope: 'dot' | 'user'; key: string; text: string;
     kind: 'fact' | 'preference' | 'commitment'; json: boolean; expiresAt: string | null; existing: boolean; revision: number; clip?: boolean; savedText?: string };
-type MemoryTarget = DotMemoryTarget & { nonce: number };
+type MemoryTarget = DotMemoryTarget & { nonce: number; binding: object };
 const memoryDraftKey = (draft: Pick<MemoryDraft, 'scope' | 'key'>) => JSON.stringify([draft.scope, draft.key.trim().normalize('NFC')]);
 
 function taskWorkspaceSummary(execution?: {
@@ -220,9 +220,10 @@ export function DotSessionContent({ session, metadata, active, children, search,
     const [memoryBusy, setMemoryBusy] = React.useState(false), [memoryUnknown, setMemoryUnknown] = React.useState(false);
     const [memoryError, setMemoryError] = React.useState<string | null>(null), [memoryRefresh, setMemoryRefresh] = React.useState(0);
     const [memoryOpen, setMemoryOpen] = React.useState(false);
-    const [memoryTarget, setMemoryTarget] = React.useState<MemoryTarget | null>(null);
+    const [hintTarget, setMemoryTarget] = React.useState<MemoryTarget | null>(null);
     const memoryBinding = React.useMemo(() => ({}), [session.id, metadata.workspaceId, metadata.workspaceSessionId, metadata.dotId,
         credentials?.token, credentials?.secret, server, isAuthenticated, retired]);
+    const memoryTarget = hintTarget?.binding === memoryBinding ? hintTarget : null;
     const memoryCurrent = React.useRef({ binding: memoryBinding, active });
     memoryCurrent.current = { binding: memoryBinding, active };
     const memoryAttempt = React.useRef<{ binding: object; request: DotMemoryEditRequest; running: boolean; uncertain: boolean } | null>(null);
@@ -344,11 +345,11 @@ export function DotSessionContent({ session, metadata, active, children, search,
     const memoryNonce = React.useRef(0);
     // Hint targets open the observation panel without touching the chat draft.
     const openMemory = React.useCallback((target: DotMemoryTarget) => {
-        setMemoryTarget({ keyDigest: target.keyDigest, scope: target.scope, nonce: ++memoryNonce.current });
+        setMemoryTarget({ binding: memoryBinding, keyDigest: target.keyDigest, scope: target.scope, nonce: ++memoryNonce.current });
         setMemoryOpen(false); setDiagnosticMode(null); setTaskId(null); setShowTools(false);
         returnToDot?.();
         if (wideRef.current) { setSideTab('memory'); setExpanded(true); } else setTab('memory');
-    }, [returnToDot]);
+    }, [returnToDot, memoryBinding]);
     const renderDotMemoryTool = React.useCallback<ToolCallRenderer>(({ tool }) => {
         const hint = dotMemoryHint(tool);
         return hint ? <DotMemoryToolHint hint={hint} onOpen={openMemory} /> : undefined;
@@ -679,6 +680,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
     };
     const sideTabs: SideTab[] = ['work', 'note', 'files', 'memory', 'about'];
     const selectTab = (item: Tab) => {
+        if (item === 'memory' && panelTab !== 'memory') setMemoryTarget(null);
         if (visit && item === 'work') return backToWork();
         if (item !== 'chat') setVisit(undefined);
         setShowMachines(false);
@@ -687,7 +689,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
         setShowTools(false);
     };
     const observationPanel = (mode: 'memory' | 'activity' | 'basis') => <>
-        <DotObservationPanel key={`${metadata.dotId}:${mode}:${mode === 'memory' ? memoryTarget?.nonce ?? 0 : 0}`} sessionId={metadata.workspaceSessionId}
+        <DotObservationPanel key={JSON.stringify([metadata.workspaceSessionId, metadata.dotId, session.id, mode, mode === 'memory' ? memoryTarget?.nonce : null])} sessionId={metadata.workspaceSessionId}
             workspaceId={metadata.workspaceId} dotId={metadata.dotId} dotSessionId={session.id}
             active={active && own && (mode === 'basis' || mode === 'activity' && !compactPanel || (wide ? expanded : tab !== 'chat'))}
             mode={mode} compactMemory={compactPanel} onBasis={compactPanel && mode === 'activity' ? () => setDiagnosticMode('basis') : undefined}
