@@ -130,6 +130,51 @@ export type DotComposerFilesBridge = {
     onDotFileUploaded?: (file: { ref: string; name: string; size: number; mimeType: string }) => void;
 };
 
+// Keep frequent progress updates local. Re-rendering the entire Dot here can delay
+// the first frame until the hidden conversation has also finished rendering.
+function DispatchLookup({ sessionId, input, current, onFound, onError, error }: {
+    sessionId: string; input: DispatchInput; current: () => boolean;
+    onFound: (messages?: Message[]) => void; onError: (error: string) => void; error?: string;
+}) {
+    const { theme } = useUnistyles();
+    const colors = theme.colors;
+    const pending = React.useRef<AbortController | null>(null);
+    const [stage, setStage] = React.useState<'local' | 'reading' | 'decrypting'>();
+    React.useLayoutEffect(() => () => pending.current?.abort(), []);
+    const locate = async () => {
+        if (pending.current || !current()) return;
+        const controller = new AbortController();
+        pending.current = controller;
+        setStage('local');
+        try {
+            const found = await sync.locateDispatchMessage(sessionId, input.inputId, input.inputSeq, controller.signal, setStage);
+            if (controller.signal.aborted || !current()) return;
+            if (found) onFound(found.messages);
+            else onError('未找到本次派发的用户消息，原消息可能已删除或关联已失效。');
+        } catch {
+            if (!controller.signal.aborted && current()) onError('暂时无法读取原消息，请检查网络后重试。');
+        } finally {
+            pending.current = null;
+            if (!controller.signal.aborted) setStage(undefined);
+        }
+    };
+    const label = stage ? '正在定位…' : error ? '重试定位' : '查看派发上下文';
+    const ink = stage ? '#101820' : colors.text;
+    return <>
+        <Pressable accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ busy: !!stage, disabled: !!stage }}
+            disabled={!!stage} onPress={locate} style={{ backgroundColor: stage ? colors.textLink : colors.surfaceHigh,
+                minHeight: 44, padding: 12, borderRadius: 10, flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+            {!!stage && <ActivityIndicator size="small" color={ink} />}
+            <Text style={{ color: ink, fontSize: 14, lineHeight: 23, fontWeight: stage ? '700' : '400' }}>{label}</Text>
+        </Pressable>
+        {!stage && !!error && <Text accessibilityLiveRegion="polite" style={[{ color: colors.text, fontWeight: '600', width: '100%', lineHeight: 23 },
+            dotPanelRowAccent(dotPanelColors(theme).failure)]}>{error}</Text>}
+        {!!stage && <Text accessibilityLiveRegion="polite" style={{ color: colors.text, fontWeight: '600', width: '100%' }}>
+            {stage === 'decrypting' ? '正在解密派发上下文…' : stage === 'reading' ? '正在读取原消息及附近对话…' : '正在检查本地消息…'}
+        </Text>}
+    </>;
+}
+
 /** Keep Happy's real conversation mounted while its host-backed work/memory panel changes. */
 export function DotSessionContent({ session, metadata, active, children, search, renderWebHeader, desktopTools, topInset = 0, retired = false, simple = false }: {
     renderWebHeader?: (column?: { visible: boolean; toggle: () => void }) => React.ReactNode;
@@ -154,8 +199,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
     const [workFilter, setWorkFilter] = React.useState('');
     const [reference, setReference] = React.useState<DotWorkReference>();
     const [visit, setVisit] = React.useState<{ input: DispatchInput; messages?: Message[]; phase: 'locating' | 'found' | 'failed' }>();
-    const [lookup, setLookup] = React.useState<{ task: string; error?: string }>();
-    const [lookupStage, setLookupStage] = React.useState<'reading' | 'decrypting'>();
+    const [lookup, setLookup] = React.useState<string>();
     const workScroll = React.useRef<ScrollView>(null);
     const workOffset = React.useRef(0);
     const returnOffset = React.useRef(0);
@@ -577,38 +621,14 @@ export function DotSessionContent({ session, metadata, active, children, search,
     const cleared = dispatchInput === 'cleared' || (dispatchInput && dispatchInput.epoch < (ownedDot?.conversationEpoch ?? 0));
     const available = canLocate && dispatchInput && dispatchInput !== 'cleared'
         && dispatchInput.epoch === (ownedDot?.conversationEpoch ?? 0) ? dispatchInput : undefined;
-    const looking = !!lookup && lookup.task === taskId && !lookup.error;
     React.useLayoutEffect(() => {
         setLookup(undefined);
-        setLookupStage(undefined);
     }, [taskId, memoryBinding, active, showingDispatch, available?.inputId, available?.inputSeq, available?.epoch]);
     React.useEffect(() => {
         setVisit(undefined);
     }, [memoryBinding, active, ownedDot?.conversationEpoch]);
     React.useEffect(() => { if (taskId) setVisit(undefined); }, [taskId]);
-    React.useLayoutEffect(() => {
-        if (!looking || !taskId || !available || !active || !data.ready || showingDispatch) return;
-        const input = available;
-        const controller = new AbortController();
-        const current = () => !controller.signal.aborted && selectedWorkId.current === taskId && !!memoryIsCurrent();
-        const fail = (error: string) => {
-            if (current()) setLookup({ task: taskId, error });
-        };
-        void sync.locateDispatchMessage(session.id, input.inputId, input.inputSeq, controller.signal, stage => {
-            if (current()) setLookupStage(stage);
-        }).then(found => {
-            if (!current()) return;
-            if (!found) return fail('未找到本次派发的用户消息，原消息可能已删除或关联已失效。');
-            returnOffset.current = panelTab === 'work' ? workOffset.current : 0;
-            setLookup(undefined);
-            setVisit({ input, messages: found.messages, phase: 'locating' });
-            closeWorkTask();
-            search?.close();
-            returnToDot?.();
-            setTab('chat');
-        }, () => fail('暂时无法读取原消息，请检查网络后重试。'));
-        return () => controller.abort();
-    }, [looking, taskId, active, data.ready, memoryBinding, showingDispatch, available?.inputId, available?.epoch, available?.inputSeq]);
+
     const target = React.useMemo(() => {
         if (!visit || !active || !own || visit.input.epoch !== (ownedDot?.conversationEpoch ?? 0)) return null;
         return { sessionId: session.id, input: visit.input, messages: visit.messages, latest: () => setVisit(undefined),
@@ -1641,25 +1661,27 @@ export function DotSessionContent({ session, metadata, active, children, search,
             <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
                 {own && !retired && !selectedTask.inbox?.message && action('派发详情', () => setDispatch({ scope: memoryBinding, task: selectedTask.id }))}
                 {inboxActions(selectedTask)}
-                {canLocate && (looking ?
-                    <Pressable accessibilityRole="button" accessibilityLabel="正在定位…" accessibilityState={{ busy: true, disabled: true }}
-                        disabled style={[button, { backgroundColor: colors.textLink, flexDirection: 'row', alignItems: 'center', gap: 8 }]}>
-                        <ActivityIndicator size="small" color="#101820" />
-                        <Text style={[body, { color: '#101820', fontWeight: '700' }]}>正在定位…</Text>
-                    </Pressable> :
-                    action(lookup?.error && available ? '重试定位' : '查看派发上下文',
-                        () => setLookup({ task: selectedTask.id }), !available || !data.ready))}
+                {canLocate && (available && active && own && data.ready ?
+                    <DispatchLookup key={JSON.stringify([selectedTask.id, available.epoch, available.inputId, available.inputSeq])}
+                        sessionId={session.id} input={available} error={lookup} onError={setLookup}
+                        current={() => selectedWorkId.current === selectedTask.id && !!memoryIsCurrent()}
+                        onFound={messages => {
+                            returnOffset.current = panelTab === 'work' ? workOffset.current : 0;
+                            setVisit({ input: available, messages, phase: 'locating' });
+                            closeWorkTask();
+                            search?.close();
+                            returnToDot?.();
+                            setTab('chat');
+                        }} /> : action('查看派发上下文', () => {}, true))}
                 {selectedTask.inbox?.message && action('查看原文', () => openTaskRoute({
                     pathname: '/session/[id]/message/[messageId]', params: { id: session.id, messageId: selectedTask.inbox!.message!.id },
                 }))}
                 {selectedTask.inbox?.nextId && action('查看后续工作', () => openInboxTask(selectedTask.inbox!.nextId!))}
                 {selectedTask.previousId && action('查看前项', () => openInboxTask(selectedTask.previousId!))}
             </View>
-            {canLocate && (!available || lookup?.task === taskId) && <Text accessibilityLiveRegion="polite"
-                style={[body, { fontWeight: '600' }, !looking && dotPanelRowAccent(panelColors.failure)]}>
-                {cleared ? '原 Dot 对话已清空，无法查看派发上下文。' : !available ? '无法可靠关联本次派发的用户消息。'
-                    : lookup?.error ?? (!data.ready ? '正在等待工作台连接…' : lookupStage === 'decrypting'
-                        ? '正在解密派发上下文…' : lookupStage === 'reading' ? '正在读取原消息及附近对话…' : '正在检查本地消息…')}
+            {canLocate && !available && <Text accessibilityLiveRegion="polite"
+                style={[body, { fontWeight: '600' }, dotPanelRowAccent(panelColors.failure)]}>
+                {cleared ? '原 Dot 对话已清空，无法查看派发上下文。' : '无法可靠关联本次派发的用户消息。'}
             </Text>}
             {!!selectedTask.manualFollowups?.length && <View testID="dot-work-manual-followups" style={{ gap: 10, padding: 12, borderRadius: 10, backgroundColor: colors.surfaceHigh }}>
                 <Text accessibilityRole="header" style={heading}>执行会话内手动续办</Text>
