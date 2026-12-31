@@ -42,18 +42,18 @@ describe('fixed Dots entry discovery', () => {
     it('recovers a manager referenced by an actual Dot and verifies its hydrated metadata', async () => {
         const deps = setup([dot]);
         deps.ensureSessionReady.mockImplementation(async () => { deps.setSessions([dot, workspace()]); });
-        expect((await discoverDotsWorkspaces(deps)).workspaces).toMatchObject([{ sessionId: 'manager-1', dotNames: ['写作助理'] }]);
+        expect((await discoverDotsWorkspaces(deps)).workspaces).toMatchObject([{ sessionId: 'manager-1', dotCount: 1 }]);
     });
 
-    it('deduplicates manager and Dot references while preserving multiple workspaces for an explicit choice', async () => {
-        const deps = setup([workspace(), dot, workspace('manager-2', second)]);
+    it('deduplicates manager and Dot references while prioritizing the populated binding over a newer empty one', async () => {
+        const deps = setup([{ ...workspace('manager-0', second), active: true }, dot, workspace()]);
         const result = await discoverDotsWorkspaces(deps);
-        expect(result.workspaces.map(w => w.sessionId)).toEqual(['manager-1', 'manager-2']);
+        expect(result.workspaces.map(w => w.sessionId)).toEqual(['manager-1', 'manager-0']);
         expect(deps.ensureSessionReady).toHaveBeenCalledTimes(2);
     });
 
     it('marks explicit archive states without changing their lifecycle or treating inactive as archived', async () => {
-        const records = [workspace(), workspace('archived', second, 'archived'), workspace('archiving', second, 'archiving')];
+        const records = [workspace(), workspace('archived', second, 'archived'), workspace('archiving', second, 'archiveRequested')];
         const before = JSON.stringify(records);
         const result = await discoverDotsWorkspaces(setup(records));
         expect(result.workspaces.find(w => w.sessionId === 'manager-1')?.archived).toBe(false);

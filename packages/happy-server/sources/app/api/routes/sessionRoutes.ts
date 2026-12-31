@@ -14,6 +14,8 @@ import { activityCache } from "@/app/presence/sessionCache";
 import { sessionAvatar } from '@/app/session/sessionAvatar';
 import { sessionAvatarRoutes } from './sessionAvatarRoutes';
 
+const dotsWorkspacePrefix = 'testloop-dots-workspace:';
+
 export function sessionRoutes(app: Fastify) {
     sessionAvatarRoutes(app);
 
@@ -325,13 +327,27 @@ export function sessionRoutes(app: Fastify) {
             if (!project) return reply.code(404).send({ error: 'Project not found' });
         }
 
-        const session = await db.session.findFirst({
-            where: {
-                accountId: userId,
-                tag: tag
-            }
-        });
-        if (session) {
+        const data = {
+            accountId: userId, tag, metadata, projectId: projectId ?? null,
+            dataEncryptionKey: dataEncryptionKey ? new Uint8Array(Buffer.from(dataEncryptionKey, 'base64')) : undefined,
+        };
+        let session = await db.session.findFirst({ where: { accountId: userId, tag } });
+        let createdSeq: number | undefined;
+        if (!session && tag.startsWith(dotsWorkspacePrefix)) {
+            // The old tag includes a host-generated UUID. Lock only first-time
+            // provisioning, across hosts, and leave exact historical retries intact.
+            const result = await db.$transaction(async tx => {
+                await tx.$queryRaw`SELECT id FROM "Account" WHERE id = ${userId} FOR UPDATE`;
+                const existing = await tx.session.findFirst({ where: { accountId: userId, tag: { startsWith: dotsWorkspacePrefix } } });
+                if (existing) return existing.tag === tag ? { session: existing, seq: undefined } : null;
+                const seq = await allocateUserSeq(userId, tx);
+                return { session: await tx.session.create({ data }), seq };
+            });
+            if (!result) return reply.code(409).send({ error: 'dots_workspace_already_initialized' });
+            session = result.session;
+            createdSeq = result.seq;
+        }
+        if (session && createdSeq === undefined) {
             log({ module: 'session-create', sessionId: session.id, userId, tag }, `Found existing session: ${session.id} for tag ${tag}`);
 
             let sessionForResponse = session;
@@ -372,20 +388,8 @@ export function sessionRoutes(app: Fastify) {
             });
         } else {
 
-            // Resolve seq
-            const updSeq = await allocateUserSeq(userId);
-
-            // Create session
-            log({ module: 'session-create', userId, tag }, `Creating new session for user ${userId} with tag ${tag}`);
-            const session = await db.session.create({
-                data: {
-                    accountId: userId,
-                    tag: tag,
-                    metadata: metadata,
-                    dataEncryptionKey: dataEncryptionKey ? new Uint8Array(Buffer.from(dataEncryptionKey, 'base64')) : undefined,
-                    projectId: projectId ?? null
-                }
-            });
+            const updSeq = createdSeq ?? await allocateUserSeq(userId);
+            session ??= await db.session.create({ data });
             log({ module: 'session-create', sessionId: session.id, userId }, `Session created: ${session.id}`);
 
             // Emit new session update
@@ -493,10 +497,13 @@ export function sessionRoutes(app: Fastify) {
         // may set it, and pending heartbeats must be dropped before archiving.
         const owned = await db.session.findUnique({
             where: { id: sessionId, accountId: userId },
-            select: { id: true },
+            select: { id: true, tag: true },
         });
         if (!owned) return reply.code(404).send({ error: 'Session not found' });
         const deactivateOnly = request.headers['x-happy-deactivate-only'] === '1';
+        if (!deactivateOnly && owned.tag.startsWith(dotsWorkspacePrefix)) {
+            return reply.code(409).send({ error: 'dots_workspace_protected' });
+        }
         activityCache.clearSessionUpdates(sessionId, deactivateOnly);
         const at = Date.now();
         const result = await inTx(async tx => {
@@ -537,6 +544,12 @@ export function sessionRoutes(app: Fastify) {
     }, async (request, reply) => {
         const userId = request.userId;
         const { sessionId } = request.params;
+
+        const protectedWorkspace = await db.session.findFirst({
+            where: { id: sessionId, accountId: userId, tag: { startsWith: dotsWorkspacePrefix } },
+            select: { id: true },
+        });
+        if (protectedWorkspace) return reply.code(409).send({ error: 'dots_workspace_protected' });
 
         const deleted = await sessionDelete({ uid: userId }, sessionId);
 

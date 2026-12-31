@@ -21,6 +21,7 @@ import { useAuth } from '@/auth/AuthContext';
 import { useDotDispatchModelsPolicy } from '@/sync/dotDispatchModels';
 import { dotConversationModels } from '@/sync/dotConversationModels';
 import { createTestloopDotsNavigationGuard, dotOpening } from '@/sync/testloopDotsNavigation';
+import { readDotsWorkspace, type OutputWorkspace } from '@/sync/dotsWorkspaceRead';
 import { useDotsWorkspace } from './useDotsWorkspace';
 import { buildDotDispatchUpdatePayload, invalidDotDispatchChanges, isLegacyMultiDispatchHost, savedDotDispatchDefaults, updateDotDispatchChanges, useDotDispatchOptions } from './useDotDispatchOptions';
 import { DotChoicePicker, DotDispatchDefaultsFields } from './DotDispatchDefaultsFields';
@@ -28,7 +29,7 @@ import { DotProjectFields, useDotProjectEditor } from './DotProjectFields';
 import { DotRestartControl } from './DotRestartControl';
 import { DotAvatar } from './DotAvatar';
 import type { Session } from '@/sync/storageTypes';
-import { formatDotProjectSummary, readTestloopDotsMetadata, testloopDotsLimitsText, testloopWorkStatus, type TestloopDot, type DotDispatchChange, type DotDispatchValue, type DotConversationAgent, type DotMachineProject } from '@/sync/testloopDots';
+import { formatDotProjectSummary, readTestloopDotsMetadata, testloopDotsLimitsText, testloopWorkStatus, type TestloopDot, type TestloopDotsSnapshot, type DotDispatchChange, type DotDispatchValue, type DotConversationAgent, type DotMachineProject } from '@/sync/testloopDots';
 
 function DotsErrorBanner({ message, children }: { message: string; children?: React.ReactNode }) {
     const { theme } = useUnistyles();
@@ -136,9 +137,23 @@ export function resolveClonedChatSettings(
     return { agent: nextAgent, model: catalog.model, effort: catalog.effort };
 }
 
-function DotRow({ dot, projects, machineLabel, onOpen, onEdit, onClone, disabled }: {
+type WorkOverview = NonNullable<TestloopDotsSnapshot['workbench']>['dots'][number];
+
+function workCounts(work: WorkOverview) {
+    if (!work.available) return '工作进展暂不可用';
+    const tasks = work.tasks.filter(task => !task.dismissedAt);
+    const running = tasks.filter(task => ['running', 'executing', 'observing'].includes(task.status) && !task.needsReview);
+    const blocked = tasks.filter(task => task.status === 'blocked');
+    const review = tasks.filter(task => task.needsReview);
+    const counts = [`运行中 ${running.length}`, `阻塞 ${blocked.length}`, `待验收 ${review.length}`];
+    if (work.taskTotal != null) counts.unshift(work.taskTotal > work.tasks.length
+        ? `工作 ${work.taskTotal}（展示 ${work.tasks.length} 项）` : `工作 ${work.taskTotal}`);
+    return counts.join(' · ');
+}
+
+function DotRow({ dot, work, projects, machineLabel, onOpen, onEdit, onClone, disabled }: {
     machineLabel: ReturnType<typeof machineLabels>;
-    dot: TestloopDot; projects?: DotMachineProject[]; onOpen: () => void; onEdit: () => void; onClone?: () => void; disabled: boolean;
+    dot: TestloopDot; work?: WorkOverview; projects?: DotMachineProject[]; onOpen: () => void; onEdit?: () => void; onClone?: () => void; disabled: boolean;
 }) {
     const { theme } = useUnistyles();
     const session = useSession(dot.sessionId);
@@ -150,6 +165,7 @@ function DotRow({ dot, projects, machineLabel, onOpen, onEdit, onClone, disabled
             {disabled ? <ActivityIndicator accessibilityLabel="正在打开" /> : <DotAvatar name={dot.name} />}
             <View style={{ flex: 1, minWidth: 0, gap: 6 }}><Text style={{ color: theme.colors.text, fontSize: 17, fontWeight: '600' }}>{dot.name}</Text>
                 <Text numberOfLines={2} style={{ color: theme.colors.textSecondary, lineHeight: 21 }}>{dot.instruction}</Text>
+                {work && <Text style={{ color: theme.colors.textSecondary, fontSize: 13 }}>{workCounts(work)}</Text>}
                 {projects && <Text numberOfLines={3} style={{ color: theme.colors.textSecondary, fontSize: 13 }}>
                     {projects.length ? projects.map(p => formatDotProjectSummary(p, machineLabel(p.machineID))).join('\n') : '未添加快捷项目'}
                 </Text>}
@@ -160,14 +176,15 @@ function DotRow({ dot, projects, machineLabel, onOpen, onEdit, onClone, disabled
             style={({ pressed }) => ({ padding: 12, opacity: disabled || pressed ? 0.5 : 1 })}>
             <Ionicons name="copy-outline" size={19} color={theme.colors.textSecondary} />
         </Pressable>}
-        <Pressable accessibilityRole="button" accessibilityLabel={`管理 ${dot.name}`} disabled={disabled} onPress={onEdit}
+        {onEdit && <Pressable accessibilityRole="button" accessibilityLabel={`管理 ${dot.name}`} disabled={disabled} onPress={onEdit}
             style={({ pressed }) => ({ padding: 12, opacity: disabled || pressed ? 0.5 : 1 })}>
             <Ionicons name="create-outline" size={19} color={theme.colors.textSecondary} />
-        </Pressable>
+        </Pressable>}
     </View>;
 }
 
-export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 }: {
+export function DotsWorkspacePanel({ session, workspaceId, additional, active, topInset = 0 }: {
+    additional?: readonly OutputWorkspace[];
     session: Session; workspaceId: string; active: boolean; topInset?: number;
 }) {
     const { theme } = useUnistyles();
@@ -242,7 +259,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
         closeEdit();
     }, [data.projection, editing]);
     const [files, setFiles] = React.useState(false);
-    const openDot = async (dot: TestloopDot, dotTaskId?: string) => {
+    const openDot = async (dot: TestloopDot, dotTaskId?: string, source?: OutputWorkspace) => {
         const intent = dotOpening.begin(dot.sessionId);
         if (!intent) return;
         const operation = navigation.begin();
@@ -252,8 +269,8 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
         try { await operation.afterReady(() => sync.ensureSessionReady(dot.sessionId), () => {
             if (!intent.current()) return;
             const binding = readTestloopDotsMetadata(storage.getState().sessions[dot.sessionId]?.metadata);
-            if (binding?.kind !== 'dot' || binding.dotId !== dot.id || binding.workspaceId !== workspaceId
-                || binding.workspaceSessionId !== session.id) throw new Error('dot_binding_changed');
+            if (binding?.kind !== 'dot' || binding.dotId !== dot.id || binding.workspaceId !== (source?.workspaceId ?? workspaceId)
+                || binding.workspaceSessionId !== (source?.sessionId ?? session.id)) throw new Error('dot_binding_changed');
             preparing.current = null;
             navigate(dot.sessionId, { dotEntry: true, dotTaskId });
         }); } catch {
@@ -504,11 +521,32 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
             : !!name.trim() && !!instruction.trim()) && Boolean(chatSettingsValid);
     const clonedDot = data.clonedDotId ? snapshot?.dots.find(item => item.id === data.clonedDotId) : undefined;
     const cloneWarnings = data.warnings ?? [];
-    const attention = snapshot?.workbench?.dots.flatMap(dot => dot.tasks
+    // Old independent bindings remain read-only here. Never submit commands
+    // or reconcile archives for them through the primary management session.
+    const [other, setOther] = React.useState<{ source: OutputWorkspace; snapshot?: TestloopDotsSnapshot }[]>([]);
+    const [refreshKey, reloadOthers] = React.useReducer(n => n + 1, 0);
+    React.useEffect(() => {
+        if (!active || !additional?.length) return;
+        let current = true;
+        const encryption = sync.encryption;
+        void Promise.all(additional.map(async source => {
+            try {
+                const snapshot = await readDotsWorkspace(source.sessionId, {
+                    schemaVersion: 1, action: 'list', workspaceId: source.workspaceId, requestId: randomUUID(),
+                });
+                return { source, snapshot };
+            } catch { return { source }; }
+        })).then(rows => {
+            if (current && encryption === sync.encryption) setOther(rows);
+        });
+        return () => { current = false; };
+    }, [active, additional, refreshKey]);
+    const directories = [{ source: undefined, snapshot }, ...other];
+    const attention = directories.flatMap(({ source, snapshot }) => snapshot?.workbench?.dots.flatMap(dot => dot.tasks
         .filter(task => !task.dismissedAt && (task.needsReview || ['awaiting_user', 'awaiting_approval', 'blocked', 'failed'].includes(task.status)))
-        .map(task => ({ ...task, dot: snapshot.dots.find(item => item.id === dot.id)! }))) ?? [];
+        .map(task => ({ ...task, source, dot: snapshot.dots.find(item => item.id === dot.id)! }))) ?? []);
     const limits = testloopDotsLimitsText(snapshot?.limits);
-    const unavailable = snapshot?.workbench?.dots.some(dot => !dot.available);
+    const unavailable = other.some(item => !item.snapshot?.workbench) || directories.some(item => item.snapshot?.workbench?.dots.some(dot => !dot.available));
     const s = React.useMemo(() => StyleSheet.create({
         page: { padding: compact ? 18 : 28, paddingTop: topInset + (compact ? 18 : 28), gap: 24, width: '100%', maxWidth: 1140, alignSelf: 'center', paddingBottom: 40 },
         row: { flexDirection: 'row', gap: 12, alignItems: 'center', flexWrap: 'wrap' },
@@ -530,7 +568,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                 <Pressable accessibilityRole="button" accessibilityLabel="文件" disabled={!snapshot?.ok} onPress={() => setFiles(true)} style={s.button}>
                     <Text style={{ color: theme.colors.textLink, fontWeight: '600' }}>文件</Text>
                 </Pressable>
-                <Pressable accessibilityRole="button" accessibilityLabel="刷新 Dot 列表" disabled={data.refreshing} onPress={() => void data.refresh()} style={s.button}><Text style={s.muted}>刷新</Text></Pressable>
+                <Pressable accessibilityRole="button" accessibilityLabel="刷新 Dot 列表" disabled={data.refreshing} onPress={() => { void data.refresh(); reloadOthers(); }} style={s.button}><Text style={s.muted}>刷新</Text></Pressable>
                 <Pressable accessibilityRole="button" accessibilityLabel="连接与授权" onPress={() => setManagingConnections(true)} style={s.button}><Text style={s.muted}>连接与授权</Text></Pressable>
                 {!simple && <Pressable accessibilityRole="button" accessibilityLabel={t('workspaces.title')} disabled={!active} onPress={() => setManagingWorkspaces(true)} style={s.button}>
                     <Text style={s.muted}>{t('workspaces.title')}</Text></Pressable>}
@@ -583,18 +621,20 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                 </View>;
             })}
             <View style={{ flexDirection: compact ? 'column' : 'row', gap: 30, alignItems: 'flex-start' }}>
-                <View style={{ flex: 1, width: '100%', minWidth: 0, gap: 8 }}><Text style={s.heading}>助理目录{snapshot ? ` · ${snapshot.dots.length}` : ''}</Text>
-                    {!snapshot ? <Text style={s.muted}>{workspaceError ? 'Dots 列表暂不可用' : '正在读取 Dots 列表…'}</Text> : !snapshot.dots.length ? <Text style={[s.muted, { paddingVertical: 24 }]}>还没有 Dot，创建第一个助理开始交办。</Text>
-                        : snapshot.dots.map(dot => <DotRow key={dot.id} dot={dot} machineLabel={machineLabel} projects={snapshot.projectBindings?.[dot.id]}
-                            disabled={opening === dot.sessionId} onOpen={() => void openDot(dot)}
-                            onClone={supportsCloneDot ? () => openClone(dot) : undefined}
-                            onEdit={() => openEdit(dot)} />)}
+                <View style={{ flex: 1, width: '100%', minWidth: 0, gap: 8 }}><Text style={s.heading}>助理目录{snapshot ? ` · ${directories.reduce((n, item) => n + (item.snapshot?.dots.length ?? 0), 0)}` : ''}</Text>
+                    {!snapshot ? <Text style={s.muted}>{workspaceError ? 'Dots 列表暂不可用' : '正在读取 Dots 列表…'}</Text> : !directories.some(item => item.snapshot?.dots.length) ? <Text style={[s.muted, { paddingVertical: 24 }]}>还没有 Dot，创建第一个助理开始交办。</Text>
+                        : directories.map(({ source, snapshot: directory }) => directory?.dots.map(dot => <DotRow key={dot.id}
+                            dot={dot} work={directory.workbench?.dots.find(row => row.id === dot.id)}
+                            machineLabel={machineLabel} projects={directory.projectBindings?.[dot.id]}
+                            disabled={opening === dot.sessionId} onOpen={() => void openDot(dot, undefined, source)}
+                            onClone={!source && supportsCloneDot ? () => openClone(dot) : undefined}
+                            onEdit={source ? undefined : () => openEdit(dot)} />))}
                 </View>
                 <View style={[s.attention, { width: compact ? '100%' : 280 }]}><Text style={s.heading}>需要你处理</Text>
                     {unavailable && <Text accessibilityRole="alert" style={s.muted}>部分助理的工作项暂时无法读取，请进入对应对话核对或刷新重试。</Text>}
                     {!snapshot?.workbench ? <Text style={s.muted}>{snapshot ? '当前宿主尚未提供任务概览，请升级宿主后刷新。' : '正在读取工作进展…'}</Text>
-                        : !attention.length ? !unavailable && <Text style={s.muted}>当前展示的工作项中没有待处理事项。</Text> : attention.map(task => <Pressable key={`${task.dot.id}:${task.id}`} accessibilityRole="button"
-                            accessibilityLabel={`查看 ${task.dot.name} 的工作：${task.title}`} disabled={opening === task.dot.sessionId} onPress={() => void openDot(task.dot)}
+                        : !attention.length ? !unavailable && <Text style={s.muted}>当前展示的工作项中没有待处理事项。</Text> : attention.map(task => <Pressable key={`${task.dot.sessionId}:${task.id}`} accessibilityRole="button"
+                            accessibilityLabel={`查看 ${task.dot.name} 的工作：${task.title}`} disabled={opening === task.dot.sessionId} onPress={() => void openDot(task.dot, task.id, task.source)}
                             style={{ gap: 5, paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: theme.colors.divider }}>
                             <Text style={{ color: theme.colors.text, lineHeight: 22 }}>{task.title}</Text><Text style={s.muted}>{task.dot.name} · {testloopWorkStatus(task)}</Text>
                         </Pressable>)}

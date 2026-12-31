@@ -708,8 +708,7 @@ export const storage = create<StorageState>()((set, get) => {
 
             // Process all sessions from merged set
             Object.values(mergedSessions).forEach(session => {
-                // Side chats are hidden children — never in any session list.
-                if (session.metadata?.isSideChat) {
+                if (session.metadata?.isSideChat || testloopDotsKind(session) === 'workspace') {
                     return;
                 }
                 if (activeSet.has(session.id)) {
@@ -1953,7 +1952,7 @@ export function useAllSessions(): Session[] {
         if (!state.isDataReady) return [];
         // Side chats are hidden children — exclude them from every list.
         return Object.values(state.sessions)
-            .filter((s) => !s.metadata?.isSideChat)
+            .filter((s) => !s.metadata?.isSideChat && testloopDotsKind(s) !== 'workspace')
             .sort((a, b) => b.updatedAt - a.updatedAt);
     }));
 }

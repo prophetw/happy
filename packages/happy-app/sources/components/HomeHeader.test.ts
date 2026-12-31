@@ -6,6 +6,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 const socketStatus = vi.hoisted(() => ({
     status: 'disconnected' as 'disconnected' | 'connecting' | 'connected' | 'error',
     menuMode: 'developer',
+    dotsGroup: false,
     listeners: new Set<() => void>(),
 }));
 
@@ -52,7 +53,7 @@ vi.mock('@/sync/serverConfig', () => ({
 
 vi.mock('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ top: 59 }) }));
 vi.mock('@/utils/responsive', () => ({ useIsTablet: () => false }));
-vi.mock('@/hooks/useVisibleSessionListViewData', () => ({ useVisibleSessionListViewData: () => [], useDormantSessionsCount: () => 0 }));
+vi.mock('@/hooks/useVisibleSessionListViewData', () => ({ useVisibleSessionListViewData: () => socketStatus.dotsGroup ? [{ type: 'dots', sessions: [] }] : [], useDormantSessionsCount: () => 0 }));
 vi.mock('@/hooks/useNewSessionDraft', () => ({ useNewSessionDraft: {} }));
 vi.mock('@/hooks/useStartSessionFromDraft', () => ({ useStartSessionFromDraft: () => ({ isStarting: false }) }));
 vi.mock('@/track', () => ({ trackFriendsSearch: vi.fn() }));
@@ -291,4 +292,15 @@ it('keeps Dot and settings within reach on the simple mobile home screen', () =>
     const actions = render(home.root.findByType('Header' as any).props.headerRight());
     const labels = actions.root.findAllByType('Pressable' as any).map((node: any) => node.props.accessibilityLabel);
     expect(labels).toEqual(['Dots 工作台', 'settings.title']);
+});
+
+it('avoids a second workspace shortcut when the Dots group is present', () => {
+    socketStatus.menuMode = 'simple';
+    socketStatus.dotsGroup = true;
+    try {
+        const home = render(React.createElement(MainView, { variant: 'phone' }));
+        const actions = render(home.root.findByType('Header' as any).props.headerRight());
+        const labels = actions.root.findAllByType('Pressable' as any).map((node: any) => node.props.accessibilityLabel);
+        expect(labels).toEqual(['settings.title']);
+    } finally { socketStatus.dotsGroup = false; }
 });

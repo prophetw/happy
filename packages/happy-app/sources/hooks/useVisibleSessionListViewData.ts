@@ -80,7 +80,7 @@ export function filterVisibleSessionListViewData(
             const sessions = hideDormantSessions
                 ? item.sessions.filter((session) => !isRowDormant(session))
                 : item.sessions;
-            if (sessions.length > 0) result.push({ ...item, sessions });
+            if (sessions.length > 0 || (item.type === 'dots' && !item.sessions.length)) result.push({ ...item, sessions });
             return;
         }
         if (item.type === 'active-sessions') result.push(item);

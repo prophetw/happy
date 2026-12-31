@@ -42,13 +42,17 @@ describe('Dots presentation does not imply an unknown development machine', () =
         expect(groups[0].machineId).toBeNull();
         expect(groups[0].workspaces[0].sessions.map(s => s.id)).toEqual(['ordinary', 'invalid-marker']);
     });
-    it('builds a dedicated workspace-first group while retaining native presence and unread state', () => {
+    it('only builds rows for actual Dots while retaining native presence and unread state', () => {
         const group = buildTestloopDotsListItem([dot, workspace, session('ordinary')], row)!;
         expect(group.type).toBe('dots');
-        expect(group.sessions.map(s => s.id)).toEqual(['workspace', 'dot']);
-        expect(group.sessions.map(s => s.testloopDotsKind)).toEqual(['workspace', 'dot']);
+        expect(group.sessions.map(s => s.id)).toEqual(['dot']);
+        expect(group.sessions.map(s => s.testloopDotsKind)).toEqual(['dot']);
         expect(group.sessions.filter(s => s.testloopDotsKind === 'dot')).toHaveLength(1);
         expect(group.sessions.every(s => s.hasUnread && !s.active && !s.machineOffline)).toBe(true);
+    });
+    it('retains an empty header without ever constructing a workspace row', () => {
+        const group = buildTestloopDotsListItem([workspace], () => { throw Error('unexpected chat'); });
+        expect(group).toEqual({ type: 'dots', sessions: [] });
     });
     it('leaves real machine projects beside the independent Dots group', () => {
         const group = buildTestloopDotsListItem([dot, workspace], row)!;
@@ -60,24 +64,23 @@ describe('Dots presentation does not imply an unknown development machine', () =
             unknownMachineText: '未知', expanded: {}, labels: { bots: 'Bots', projects: 'Projects' } });
         expect(rows[0]).toEqual(group);
         expect(rows.filter(item => item.type === 'machine')).toEqual([{ type: 'machine', machineId: 'real-machine', machineName: '开发电脑' }]);
-        expect(getSessionShortcutIdsInDisplayOrder(input, [], '未知')).toEqual(['workspace', 'dot', 'project-chat']);
+        expect(getSessionShortcutIdsInDisplayOrder(input, [], '未知')).toEqual(['dot', 'project-chat']);
     });
     it('keeps Dot identity in flat rows and preserves original row references for actions and selection', () => {
         const group = buildTestloopDotsListItem([dot, workspace], row)!;
         const rows = buildFlatSessionRows([group], { sortByActivity: true });
-        expect(rows).toHaveLength(2);
+        expect(rows).toHaveLength(1);
         expect(rows.find(r => r.session.id === 'dot')!.session).toBe(group.sessions.find(s => s.id === 'dot'));
-        expect(toFlatSessionRow(group.sessions[0])).toMatchObject({ projectName: '工作台入口', workspaceName: null });
-        expect(toFlatSessionRow(group.sessions[1])).toMatchObject({ projectName: 'Dot 专属对话', workspaceName: null });
+        expect(toFlatSessionRow(group.sessions[0])).toMatchObject({ projectName: 'Dot 专属对话', workspaceName: null });
     });
     it('omits explicitly archived workspaces and Dots from the active sidebar group while keeping inactive ones visible', () => {
         const archivedWs = { ...workspace, id: 'ws-archived', metadata: { ...workspace.metadata!, lifecycleState: 'archived' as const } };
         const archivedDot = { ...dot, id: 'dot-archived', metadata: { ...dot.metadata!, lifecycleState: 'archived' as const } };
         const group = buildTestloopDotsListItem([workspace, dot, archivedWs, archivedDot], row)!;
-        expect(group.sessions.map(s => s.id)).toEqual(['workspace', 'dot']);
+        expect(group.sessions.map(s => s.id)).toEqual(['dot']);
         expect(buildTestloopDotsListItem([archivedWs, archivedDot], row)).toBeNull();
     });
-    it('keeps workspace pinned first and orders Dots by lastActivityAt descending then id', () => {
+    it('excludes workspace before ordering Dots by lastActivityAt descending then id', () => {
         const dotOld = session('dot-old', { schemaVersion: 1, kind: 'dot', workspaceId, workspaceSessionId: 'workspace', dotId: '11909737-fb01-4dbb-9bf0-d6cf344e8531' });
         const dotNew = session('dot-new', { schemaVersion: 1, kind: 'dot', workspaceId, workspaceSessionId: 'workspace', dotId: '11909737-fb01-4dbb-9bf0-d6cf344e8532' });
         const dotTieA = session('dot-tie-a', { schemaVersion: 1, kind: 'dot', workspaceId, workspaceSessionId: 'workspace', dotId: '11909737-fb01-4dbb-9bf0-d6cf344e8533' });
@@ -87,7 +90,7 @@ describe('Dots presentation does not imply an unknown development machine', () =
             [dotOld, dotTieB, dotNew, workspace, dotTieA],
             value => ({ ...row(value), lastActivityAt: stamps[value.id] }),
         )!;
-        expect(group.sessions.map(s => s.id)).toEqual(['workspace', 'dot-new', 'dot-tie-a', 'dot-tie-b', 'dot-old']);
+        expect(group.sessions.map(s => s.id)).toEqual(['dot-new', 'dot-tie-a', 'dot-tie-b', 'dot-old']);
     });
 });
 
@@ -117,7 +120,7 @@ describe('session-list archive admission for hosted Dots', () => {
         const visible = [workspace, dot, session('ended-cli')].filter(value => !isSessionArchived(value, new Set()));
         const group = buildTestloopDotsListItem(visible, row)!;
         expect(group).not.toBeNull();
-        expect(group.sessions.map(value => value.id)).toEqual(['workspace', 'dot']);
+        expect(group.sessions.map(value => value.id)).toEqual(['dot']);
         expect(group.sessions.every(value => !value.active)).toBe(true);
     });
 });

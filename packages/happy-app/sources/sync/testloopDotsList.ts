@@ -16,11 +16,17 @@ export function buildTestloopDotsListItem(
     sessions: readonly Session[],
     toRow: (session: Session) => SessionRowData,
 ): Extract<SessionListViewItem, { type: 'dots' }> | null {
-    const rows = sessions
-        .filter(session => testloopDotsKind(session) !== null && !isExplicitlyArchivedDot(session))
-        .map(toRow);
-    if (rows.length === 0) return null;
-    rows.sort((left, right) => Number(right.testloopDotsKind === 'workspace') - Number(left.testloopDotsKind === 'workspace')
-        || right.lastActivityAt - left.lastActivityAt || left.id.localeCompare(right.id));
+    // Keep the header for a provisioned account even before its first Dot.
+    // A management binding never becomes a chat row, even in shortcut order.
+    const rows: SessionRowData[] = [];
+    let hasWorkspace = false;
+    for (const session of sessions) {
+        if (isExplicitlyArchivedDot(session)) continue;
+        const kind = testloopDotsKind(session);
+        if (kind === 'workspace') hasWorkspace = true;
+        if (kind === 'dot') rows.push(toRow(session));
+    }
+    if (!rows.length && !hasWorkspace) return null;
+    rows.sort((left, right) => right.lastActivityAt - left.lastActivityAt || left.id.localeCompare(right.id));
     return { type: 'dots', sessions: rows };
 }

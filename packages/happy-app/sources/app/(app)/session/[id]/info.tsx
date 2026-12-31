@@ -170,7 +170,7 @@ function SessionInfoContent({ session }: { session: Session }) {
     // Use HappyAction for deletion - kills session first if needed, then deletes
     const [deletingSession, performDelete] = useHappyAction(async () => {
         if (readTestloopDotsMetadata(session.metadata)) {
-            throw new HappyError('请在 Dots 工作台中管理此 Dot 或工作台；Happy 会话与历史必须保留。', false);
+            throw new HappyError('Dot 与工作台的会话历史受保护。', false);
         }
         if (session.metadata?.bot) throw new HappyError('Archive the bot instead of deleting its conversation.', false);
         // Prompt for worktree cleanup before killing (needs an active machine connection)
@@ -280,7 +280,7 @@ function SessionInfoContent({ session }: { session: Session }) {
                     )}
                     {isTestloopDotsSession ? <Item
                         title="Dots 管理"
-                        subtitle="请在 Dots 工作台中管理此 Dot 或工作台；此处保留只读详情与复制，不提供通用休眠或永久删除。"
+                        subtitle="这里可以查看和复制会话详情。请在工作台中管理助理。"
                         icon={<Ionicons name="settings-outline" size={29} color="#5856D6" />}
                         showChevron={false}
                     /> : <>

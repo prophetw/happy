@@ -66,8 +66,8 @@ export function buildFlatSessionRows(
  * as the workspace.
  */
 export function toFlatSessionRow(session: SessionRowData): FlatSessionRowData {
-    if (session.testloopDotsKind) {
-        return { session, projectName: session.testloopDotsKind === 'workspace' ? '工作台入口' : 'Dot 专属对话', workspaceName: null };
+    if (session.testloopDotsKind === 'dot') {
+        return { session, projectName: 'Dot 专属对话', workspaceName: null };
     }
     if (session.botId) {
         return {

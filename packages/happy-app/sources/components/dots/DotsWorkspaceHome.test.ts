@@ -1,3 +1,4 @@
+vi.mock('@/sync/dotsWorkspaceRead', () => ({ readDotsWorkspace: vi.fn() }));
 vi.mock('./DotFilesPanel', () => ({ DotFilesPanel: () => null, DotFilesModal: () => null }));
 import * as React from 'react';
 // @ts-expect-error react-test-renderer has no declarations in this workspace.
@@ -1149,4 +1150,36 @@ it('keeps Dot, connection and creation actions when workspaces are hidden', asyn
     for (const action of ['连接与授权', '新建 Dot', '打开 写作助理 的专属对话']) expect(button(renderer, action)).toBeTruthy();
     expect(mocks.submit).not.toHaveBeenCalled();
     await act(async () => renderer.unmount());
+});
+
+it('displays progress and review counts without counting dismissed work', async () => {
+    const tasks = ['running', 'blocked', 'completed', 'running'].map((status, i) => ({
+        id: String(i), title: '工作' + i, status, needsReview: i === 2, dismissedAt: i === 3 ? 'yesterday' : undefined,
+    }));
+    const snapshot = { workspaceId: 'workspace-id', ok: true, dots: [dot],
+        workbench: { dots: [{ id: dot.id, tasks, available: true, taskTotal: 4 }], asOf: '2026-12-31T00:00:00Z' } };
+    mocks.data = { projection: { snapshot, receipts: {} } };
+    let renderer: any;
+    await act(async () => { renderer = create(React.createElement(DotsWorkspacePanel,
+        { session: { id: 'workspace-session' } as any, workspaceId: 'workspace-id', active: true })); });
+    expect(texts(renderer)).toContain('工作 4 · 运行中 1 · 阻塞 1 · 待验收 1');
+    expect(button(renderer, '查看 写作助理 的工作：工作2')).toBeDefined();
+    act(() => renderer.unmount());
+});
+
+it('keeps legacy Dot progress visible without routing management writes to another host', async () => {
+    const { readDotsWorkspace } = await import('@/sync/dotsWorkspaceRead');
+    const extra = { workspaceId: 'legacy', sessionId: 'old-manager' };
+    vi.mocked(readDotsWorkspace).mockResolvedValueOnce({
+        workspaceId: extra.workspaceId, ok: true, dots: [{ ...dot, sessionId: 'old-dot', name: '历史助理' }],
+        workbench: { dots: [{ id: dot.id, available: true, taskTotal: 8, tasks: [] }] },
+    } as any);
+    let renderer: any;
+    await act(async () => { renderer = create(React.createElement(DotsWorkspacePanel,
+        { session: { id: 'primary' } as any, workspaceId: 'current', active: true, additional: [extra] })); });
+    expect(button(renderer, '打开 历史助理 的专属对话')).toBeDefined();
+    expect(button(renderer, '管理 历史助理')).toBeUndefined();
+    expect(button(renderer, '管理 写作助理')).toBeDefined();
+    expect(mocks.submit).not.toHaveBeenCalled();
+    act(() => renderer.unmount());
 });

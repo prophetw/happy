@@ -17,7 +17,8 @@ vi.mock('./StyledText', async () => {
     const module = await import('react');
     return { Text: (props: any) => module.createElement('Text', props, props.children) };
 });
-vi.mock('expo-router', () => ({ usePathname: () => '/' }));
+const navigate = vi.fn();
+vi.mock('expo-router', () => ({ usePathname: () => '/', useRouter: () => ({ navigate }) }));
 vi.mock('react-native-unistyles', () => ({
     useUnistyles: () => ({
         theme: { colors: { divider: '#ccc', surface: '#fff', text: '#000', textSecondary: '#666' } },
@@ -46,7 +47,7 @@ afterAll(() => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = previousAct;
 });
 
-it('keeps header title, count, and rows while hiding the manage button', () => {
+it('opens the built-in workspace from the header and renders only assistants as rows', () => {
     const sessions = [
         { id: 'ws-1', testloopDotsKind: 'workspace', name: 'Dots 工作台' },
         { id: 'dot-1', testloopDotsKind: 'dot', name: '助理 A' },
@@ -57,10 +58,14 @@ it('keeps header title, count, and rows while hiding the manage button', () => {
     });
     const text = JSON.stringify(renderer.toJSON());
     expect(text).toContain('个人助理 / Dots');
-    expect(text).toContain('1 个助理 · 1 个工作台');
+    expect(text).toContain('1 个助理');
+    expect(text).not.toContain('个工作台');
+    expect(text).not.toContain('ws-1');
+    renderer.root.findByType('Pressable').props.onPress();
+    expect(navigate).toHaveBeenCalledWith('/dots');
     expect(text).not.toContain('testloop-dots-manage-btn');
     expect(text).not.toContain('管理工作台');
     expect(text).not.toContain('"管理"');
-    expect(renderer.root.findAllByType('FlatSessionRow')).toHaveLength(2);
+    expect(renderer.root.findAllByType('FlatSessionRow')).toHaveLength(1);
     act(() => renderer.unmount());
 });

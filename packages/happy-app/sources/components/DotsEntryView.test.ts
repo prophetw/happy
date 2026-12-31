@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => {
     const listeners = new Set<() => void>();
     const sessions: Record<string, any> = {};
     return {
+        params: {} as { workspace?: string; manage?: string },
         listeners,
         sessions,
         auth: { credentials: { token: 't', secret: 's' }, isAuthenticated: true },
@@ -16,6 +17,7 @@ const mocks = vi.hoisted(() => {
         reset() {
             for (const key of Object.keys(sessions)) delete sessions[key];
             listeners.clear();
+            mocks.params = {};
             mocks.auth = { credentials: { token: 't', secret: 's' }, isAuthenticated: true };
             mocks.syncCredentials = { token: 't', secret: 's' };
             mocks.discover.mockReset();
@@ -42,13 +44,10 @@ vi.mock('@react-navigation/native', async () => {
     };
 });
 vi.mock('expo-router', () => ({
-    useLocalSearchParams: () => ({}),
+    useLocalSearchParams: () => mocks.params,
     useRouter: () => ({ push: vi.fn() }),
 }));
 vi.mock('@/sync/serverConfig', () => ({ getServerUrl: () => 'https://relay.example' }));
-vi.mock('@/sync/ops', () => ({
-    sessionArchiveDotsWorkspace: vi.fn(), sessionDeleteDotsWorkspace: vi.fn(), sessionRestoreDotsWorkspace: vi.fn(),
-}));
 vi.mock('@/sync/storage', () => ({
     storage: {
         getState: () => ({ sessions: mocks.sessions }),
@@ -72,7 +71,6 @@ vi.mock('@/sync/testloopDotsEntry', async (importOriginal) => {
     return { ...actual, discoverDotsWorkspaces: (...args: any[]) => mocks.discover(...args) };
 });
 
-import { sync } from '@/sync/sync';
 import { DotsEntryView } from './DotsEntryView';
 
 const workspaceSession = {
@@ -116,9 +114,9 @@ it('waits for a newly synced local workspace and does not push API Key setup whe
     await act(async () => { renderer = create(React.createElement(DotsEntryView)); });
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
     const emptyText = textOf(renderer.toJSON());
-    expect(emptyText).toContain('当前账号尚未找到 Dots 工作台');
+    expect(emptyText).toContain('工作台暂未连接助理宿主');
     expect(emptyText).not.toContain('配置大模型供应商 / API Key');
-    expect(emptyText).toContain('不必额外配置 API Key');
+    expect(emptyText).toContain('无需创建工作台');
     const callsAfterEmpty = mocks.discover.mock.calls.length;
 
     // The local host creates/synchronizes its workspace session after the page opened.
@@ -132,30 +130,19 @@ it('waits for a newly synced local workspace and does not push API Key setup whe
     expect(renderer.toJSON()?.type).toBe('MockWorkspacePanel');
 });
 
-it('keeps files available when ongoing activity updates a multi-workspace directory', async () => {
-    const choices = [choice, { ...choice, sessionId: 'manager-2', workspaceId: '22222222-2222-4222-8222-222222222222' }];
+it.each([undefined, 'manager-2'])('opens one verified panel for legacy manage links (%s)', async workspace => {
+    const other = { ...choice, sessionId: 'manager-2', workspaceId: '22222222-2222-4222-8222-222222222222', dotCount: 1 };
+    mocks.params = { manage: '1', workspace };
     mocks.sessions['manager-1'] = workspaceSession;
-    vi.mocked(sync.refreshDotsSessions).mockClear();
-    let finish!: () => void;
-    mocks.discover.mockImplementation(async (deps: any) => {
-        await deps.refreshSessions();
-        if (mocks.discover.mock.calls.length > 1) await new Promise<void>(resolve => { finish = resolve; });
-        return { canceled: false, workspaces: choices, unresolved: 0 };
-    });
+    mocks.sessions['manager-2'] = { ...workspaceSession, id: other.sessionId, metadata: { testloopDots: {
+        schemaVersion: 1, kind: 'workspace', workspaceId: other.workspaceId,
+    } } };
+    mocks.discover.mockResolvedValue({ canceled: false, workspaces: [choice, other], unresolved: 0 });
     let renderer: any;
     await act(async () => { renderer = create(React.createElement(DotsEntryView)); });
-    expect(textOf(renderer.toJSON())).toContain('文件');
-    const update = async (metadataVersion: number) => {
-        mocks.sessions['manager-1'] = { ...workspaceSession, updatedAt: 100, metadataVersion };
-        await act(async () => { mocks.notify(); });
-        await act(async () => { await new Promise(resolve => setTimeout(resolve, 200)); });
-    };
-    await update(2);
-    expect(mocks.discover).toHaveBeenCalledTimes(1);
-    await update(3);
-    expect(mocks.discover).toHaveBeenCalledTimes(2);
-    expect(sync.refreshDotsSessions).toHaveBeenCalledTimes(1);
-    expect(textOf(renderer.toJSON())).toContain('文件');
-    await act(async () => { finish(); });
+    const panel = renderer.root.findByType('MockWorkspacePanel');
+    expect(panel.props.session.id).toBe(workspace ?? choice.sessionId);
+    expect(panel.props.additional).toEqual(workspace ? [] : [other]);
+    expect(textOf(renderer.toJSON())).not.toMatch(/清理|选择|删除/);
     await act(async () => { renderer.unmount(); });
 });

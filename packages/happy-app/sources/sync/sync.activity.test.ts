@@ -180,7 +180,7 @@ describe('cross-device Dot activity synchronization', () => {
             'dot-a': dotSession('dot-a', '33333333-3333-4333-8333-333333333333', { lastMessageSentAt: 2000 }),
             'dot-b': dotSession('dot-b', '44444444-4444-4444-8444-444444444444', { lastMessageSentAt: 3000 }),
         };
-        expect(dotsOrder()).toEqual(['ws', 'dot-b', 'dot-a']);
+        expect(dotsOrder()).toEqual(['dot-b', 'dot-a']);
 
         const encA = writer.getSessionEncryption('dot-a')!;
         // Meaningful message from the phone updates Dot A ahead of Dot B.
@@ -194,7 +194,7 @@ describe('cross-device Dot activity synchronization', () => {
         });
         await vi.advanceTimersByTimeAsync(200);
         expect(getSessionActivityAt(mocks.state.sessions['dot-a'])).toBe(9000);
-        expect(dotsOrder()).toEqual(['ws', 'dot-a', 'dot-b']);
+        expect(dotsOrder()).toEqual(['dot-a', 'dot-b']);
 
         // Tool call, reasoning/thinking, service notice, and turn-end do NOT bump Dot B.
         for (const [idx, raw] of [
@@ -215,7 +215,7 @@ describe('cross-device Dot activity synchronization', () => {
         }
         await vi.advanceTimersByTimeAsync(200);
         expect(getSessionActivityAt(mocks.state.sessions['dot-b'])).toBe(3000);
-        expect(dotsOrder()).toEqual(['ws', 'dot-a', 'dot-b']);
+        expect(dotsOrder()).toEqual(['dot-a', 'dot-b']);
 
         // Out-of-order older message on Dot A never rolls back its timestamp.
         await engine.handleUpdate({

@@ -1065,6 +1065,7 @@ export async function sessionUpdateDotIdentity(
     maxRetries: number = 3
 ): Promise<void> {
     await sessionUpdateMetadata(sessionId, metadata => {
+        if (readTestloopDotsMetadata(metadata)?.kind === 'workspace') throw new Error('工作台不支持重命名');
         const summary = metadata.summary && typeof metadata.summary === 'object' && !Array.isArray(metadata.summary)
             ? metadata.summary as Record<string, unknown> : {};
         const binding = metadata.testloopDots && typeof metadata.testloopDots === 'object' && !Array.isArray(metadata.testloopDots)
@@ -1107,98 +1108,6 @@ export async function sessionArchiveTestloopDot(
             ? metadata.lifecycleStateSince : Date.now();
         return { ...metadata, lifecycleState: 'archived', lifecycleStateSince };
     }, maxRetries);
-}
-
-function collectBoundDotWorkspaceSessions(workspaceSessionId: string, workspaceId: string) {
-    const sessions = storage.getState().sessions;
-    const ws = sessions[workspaceSessionId];
-    const wsBinding = readTestloopDotsMetadata(ws?.metadata);
-    if (!ws || wsBinding?.kind !== 'workspace' || wsBinding.workspaceId !== workspaceId) {
-        throw new Error('工作台绑定已变化，请刷新后再操作。');
-    }
-    const dotSessions = Object.values(sessions).filter((item) => {
-        const meta = readTestloopDotsMetadata(item.metadata);
-        return meta?.kind === 'dot' && meta.workspaceId === workspaceId && meta.workspaceSessionId === workspaceSessionId;
-    });
-    return { ws, dotSessions };
-}
-
-/** Archive a historical Dots workspace and its linked Dot sessions (keeps cloud history, reversible across re-login). */
-export async function sessionArchiveDotsWorkspace(
-    workspaceSessionId: string,
-    workspaceId: string,
-): Promise<{ archivedCount: number }> {
-    const { ws, dotSessions } = collectBoundDotWorkspaceSessions(workspaceSessionId, workspaceId);
-    const targets = [...dotSessions, ws];
-    let archivedCount = 0;
-    for (const target of targets) {
-        if (target.active) {
-            const res = await sessionArchive(target.id);
-            if (!res.success) throw new Error(res.message || '归档失败');
-        }
-        await sessionUpdateMetadata(target.id, metadata => {
-            const binding = readTestloopDotsMetadata(metadata);
-            if (!binding || binding.workspaceId !== workspaceId) {
-                throw new Error('工作台绑定已变化');
-            }
-            const lifecycleStateSince = metadata.lifecycleState === 'archived' && typeof metadata.lifecycleStateSince === 'number'
-                ? metadata.lifecycleStateSince : Date.now();
-            return { ...metadata, lifecycleState: 'archived', lifecycleStateSince };
-        });
-        archivedCount++;
-    }
-    return { archivedCount };
-}
-
-/** Restore a previously archived Dots workspace and its linked Dot sessions back into the active sidebar list. */
-export async function sessionRestoreDotsWorkspace(
-    workspaceSessionId: string,
-    workspaceId: string,
-): Promise<{ restoredCount: number }> {
-    const { ws, dotSessions } = collectBoundDotWorkspaceSessions(workspaceSessionId, workspaceId);
-    const targets = [ws, ...dotSessions];
-    let restoredCount = 0;
-    for (const target of targets) {
-        await sessionUpdateMetadata(target.id, metadata => {
-            const binding = readTestloopDotsMetadata(metadata);
-            if (!binding || binding.workspaceId !== workspaceId) {
-                throw new Error('工作台绑定已变化');
-            }
-            if (metadata.lifecycleState !== 'archived' && metadata.lifecycleState !== 'archiveRequested') return metadata;
-            const next = { ...metadata };
-            delete next.lifecycleState;
-            delete next.lifecycleStateSince;
-            return next;
-        });
-        restoredCount++;
-    }
-    return { restoredCount };
-}
-
-/**
- * Permanently delete an offline historical Dots workspace and its linked Dot sessions from the server.
- * Refuses active workspaces. Caller must present explicit confirmation describing irreversible impact.
- */
-export async function sessionDeleteDotsWorkspace(
-    workspaceSessionId: string,
-    workspaceId: string,
-): Promise<{ deletedCount: number }> {
-    const { ws, dotSessions } = collectBoundDotWorkspaceSessions(workspaceSessionId, workspaceId);
-    if (ws.active || dotSessions.some(item => item.active)) {
-        throw new Error('该工作台或关联助理当前处于活跃状态，已拒绝永久删除。请先停止对应设备或仅使用归档。');
-    }
-    const targets = [...dotSessions, ws];
-    let deletedCount = 0;
-    for (const target of targets) {
-        const res = await apiSocket.request(`/v1/sessions/${target.id}`, { method: 'DELETE' });
-        if (!res.ok && res.status !== 404) {
-            const text = await res.text().catch(() => '');
-            throw new Error(text || `删除失败（HTTP ${res.status}）`);
-        }
-        storage.getState().deleteSession(target.id);
-        deletedCount++;
-    }
-    return { deletedCount };
 }
 
 /**
@@ -1821,7 +1730,7 @@ export async function sessionArchive(
 export async function sessionDelete(sessionId: string): Promise<{ success: boolean; message?: string }> {
     const metadata = storage.getState().sessions[sessionId]?.metadata;
     if (readTestloopDotsMetadata(metadata)) {
-        return { success: false, message: 'Manage this Dot or workspace from Dots. Its Happy session and history must be preserved.' };
+        return { success: false, message: 'Dot 与工作台的会话历史受保护。' };
     }
     if (metadata?.bot) {
         return { success: false, message: 'A bot keeps one continuous conversation. Archive the bot instead.' };

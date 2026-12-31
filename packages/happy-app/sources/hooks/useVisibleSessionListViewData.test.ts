@@ -66,6 +66,11 @@ beforeEach(() => {
 });
 
 describe('useVisibleSessionListViewData', () => {
+    it('keeps the workspace header before the first assistant exists', () => {
+        mocks.data = [{ type: 'dots', sessions: [] }];
+        mocks.hideArchivedSessions = true;
+        expect(useVisibleSessionListViewData()).toEqual(mocks.data);
+    });
     it('keeps idle Dots separate and applies the archive preference to the group', () => {
         mocks.data = [{ type: 'dots', sessions: [row('idle-dot'), row('retired-dot', { archived: true })] }];
         mocks.hideArchivedSessions = true;

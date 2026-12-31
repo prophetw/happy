@@ -438,7 +438,7 @@ export function useSessionQuickActions(
     const [sleepingSession, performSleep] = useHappyAction(async () => {
         const liveSession = storage.getState().sessions[session.id] ?? session;
         if (readTestloopDotsMetadata(liveSession.metadata)) {
-            throw new HappyError('请在 Dots 工作台中管理此 Dot 或工作台。', false);
+            throw new HappyError('Dots 工作台和助理的会话历史受保护。', false);
         }
         if (isSessionDormant(liveSession)) {
             return;

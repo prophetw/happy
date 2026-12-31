@@ -145,13 +145,13 @@ const TAB_TITLES = {
 type ActiveTabType = TabType;
 
 // Header right button - varies by tab
-const HeaderRight = React.memo(({ activeTab }: { activeTab: ActiveTabType }) => {
+const HeaderRight = React.memo(({ activeTab, hasDotsGroup }: { activeTab: ActiveTabType; hasDotsGroup: boolean }) => {
     const router = useRouter();
     const { theme } = useUnistyles();
     const [sessionListGrouping, setSessionListGrouping] = useSettingMutable('sessionListGrouping');
 
     const simple = useLocalSetting('menuMode') === 'simple';
-    const dots = simple && (
+    const dots = simple && !hasDotsGroup && (
         <Pressable onPress={() => router.push('/dots')} testID="home-dots-entry"
             accessibilityRole="button" accessibilityLabel="Dots 工作台" style={styles.headerActionButton}>
             <Ionicons name="grid-outline" size={22} color={theme.colors.header.tint} />
@@ -194,7 +194,7 @@ const HeaderRight = React.memo(({ activeTab }: { activeTab: ActiveTabType }) => 
             ];
             return (
                 <View style={styles.headerActions}>
-                    {dots || <NativeSettingsMenu
+                    {simple ? dots : <NativeSettingsMenu
                         groups={viewMenuGroups}
                         anchor="top"
                         accessibilityLabel={t('sessionsFilter.title')}
@@ -203,7 +203,7 @@ const HeaderRight = React.memo(({ activeTab }: { activeTab: ActiveTabType }) => 
                             <Ionicons name="filter" size={22} color={theme.colors.header.tint} />
                         </View>
                     </NativeSettingsMenu>}
-                    <View style={styles.headerActionDivider} />
+                    {(!simple || !hasDotsGroup) && <View style={styles.headerActionDivider} />}
                     <Pressable
                         onPress={() => router.push('/settings')}
                         accessibilityLabel={t('settings.title')}
@@ -391,7 +391,7 @@ export const MainView = React.memo(({ variant }: MainViewProps) => {
             <Header
                 title={<HomeHeaderTitle title={t(TAB_TITLES[activeTab])} />}
                 headerRight={() => (
-                    <HeaderRight activeTab={activeTab} />
+                    <HeaderRight activeTab={activeTab} hasDotsGroup={!!sessionListViewData?.some(item => item.type === 'dots')} />
                 )}
                 headerLeft={() => <HeaderLogo />}
                 headerLeftGlass={Platform.OS !== 'web'}

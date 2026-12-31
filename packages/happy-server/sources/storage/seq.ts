@@ -7,8 +7,8 @@ function resolveClient(tx?: SeqClient) {
     return tx ?? db;
 }
 
-export async function allocateUserSeq(accountId: string) {
-    const user = await db.account.update({
+export async function allocateUserSeq(accountId: string, tx?: SeqClient) {
+    const user = await resolveClient(tx).account.update({
         where: { id: accountId },
         select: { seq: true },
         data: { seq: { increment: 1 } }
