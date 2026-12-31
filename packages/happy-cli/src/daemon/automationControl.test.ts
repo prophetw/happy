@@ -249,10 +249,10 @@ describe('launch options: catalog discovery and owner allowlist enforcement', ()
         const reply = await s.control({ version: 1, operation: 'options' }) as any;
         expect(reply.defaultAgent).toBe('codex');
         const codex = reply.agents.find((a: any) => a.agent === 'codex');
-        expect(codex).toMatchObject({ defaultModel: 'gpt-6.2-sol', defaultPermissionMode: 'default', defaultEffort: 'max' });
+        expect(codex).toMatchObject({ defaultModel: 'gpt-6.1-sol', defaultPermissionMode: 'default', defaultEffort: '' });
         expect(codex.models).toEqual(expect.arrayContaining(['gpt-6.2-sol', 'gpt-6.1-sol']));
         expect(codex.efforts).toContain('max');
-        expect(reply.agents.find((a: any) => a.agent === 'claude').defaultEffort).toBe('max');
+        expect(reply.agents.find((a: any) => a.agent === 'claude').defaultEffort).toBe('');
     });
     it('spawns with resolved allowlisted overrides and echoes the selection in the receipt', async () => {
         const s = optionSetup(policy);
@@ -295,17 +295,17 @@ describe('launch options: catalog discovery and owner allowlist enforcement', ()
             expect(await s.control({ ...create, options })).toMatchObject({ errorCode: expect.stringMatching(/OPTION_DENIED|INVALID_REQUEST_OR_JOURNAL_UNAVAILABLE/) });
         }
         expect(s.spawn).not.toHaveBeenCalled();
-        expect(await s.control(create)).toMatchObject({ state: 'confirmed', options: { agent: 'codex', model: 'gpt-6.2-sol', permissionMode: 'default', effort: 'max' } });
+        expect(await s.control(create)).toMatchObject({ state: 'confirmed', options: { agent: 'codex', model: 'gpt-6.1-sol', permissionMode: 'default', effort: '' } });
         const noPolicy = optionSetup(undefined);
         expect(await noPolicy.control({ ...create, options: { permissionMode: 'yolo' } })).toMatchObject({ errorCode: 'OPTION_DENIED' });
         expect(noPolicy.spawn).not.toHaveBeenCalled();
     });
-    it('defaults an ordinary Claude launch to max and keeps an explicit lower level', async () => {
+    it('leaves ordinary Claude effort unset and keeps an explicit level', async () => {
         const s = optionSetup(policy);
         const base = { agent: 'claude', model: 'claude-opus-5', permissionMode: 'acceptEdits' };
         expect(await s.control({ ...create, requestID: 'rc1', options: base }))
-            .toMatchObject({ state: 'confirmed', options: { ...base, effort: 'max' } });
-        expect(s.spawn).toHaveBeenLastCalledWith('/fixture', { ...base, effort: 'max' },
+            .toMatchObject({ state: 'confirmed', options: { ...base, effort: '' } });
+        expect(s.spawn).toHaveBeenLastCalledWith('/fixture', { ...base, effort: '' },
             undefined, expect.objectContaining({ binding: expect.anything() }));
         expect(await s.control({ ...create, requestID: 'rc2', options: { ...base, effort: 'medium' } }))
             .toMatchObject({ state: 'confirmed', options: { ...base, effort: 'medium' } });
@@ -341,13 +341,14 @@ describe('launch options: catalog discovery and owner allowlist enforcement', ()
             { agent: 'codex', hiddenModels: ['gpt-6.1-sol'], hiddenEfforts: { 'gpt-6-sol': ['high'] } },
         ] };
         const control = createAutomationControl({ ...s, options: async () => ({ defaultAgent: 'codex', catalog, policy: workerPolicy, dispatchModels }) });
-        expect(await control(create)).toMatchObject({ state: 'confirmed', options: { agent: 'codex', model: 'gpt-6-sol', effort: 'low' } });
-        expect(s.spawn).toHaveBeenLastCalledWith('/fixture', { agent: 'codex', model: 'gpt-6-sol', permissionMode: 'default', effort: 'low' },
-            undefined, expect.objectContaining({ binding: expect.anything() }));
+        expect(await control(create)).toMatchObject({ errorCode: 'OPTION_DENIED' });
+        expect(s.spawn).not.toHaveBeenCalled();
         expect(await control({ ...create, requestID: 'r-hidden-model', options: { model: 'gpt-6.1-sol' } }))
             .toMatchObject({ errorCode: 'OPTION_DENIED' });
-        expect(await control({ ...create, requestID: 'r-hidden-effort', options: { model: 'gpt-6-sol', effort: 'high' } }))
-            .toMatchObject({ errorCode: 'OPTION_DENIED' });
+        expect(await control({ ...create, requestID: 'r-legacy-effort', options: { model: 'gpt-6-sol', effort: 'high' } }))
+            .toMatchObject({ state: 'confirmed', options: { model: 'gpt-6-sol', effort: 'high' } });
+        expect(s.spawn).toHaveBeenLastCalledWith('/fixture', { agent: 'codex', model: 'gpt-6-sol', permissionMode: 'default', effort: 'high' },
+            undefined, expect.objectContaining({ binding: expect.anything() }));
         expect(s.spawn).toHaveBeenCalledTimes(1);
         expect(await control({ ...create, requestID: 'r-visible', options: { model: 'gpt-6-sol', effort: 'low' } }))
             .toMatchObject({ state: 'confirmed', options: { model: 'gpt-6-sol', effort: 'low' } });
@@ -357,7 +358,7 @@ describe('launch options: catalog discovery and owner allowlist enforcement', ()
 it('passes only fixed task-local environment keys without changing launch permissions', async()=>{
     const s=setup(),environment={TMPDIR:'/fixture/task-temp',HAPPY_TASK_ID:'task-a',HAPPY_TASK_PORT:'20001',HAPPY_TASK_ROOT:'/fixture',HAPPY_TASK_TITLE:'可读任务'};
     expect(await s.control({...create,taskEnvironment:environment})).toMatchObject({state:'confirmed'});
-    expect(s.spawn.mock.calls[0].slice(0, 3)).toEqual(['/fixture',{agent:'codex',model:'gpt-6.2-sol',permissionMode:'default',effort:'max'},environment]);
+    expect(s.spawn.mock.calls[0].slice(0, 3)).toEqual(['/fixture',{agent:'codex',model:'default',permissionMode:'default',effort:''},environment]);
     expect(await s.control({...create,taskEnvironment:{...environment,HAPPY_TASK_TITLE:'另一标题'}})).toMatchObject({errorCode:'REQUEST_ID_CONFLICT'});
     expect(s.spawn).toHaveBeenCalledTimes(1);
     for(const file of readdirSync(s.directory))expect(readFileSync(join(s.directory,file),'utf8')).not.toContain('可读任务');
