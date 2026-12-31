@@ -773,19 +773,19 @@ it('resumes a parked session whose permissionMode came from account dispatch def
     expect(revokedTask).toMatchObject({ state: 'failed', reason: 'authorization_revoked', dispatched: false });
 }, 25000);
 
-it('dispatches exactly once per confirmed stream-only AGY input across running, stopped and parked sessions', async () => {
+it('dispatches exactly once per confirmed AGY input across running, stopped and parked sessions', async () => {
     const f = fixture();
     const { buildAutomationCatalog } = await import(/* @vite-ignore */ new URL('./automationOptions.ts', cliSource).href);
     const model = 'Gemini 4 Neon (High)';
     const options = { agent: 'agy', model, effort: 'high' };
     const expected = { ...options, permissionMode: 'bypassPermissions' };
     const entry = buildAutomationCatalog({
-        cliAvailability: { agy: true }, agyRequiresBypass: true,
+        cliAvailability: { agy: true },
         agyModels: { options: [{ code: model, value: model }], currentCode: model },
     })[0];
     const agy = { ...entry, models: entry.models.map((v: { key: string }) => v.key),
         permissionModes: entry.permissionModes.map((v: { key: string }) => v.key) };
-    expect(agy).toMatchObject({ permissionModes: ['bypassPermissions'], defaultPermissionMode: 'default', modelEfforts: { [model]: ['high'] } });
+    expect(agy).toMatchObject({ permissionModes: ['default', 'bypassPermissions'], defaultPermissionMode: 'default', modelEfforts: { [model]: ['high'] } });
     const policy = { version: 1, agents: [{ agent: 'agy', modelSource: 'machine', models: [], permissionModes: ['default', 'bypassPermissions'] }] };
     const grant = { ...f.grant('grant-a'), options: { agents: [{ agent: 'agy', models: [model], permissionModes: ['default', 'bypassPermissions'] }] } };
     const owner = { agent: 'agy', hiddenModels: [] as string[], hiddenEfforts: {} as Record<string, string[]>,
@@ -853,6 +853,8 @@ it('dispatches exactly once per confirmed stream-only AGY input across running, 
         return receipt;
     };
     for (const [i, phase] of ['first', 'followup', 'stopped', 'parked'].entries()) {
+        // Old effort visibility records do not revoke a confirmed session.
+        if (phase === 'followup') owner.hiddenEfforts = { [model]: ['high'] };
         if (i >= 2) {
             parked = phase === 'parked';
             process.kill(-f.session(sessionID).metadata.hostPid, 'SIGTERM');
@@ -891,8 +893,6 @@ it('dispatches exactly once per confirmed stream-only AGY input across running, 
     owner.hiddenModels = [model];
     await denied('hidden-model');
     owner.hiddenModels = [];
-    owner.hiddenEfforts = { [model]: ['high'] };
-    await denied('hidden-effort');
     owner.hiddenEfforts = {};
     agy.modelEfforts[model] = ['low'];
     await denied('effort-removed');
