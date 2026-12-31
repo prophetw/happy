@@ -530,17 +530,23 @@ export function DotSessionContent({ session, metadata, active, children, search,
         const Frame = taskModal ? SafeAreaView : View;
         const size = { maxHeight: '90%', width: '100%', maxWidth: 620, borderRadius: 18, backgroundColor: colors.surface } as const;
         const body = <Frame style={{ flex: 1, backgroundColor: '#00000066', padding: 18, justifyContent: 'center', alignItems: 'center' }}>
-            {taskModal && narrowIos ? <View accessibilityViewIsModal style={size}>
-                <Text accessibilityRole="header" accessibilityLabel={title} numberOfLines={2}
-                    style={[heading, { paddingHorizontal: 18, paddingTop: 14, paddingBottom: 8 }]}>{title}</Text>
-                <ScrollView contentInsetAdjustmentBehavior="never" keyboardShouldPersistTaps="handled"
-                    style={{ flexGrow: 0, flexShrink: 1 }} contentContainerStyle={{ paddingHorizontal: 18, paddingVertical: 12, gap: 12 }}>
-                    {content}
-                </ScrollView>
-                <View style={{ paddingHorizontal: 18, paddingVertical: 12, gap: 8, borderTopWidth: 1, borderTopColor: colors.divider }}>
-                    {taskModal.footer}
+            {taskModal ? <View accessibilityViewIsModal style={size}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, padding: 16, paddingBottom: 12 }}>
+                    <Text style={[muted, { flex: 1 }]}>工作详情</Text>
                     {action('关闭', onClose)}
                 </View>
+                <ScrollView contentInsetAdjustmentBehavior="never" keyboardShouldPersistTaps="handled"
+                    style={{ flexGrow: 0, flexShrink: 1 }} contentContainerStyle={{
+                        paddingHorizontal: narrowIos ? 18 : 24, paddingBottom: narrowIos ? 12 : 24, gap: narrowIos ? 12 : 18,
+                    }}>
+                    <Text accessibilityRole="header" style={heading}>{title}</Text>
+                    {content}
+                    {!narrowIos && action('关闭', onClose)}
+                </ScrollView>
+                {narrowIos && <View style={{ paddingHorizontal: 18, paddingVertical: 12, gap: 8, borderTopWidth: 1, borderTopColor: colors.divider }}>
+                    {taskModal.footer}
+                    {action('关闭', onClose)}
+                </View>}
             </View> : <ScrollView contentInsetAdjustmentBehavior="never" keyboardShouldPersistTaps="handled" accessibilityViewIsModal
                 style={[size, menu && { maxWidth: 380, flexGrow: 0 }]} contentContainerStyle={{ padding: 24, gap: menu ? 8 : 18 }}>
                 <Text accessibilityRole="header" style={heading}>{title}</Text>{content}{action('关闭', onClose)}
