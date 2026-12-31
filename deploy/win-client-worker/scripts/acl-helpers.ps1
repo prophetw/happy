@@ -384,39 +384,7 @@ function Get-LoopbackPortOwnerInfo([int]$Port) {
 }
 
 function Find-HappyInstanceLaunchers([string]$InstallDir) {
-    $fullDir = [System.IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
-    $serverScript = [System.IO.Path]::GetFullPath((Join-Path $fullDir "launcher\server.mjs"))
-    $configFile = [System.IO.Path]::GetFullPath((Join-Path $fullDir "config.json"))
-    $pidFile = Join-Path $fullDir "launcher.pid"
-    $recordedPid = $null
-    if (Test-Path -LiteralPath $pidFile -PathType Leaf) {
-        $rawPid = (Get-Content -Raw -ErrorAction SilentlyContinue $pidFile)
-        if ($rawPid -and $rawPid.Trim() -match '^\d+$') { $recordedPid = [int]$rawPid.Trim() }
-    }
-    $found = @()
-    try {
-        $procs = @(Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" -ErrorAction Stop)
-        foreach ($proc in $procs) {
-            if ([int]$proc.ProcessId -eq $PID) { continue }
-            $cmd = if ($proc.CommandLine) { [string]$proc.CommandLine } else { "" }
-            $matchesScript = ($cmd.IndexOf($serverScript, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
-            $matchesConfig = ($cmd.IndexOf("server.mjs", [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -and $cmd.IndexOf($configFile, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
-            if ($matchesScript -or $matchesConfig -or ($null -ne $recordedPid -and [int]$proc.ProcessId -eq $recordedPid -and $cmd.IndexOf("server.mjs", [System.StringComparison]::OrdinalIgnoreCase) -ge 0)) {
-                $found += [PSCustomObject]@{
-                    ProcessId   = [int]$proc.ProcessId
-                    CommandLine = $cmd
-                }
-            }
-        }
-    } catch {
-        if ($null -ne $recordedPid) {
-            $p = Get-Process -Id $recordedPid -ErrorAction SilentlyContinue
-            if ($p -and $p.ProcessName -ieq "node") {
-                $found += [PSCustomObject]@{ ProcessId = $recordedPid; CommandLine = "" }
-            }
-        }
-    }
-    return @($found)
+    (Inspect-HappyInstanceProcesses $InstallDir).LauncherProcesses
 }
 
 function Inspect-HappyInstanceProcesses([string]$TargetInstallDir) {
@@ -453,8 +421,13 @@ function Inspect-HappyInstanceProcesses([string]$TargetInstallDir) {
         if ($rawWPid -and ($rawWPid.Trim() -match '^\d+$')) { $recordedWorkerPid = [int]$rawWPid.Trim() }
     }
 
-    $allProcs = @()
-    try { $allProcs = @(Get-CimInstance Win32_Process -ErrorAction Stop) } catch { $allProcs = @() }
+    # PID files are hints only. Match the bundled executable, entry point and config as complete arguments.
+    $node = Join-Path $fullDir 'runtime-win\node.exe'
+    $nodeArg = '^"?' + [regex]::Escape($node) + '"?\s+"?'
+    $configArg = '\s+--config\s+"?' + [regex]::Escape($configFile) + '"?(?:\s|$)'
+    $launcherPattern = $nodeArg + [regex]::Escape($serverScript) + '"?' + $configArg
+    $workerPattern = $nodeArg + [regex]::Escape($workerScript) + '"?\s+run' + $configArg
+    $allProcs = @(Get-CimInstance Win32_Process -ErrorAction Stop)
 
     $byPid = @{}
     $byParent = @{}
@@ -476,10 +449,7 @@ function Inspect-HappyInstanceProcesses([string]$TargetInstallDir) {
         $exe = if ($proc.ExecutablePath) { [string]$proc.ExecutablePath } else { "" }
         $cmd = if ($proc.CommandLine) { [string]$proc.CommandLine } else { "" }
         $exeUnderDir = ($exe.Length -gt 0 -and $exe.StartsWith($dirPrefix, [System.StringComparison]::OrdinalIgnoreCase))
-        $isHostedDot = (
-            ($cmd.IndexOf($hostedDotScript, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or
-            (($cmd.IndexOf("happy-hosted-dot.mjs", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -and ($cmd.IndexOf($dotsPrefix, [System.StringComparison]::OrdinalIgnoreCase) -ge 0))
-        )
+        $isHostedDot = $exe -eq $node -and $cmd -match ($nodeArg + [regex]::Escape($hostedDotScript) + '"?(?:\s|$)')
         if ($isHostedDot) {
             [void]$hostedDotRoots.Add($pidInt)
             continue
@@ -503,7 +473,7 @@ function Inspect-HappyInstanceProcesses([string]$TargetInstallDir) {
         $cur = $queue.Dequeue()
         if ($byParent.ContainsKey($cur)) {
             foreach ($childPid in $byParent[$cur]) {
-                if ($hostedDotTreePids.Add($childPid)) { $queue.Enqueue($childPid) }
+                if ($byPid[$childPid].CreationDate -ge $byPid[$cur].CreationDate -and $hostedDotTreePids.Add($childPid)) { $queue.Enqueue($childPid) }
             }
         }
     }
@@ -543,36 +513,11 @@ function Inspect-HappyInstanceProcesses([string]$TargetInstallDir) {
         $cmd = if ($proc.CommandLine) { [string]$proc.CommandLine } else { "" }
         $exeUnderDir = ($exe.Length -gt 0 -and $exe.StartsWith($dirPrefix, [System.StringComparison]::OrdinalIgnoreCase))
 
-        $isDesktop = (
-            ($exe.Length -gt 0 -and ($exe.Equals($desktopExeRoot, [System.StringComparison]::OrdinalIgnoreCase) -or $exe.Equals($desktopExeSub, [System.StringComparison]::OrdinalIgnoreCase))) -or
-            ($proc.Name -ieq "HappyDesktop.exe" -and $cmd.IndexOf($fullDir, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
-        )
-        $cmdTargetsLauncher = (
-            ($cmd.IndexOf($serverScript, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or
-            (($cmd.IndexOf("server.mjs", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -and ($cmd.IndexOf($configFile, [System.StringComparison]::OrdinalIgnoreCase) -ge 0))
-        )
-        $cmdTargetsWorker = (
-            ($cmd.IndexOf($workerScript, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or
-            (($cmd.IndexOf("worker-bootstrap.mjs", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -and ($cmd.IndexOf($configFile, [System.StringComparison]::OrdinalIgnoreCase) -ge 0))
-        )
-        $isRecordedLauncher = ($null -ne $recordedLauncherPid -and $pidInt -eq $recordedLauncherPid -and ($exeUnderDir -or $cmdTargetsLauncher))
-        $isRecordedWorker = ($null -ne $recordedWorkerPid -and $pidInt -eq $recordedWorkerPid -and ($exeUnderDir -or $cmdTargetsWorker))
-        $isOrphanHostedGateway = (
-            -not $activeTaskTreePids.Contains($pidInt) -and
-            ($cmd.IndexOf("assistant-hosted-", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -and
-            ($cmd.IndexOf($dotsPrefix, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
-        )
-        $parentAlive = $byPid.ContainsKey([int]$proc.ParentProcessId)
-        $isOrphanHostedCodex = (
-            -not $activeTaskTreePids.Contains($pidInt) -and
-            ($proc.Name -ieq "codex.exe" -or $proc.Name -ieq "codex-code-mode-host.exe") -and
-            $exeUnderDir -and
-            (
-                ($cmd.IndexOf($codexDotsPrefix, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or
-                ($cmd.IndexOf($dotsPrefix, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or
-                ((-not $parentAlive) -and ($cmd.IndexOf("app-server", [System.StringComparison]::OrdinalIgnoreCase) -ge 0))
-            )
-        )
+        $isDesktop = $exe -eq $desktopExeRoot -or $exe -eq $desktopExeSub
+        $cmdTargetsLauncher = $exe -eq $node -and $cmd -match $launcherPattern
+        $cmdTargetsWorker = $exe -eq $node -and $cmd -match $workerPattern
+        $isOrphanHostedGateway = $exe -eq $node -and $cmd.Contains("assistant-hosted-") -and $cmd.Contains($dotsPrefix)
+        $isOrphanHostedCodex = $exeUnderDir -and $proc.Name -eq 'codex.exe' -and $cmd.Contains($codexDotsPrefix)
         $isDetachedHappyTask = (
             $activeTaskTreePids.Contains($pidInt) -or (
                 $exeUnderDir -and -not $hostedDotTreePids.Contains($pidInt) -and ($proc.Name -ieq "codex.exe")
@@ -581,6 +526,7 @@ function Inspect-HappyInstanceProcesses([string]$TargetInstallDir) {
 
         $entry = [PSCustomObject]@{
             ProcessId       = $pidInt
+            Created         = $proc.CreationDate
             ParentProcessId = [int]$proc.ParentProcessId
             Name            = [string]$proc.Name
             ExecutablePath  = $exe
@@ -589,9 +535,9 @@ function Inspect-HappyInstanceProcesses([string]$TargetInstallDir) {
 
         if ($isDesktop) {
             $desktopProcs += $entry
-        } elseif ($isRecordedLauncher -or ($cmdTargetsLauncher -and ($exeUnderDir -or ($proc.Name -ieq "node.exe")))) {
+        } elseif ($cmdTargetsLauncher) {
             $launcherProcs += $entry
-        } elseif ($isRecordedWorker -or ($cmdTargetsWorker -and ($exeUnderDir -or ($proc.Name -ieq "node.exe")))) {
+        } elseif ($cmdTargetsWorker) {
             $workerProcs += $entry
         } elseif ($hostedDotRoots.Contains($pidInt)) {
             $hostedDotRootEntries += $entry
@@ -625,7 +571,7 @@ function Stop-HappyInstanceDesktopGracefully([string]$TargetInstallDir, [int]$Wa
     }
     if (Test-Path -LiteralPath $desktopExe -PathType Leaf) {
         try {
-            $quitProc = Start-Process -FilePath $desktopExe -ArgumentList @("--install-dir", $TargetInstallDir, "--quit-desktop") -WindowStyle Hidden -PassThru -ErrorAction Stop
+            $quitProc = Start-Process -FilePath $desktopExe -ArgumentList @("--install-dir", ('"' + $TargetInstallDir + '"'), "--quit-desktop") -WindowStyle Hidden -PassThru -ErrorAction Stop
             if ($quitProc) { [void]$quitProc.WaitForExit([Math]::Max(1000, $WaitSeconds * 1000)) }
         } catch {}
     }
@@ -636,4 +582,66 @@ function Stop-HappyInstanceDesktopGracefully([string]$TargetInstallDir, [int]$Wa
         Start-Sleep -Milliseconds 250
     }
     return ((@((Inspect-HappyInstanceProcesses $TargetInstallDir).DesktopProcesses)).Count -eq 0)
+}
+
+function Get-HappyDaemonPort($InstallDir, $WorkerIds) {
+    $path = Join-Path $InstallDir 'state\happy\daemon.state.json'
+    if (-not $WorkerIds -or -not (Test-Path -LiteralPath $path)) { return }
+    $ds = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($ds.pid -in $WorkerIds -and $ds.httpPort -ge 1024 -and $ds.httpPort -le 65535) {
+        $conn = Get-NetTCPConnection -LocalPort $ds.httpPort -State Listen -ErrorAction SilentlyContinue |
+            Where-Object { $_.LocalAddress -in '127.0.0.1','0.0.0.0','::' -and $_.OwningProcess -eq $ds.pid }
+        if ($conn) { return [int]$ds.httpPort }
+    }
+}
+
+function Test-HappyActiveTasks($InstallDir, $Processes) {
+    if ($Processes.ActiveTaskProcesses.Count) { return $true }
+    $daemonPort = Get-HappyDaemonPort $InstallDir $Processes.WorkerProcesses.ProcessId
+    if ($daemonPort) {
+        $list = Invoke-RestMethod -Uri "http://127.0.0.1:$daemonPort/list" -Method Post -ContentType 'application/json' -Body '{}' -MaximumRedirection 0 -TimeoutSec 3
+        if ($list.children.Count) { return $true }
+    }
+    $status = Join-Path $InstallDir 'state\dot-status.json'
+    if (Test-Path -LiteralPath $status) {
+        $dot = Get-Content -LiteralPath $status -Encoding UTF8 -Raw | ConvertFrom-Json
+        if ($dot.pid -in $Processes.WorkerProcesses.ProcessId) {
+            if ($dot.executions -and @($dot.executions.PSObject.Properties).Count) { return $true }
+            if ($dot.phases -and 'running' -in $dot.phases.PSObject.Properties.Value) { return $true }
+        }
+    }
+    return $false
+}
+
+function Assert-HappyNativePaths($Root, $Config) {
+    $Root = [IO.Path]::GetFullPath($Root).TrimEnd('\')
+    if ($Root -notmatch '^[a-z]:\\.' -or $Root -in @($env:USERPROFILE,$env:WINDIR,$env:LOCALAPPDATA,$env:ProgramFiles) -or
+        $Config.runtimeMode -ne 'windows' -or $Config.windowsStateDir -ne "$Root\state" -or
+        $Config.windowsRuntimeDir -ne "$Root\runtime-win" -or $Config.windowsWorkerDir -ne "$Root\worker-win") {
+        throw "INSTANCE_PATH_MISMATCH: $Root"
+    }
+    foreach ($path in @($Root,"$Root\config.json","$Root\state","$Root\state\dots","$Root\state\happy","$Root\scripts","$Root\worker-win","$Root\runtime-win","$Root\launcher")) {
+        if ((Test-Path -LiteralPath $path) -and (Test-IsReparsePoint (Get-Item -LiteralPath $path -Force))) {
+            throw "UNSAFE_REPARSE_POINT: $path"
+        }
+    }
+}
+
+function Assert-HappyProgramDirs($Root, $Project) {
+    $pending = New-Object 'System.Collections.Generic.Stack[string]'
+    foreach ($name in 'launcher','scripts','runtime-win','worker-win') {
+        $path = "$Root\$name"
+        if ($Project -eq $path -or $Project.StartsWith($path + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            throw "WORKSPACE_OVERLAP: $path"
+        }
+        if ([IO.Directory]::Exists($path)) { $pending.Push($path) }
+    }
+    while ($pending.Count) {
+        $dir = [IO.DirectoryInfo]::new($pending.Pop())
+        if (Test-IsReparsePoint $dir) { throw "UNSAFE_REPARSE_POINT: $dir" }
+        if ([IO.File]::Exists("$dir\HappyDesktop.exe") -and [IO.File]::Exists("$dir\config.json")) {
+            throw "NESTED_INSTALLATION: $dir"
+        }
+        foreach ($child in $dir.EnumerateDirectories()) { $pending.Push($child.FullName) }
+    }
 }

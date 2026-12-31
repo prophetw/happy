@@ -227,7 +227,17 @@ fn ensure_main_window(
     let popup_install_dir = state.install_dir.clone();
     let popup_fallback_inst = state.fallback_instance.clone();
 
+    let manage = MenuItem::with_id(app, "manage_instance", "本机服务管理", true, None::<&str>)
+        .map_err(|e| e.to_string())?;
+    let menu = Menu::with_items(app, &[&manage]).map_err(|e| e.to_string())?;
     let builder = WebviewWindowBuilder::new(app, MAIN_WINDOW_LABEL, webview_url)
+        .menu(menu)
+        .on_menu_event(|win, event| {
+            if event.id().as_ref() == "manage_instance" {
+                let app = win.app_handle();
+                let _ = ensure_control_window(app, &app.state::<DesktopState>(), true);
+            }
+        })
         .title(format!("Happy ({})", cfg.instance_name))
         .inner_size(1360.0, 860.0)
         .min_inner_size(760.0, 520.0)
@@ -375,6 +385,11 @@ fn trigger_quit_and_stop(app: &AppHandle) {
             });
             return;
         }
+        if !res.ok {
+            let _ = ensure_control_window(&app_h, &state, true);
+            let _ = app_h.emit_to(CONTROL_WINDOW_LABEL, "desktop:service-result", &res);
+            return;
+        }
         append_desktop_log(&state.install_dir, "INFO", "Stopped local service and exiting Desktop shell");
         state.quitting.store(true, Ordering::SeqCst);
         app_h.exit(0);
@@ -463,6 +478,33 @@ async fn restart_local_service(
     let snap = collect_full_status(&state.install_dir, state.fallback_instance.as_deref(), false).await;
     update_tray_display(&app, &state, &snap);
     Ok(res)
+}
+
+// Only the bundled control window can request removal. The helper outlives
+// this executable and asks the instance listener to close it after preflight.
+#[tauri::command]
+async fn uninstall_local_client(
+    webview: Webview,
+    state: State<'_, DesktopState>,
+    confirmed: bool,
+) -> Result<(), String> {
+    require_trusted_control(&webview)?;
+    let root = &state.install_dir;
+    let script = root.join("scripts").join("uninstall.ps1");
+    if !confirmed || !script.is_file() || state.resolved_config().runtime_mode != "windows" {
+        return Err("请确认原生实例和安装目录，缺少卸载脚本时请原目录重装。".into());
+    }
+    let mut cmd = std::process::Command::new("powershell.exe");
+    cmd.current_dir(std::env::temp_dir())
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(script).args(["-Confirmed", "-ShowResult"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x00000010); // CREATE_NEW_CONSOLE
+    }
+    cmd.spawn().map_err(|e| format!("无法打开卸载窗口，请双击卸载命令。{e}"))?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -688,7 +730,7 @@ async fn quit_and_stop_service(
         force.unwrap_or(false),
     )
     .await;
-    if res.requires_confirmation {
+    if !res.ok {
         return Ok(res);
     }
     state.quitting.store(true, Ordering::SeqCst);
@@ -790,6 +832,7 @@ fn main() {
             start_local_service,
             stop_local_service,
             restart_local_service,
+            uninstall_local_client,
             repair_local_acl,
             select_and_save_project_dir,
             save_project_dir_manual,
@@ -824,7 +867,7 @@ fn main() {
                 None::<&str>,
             )?;
             let open_main = MenuItem::with_id(app, "open_main", "打开 Happy", true, None::<&str>)?;
-            let open_control = MenuItem::with_id(app, "open_control", "本机状态与设置", true, None::<&str>)?;
+            let open_control = MenuItem::with_id(app, "open_control", "本机服务管理与卸载", true, None::<&str>)?;
             let hide_bg = MenuItem::with_id(app, "hide_background", "后台运行（隐藏窗口）", true, None::<&str>)?;
             let sep1 = PredefinedMenuItem::separator(app)?;
             let start_svc = MenuItem::with_id(app, "start_service", "启动本机服务", true, None::<&str>)?;
@@ -939,66 +982,29 @@ fn main() {
                         hide_window(app_h, MAIN_WINDOW_LABEL);
                         hide_window(app_h, CONTROL_WINDOW_LABEL);
                     }
-                    "start_service" => {
+                    action @ ("start_service" | "restart_service" | "stop_service") => {
+                        let st = app_h.state::<DesktopState>();
+                        let _ = ensure_control_window(app_h, &st, true);
                         let ah = app_h.clone();
+                        let action = action.to_owned();
                         tauri::async_runtime::spawn(async move {
                             let st = ah.state::<DesktopState>();
-                            let _ = start_service_explicit(&st.install_dir, st.fallback_instance.as_deref(), false).await;
-                            let snap = collect_full_status(&st.install_dir, st.fallback_instance.as_deref(), false).await;
+                            let dir = &st.install_dir;
+                            let instance = st.fallback_instance.as_deref();
+                            let res = match action.as_str() {
+                                "start_service" => start_service_explicit(dir, instance, false).await,
+                                "restart_service" => restart_service_safe(dir, instance, false).await,
+                                _ => stop_service_safe(dir, instance, false, false).await,
+                            };
+                            if res.requires_confirmation {
+                                let _ = ah.emit_to(CONTROL_WINDOW_LABEL, "desktop:confirm-action",
+                                    serde_json::json!({ "action": action, "message": res.message }));
+                            } else {
+                                let _ = ah.emit_to(CONTROL_WINDOW_LABEL, "desktop:service-result", &res);
+                            }
+                            let snap = collect_full_status(dir, instance, false).await;
                             update_tray_display(&ah, &st, &snap);
                             let _ = ah.emit_to(CONTROL_WINDOW_LABEL, "desktop:status-updated", &snap);
-                        });
-                    }
-                    "restart_service" => {
-                        let ah = app_h.clone();
-                        tauri::async_runtime::spawn(async move {
-                            let st = ah.state::<DesktopState>();
-                            let res = restart_service_safe(&st.install_dir, st.fallback_instance.as_deref(), false).await;
-                            if res.requires_confirmation {
-                                let _ = ah.run_on_main_thread({
-                                    let ac = ah.clone();
-                                    let rc = res.clone();
-                                    move || {
-                                        let s = ac.state::<DesktopState>();
-                                        let _ = ensure_control_window(&ac, &s, true);
-                                        let _ = ac.emit_to(CONTROL_WINDOW_LABEL, "desktop:confirm-action", serde_json::json!({
-                                            "action": "restart_service",
-                                            "message": rc.message,
-                                            "activeTasks": rc.active_tasks,
-                                        }));
-                                    }
-                                });
-                            } else {
-                                let snap = collect_full_status(&st.install_dir, st.fallback_instance.as_deref(), false).await;
-                                update_tray_display(&ah, &st, &snap);
-                                let _ = ah.emit_to(CONTROL_WINDOW_LABEL, "desktop:status-updated", &snap);
-                            }
-                        });
-                    }
-                    "stop_service" => {
-                        let ah = app_h.clone();
-                        tauri::async_runtime::spawn(async move {
-                            let st = ah.state::<DesktopState>();
-                            let res = stop_service_safe(&st.install_dir, st.fallback_instance.as_deref(), false, false).await;
-                            if res.requires_confirmation {
-                                let _ = ah.run_on_main_thread({
-                                    let ac = ah.clone();
-                                    let rc = res.clone();
-                                    move || {
-                                        let s = ac.state::<DesktopState>();
-                                        let _ = ensure_control_window(&ac, &s, true);
-                                        let _ = ac.emit_to(CONTROL_WINDOW_LABEL, "desktop:confirm-action", serde_json::json!({
-                                            "action": "stop_service",
-                                            "message": rc.message,
-                                            "activeTasks": rc.active_tasks,
-                                        }));
-                                    }
-                                });
-                            } else {
-                                let snap = collect_full_status(&st.install_dir, st.fallback_instance.as_deref(), false).await;
-                                update_tray_display(&ah, &st, &snap);
-                                let _ = ah.emit_to(CONTROL_WINDOW_LABEL, "desktop:status-updated", &snap);
-                            }
                         });
                     }
                     "check_update" => {

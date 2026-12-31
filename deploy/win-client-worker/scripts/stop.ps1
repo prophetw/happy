@@ -1,98 +1,101 @@
-param(
+﻿param(
     [string]$InstallDir = "",
     [switch]$LauncherOnly,
     [switch]$WorkerOnly,
-    [switch]$PreserveWorkerIntent
+    [switch]$PreserveWorkerIntent,
+    [switch]$TasksConfirmed
 )
-
-$ErrorActionPreference = "Continue"
-
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new()
+. (Join-Path $PSScriptRoot 'acl-helpers.ps1')
 if (-not $InstallDir) { $InstallDir = Split-Path -Parent $PSScriptRoot }
-$InstallDir = [System.IO.Path]::GetFullPath($InstallDir)
-$configPath = Join-Path $InstallDir "config.json"
+$InstallDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
+$configPath = Join-Path $InstallDir 'config.json'
+$cfg = Get-Content -LiteralPath $configPath -Raw -Encoding UTF8 | ConvertFrom-Json
+if ($LauncherOnly -and $WorkerOnly) { throw '不能同时指定 LauncherOnly 和 WorkerOnly。' }
+if ($cfg.runtimeMode -eq 'windows') { Assert-HappyNativePaths $InstallDir $cfg }
+elseif ($cfg.runtimeMode -ne 'wsl2') { throw '无法确认实例运行模式，已中止。' }
 
-. (Join-Path $PSScriptRoot "acl-helpers.ps1")
+function Stop-VerifiedProcess($Entry) {
+    $proc = Get-Process -Id $Entry.ProcessId -ErrorAction SilentlyContinue
+    if (-not $proc) { return }
+    # Hold the handle across revalidation. Never kill by PID file or process tree.
+    $null = $proc.Handle
+    $current = Get-CimInstance Win32_Process -Filter "ProcessId=$($Entry.ProcessId)"
+    if (-not $current) { return }
+    if ($current.CreationDate -ne $Entry.Created -or $current.ExecutablePath -ne $Entry.ExecutablePath -or
+        $current.CommandLine -ne $Entry.CommandLine) { throw "进程身份已变化，已中止。PID $($Entry.ProcessId)" }
+    $proc.Kill()
+    if (-not $proc.WaitForExit(5000)) { throw "进程未退出，稍后重试。PID $($Entry.ProcessId)" }
+}
 
-$stopLauncher = (-not $WorkerOnly)
-$stopWorker = (-not $LauncherOnly)
-
-if ($stopLauncher) {
-    $stoppedPids = New-Object System.Collections.Generic.List[int]
-    $launchers = @(Find-HappyInstanceLaunchers $InstallDir)
-    foreach ($lp in $launchers) {
+$before = Inspect-HappyInstanceProcesses $InstallDir
+if (-not $LauncherOnly -and -not $TasksConfirmed -and (Test-HappyActiveTasks $InstallDir $before)) {
+    if ($env:HAPPY_NON_INTERACTIVE -eq '1' -or (Read-Host '有活动任务，停止可能中断任务。建议等待完成。输入 YES 继续，回车取消') -cne 'YES') {
+        throw '[ACTIVE_TASKS_RUNNING] 已取消，请等任务完成后再试。'
+    }
+}
+if (-not $LauncherOnly -and -not $PreserveWorkerIntent) {
+    Set-LauncherIntentState $InstallDir 'stopped' 'stop.ps1'
+}
+$daemonPort = Get-HappyDaemonPort $InstallDir $before.WorkerProcesses.ProcessId
+if (-not $WorkerOnly) {
+    foreach ($entry in $before.LauncherProcesses) { Stop-VerifiedProcess $entry }
+    $hint = Join-Path $InstallDir 'launcher.pid'
+    if (Test-Path -LiteralPath $hint -PathType Leaf) { [IO.File]::Delete($hint) }
+}
+if (-not $LauncherOnly -and $cfg.runtimeMode -eq 'wsl2') {
+    # Existing optional WSL mode only. Never infer a distro from a native config.
+    if (-not $cfg.wslDistro -or -not $cfg.wslStateDir) { throw 'WSL2 实例配置不完整。' }
+    $ops = "/mnt/" + $InstallDir.Substring(0,1).ToLowerInvariant() + "/" + $InstallDir.Substring(3).Replace('\','/') + "/scripts/wsl-ops.sh"
+    & wsl.exe -d $cfg.wslDistro --exec /bin/bash $ops stop-worker $cfg.wslStateDir
+    if ($LASTEXITCODE -ne 0) { throw 'WSL2 Worker 未停止。' }
+} elseif (-not $LauncherOnly) {
+    $workers = (Inspect-HappyInstanceProcesses $InstallDir).WorkerProcesses
+    $livePort = Get-HappyDaemonPort $InstallDir $workers.ProcessId
+    if ($livePort) {
+        $daemonPort = $livePort
         try {
-            Stop-Process -Id $lp.ProcessId -Force -ErrorAction SilentlyContinue
-            $stoppedPids.Add($lp.ProcessId)
-        } catch {}
+            Invoke-RestMethod -Method Post -ContentType "application/json" -Body "{}" -MaximumRedirection 0 -Uri "http://127.0.0.1:$daemonPort/stop" -TimeoutSec 4 | Out-Null
+        } catch { Write-Host "Worker 退出请求未收到回复，将核对进程。$($_.Exception.Message)" }
     }
-    $pidFile = Join-Path $InstallDir "launcher.pid"
-    if (Test-Path -LiteralPath $pidFile -PathType Leaf) {
-        $lpid = (Get-Content -Raw $pidFile -ErrorAction SilentlyContinue)
-        if ($lpid -and $lpid.Trim() -match '^\d+$') {
-            $idNum = [int]$lpid.Trim()
-            if (-not $stoppedPids.Contains($idNum)) {
-                $p = Get-Process -Id $idNum -ErrorAction SilentlyContinue
-                if ($p -and $p.ProcessName -ieq "node") {
-                    Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
-                    $stoppedPids.Add($p.Id)
-                }
-            }
+    foreach ($entry in $workers) {
+        $proc = Get-Process -Id $entry.ProcessId -ErrorAction SilentlyContinue
+        if ($proc -and -not $proc.WaitForExit($(if ($daemonPort) { 25000 } else { 1500 }))) {
+            Write-Host "Worker 未及时退出，仅结束已核实的本机 Worker（PID $($entry.ProcessId)）。"
+            Stop-VerifiedProcess $entry
         }
-        Remove-Item -Force $pidFile -ErrorAction SilentlyContinue
     }
-    if ($stoppedPids.Count -gt 0) {
-        Write-Host "Stopped Happy Web Launcher (PID $($stoppedPids -join ', '))"
-    } else {
-        Write-Host "Happy Web Launcher: ALREADY_STOPPED"
+    # A 62249c8 upgrade has no standalone stop-dots command. Its running host
+    # handles graceful shutdown; refuse the upgrade if any producer remains.
+    if ($PSScriptRoot -eq "$InstallDir\scripts" -and (Test-Path -LiteralPath "$InstallDir\state\dots")) {
+        & "$InstallDir\runtime-win\node.exe" --disable-warning=ExperimentalWarning "$InstallDir\worker-win\worker-bootstrap.mjs" stop-dots --config $configPath
+        if ($LASTEXITCODE -ne 0) { throw "Dot 停止未确认（退出码 $LASTEXITCODE），请查看 logs\worker.log 后重试。" }
     }
 }
-
-if ($stopWorker -and (Test-Path -LiteralPath $configPath -PathType Leaf)) {
-    $cfg = Get-Content -Raw -Encoding UTF8 $configPath | ConvertFrom-Json
-    $runtimeMode = "windows"
-    if ($cfg.runtimeMode -eq "wsl2") {
-        $runtimeMode = "wsl2"
-    } elseif (-not $cfg.runtimeMode -and $cfg.wslDistro -and $cfg.wslRuntimeDir) {
-        $runtimeMode = "wsl2"
-    }
-
-    if (-not $PreserveWorkerIntent) {
-        try { Set-LauncherIntentState $InstallDir "stopped" "stop.ps1" } catch {}
-    }
-
-    if ($runtimeMode -eq "windows") {
-        $nodeExe = Join-Path $InstallDir "runtime-win\node.exe"
-        $bootScript = Join-Path $InstallDir "worker-win\worker-bootstrap.mjs"
-        if ((Test-Path -LiteralPath $nodeExe -PathType Leaf) -and (Test-Path -LiteralPath $bootScript -PathType Leaf)) {
-            $out = (& $nodeExe $bootScript stop-worker --config $configPath 2>&1 | Out-String).Trim()
-            Write-Host "Windows Native Worker: $out"
-        } else {
-            Write-Host "Windows Native Worker: runtime missing, nothing to stop"
-        }
-
-        # Verify zero instance-owned Worker or Hosted Dot residue remains; preserve detached coding tasks.
-        $remaining = Inspect-HappyInstanceProcesses $InstallDir
-        if ($remaining.HostedDotRoots.Count -gt 0) {
-            foreach ($hd in $remaining.HostedDotRoots) {
-                try { & taskkill.exe /PID $hd.ProcessId /T /F 2>&1 | Out-Null } catch {}
-            }
-            Start-Sleep -Milliseconds 400
-            $remaining = Inspect-HappyInstanceProcesses $InstallDir
-        }
-        if ($remaining.HostedDotProcesses.Count -gt 0) {
-            foreach ($hp in $remaining.HostedDotProcesses) {
-                try { Stop-Process -Id $hp.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
-            }
-            Start-Sleep -Milliseconds 300
-            $remaining = Inspect-HappyInstanceProcesses $InstallDir
-        }
-        if ($remaining.ActiveTaskProcesses.Count -gt 0) {
-            Write-Host "Preserved $($remaining.ActiveTaskProcesses.Count) active detached task process(es) (PID: $(($remaining.ActiveTaskProcesses | ForEach-Object { $_.ProcessId }) -join ', '))"
-        }
-    } elseif ($cfg.wslDistro -and $cfg.wslStateDir) {
-        $wslOpsPath = Join-Path $InstallDir "scripts\wsl-ops.sh"
-        $wslOpsSh = "/mnt/" + $wslOpsPath.Substring(0,1).ToLowerInvariant() + "/" + $wslOpsPath.Substring(3).Replace('\', '/')
-        $out = & wsl.exe -d $cfg.wslDistro --exec /bin/bash $wslOpsSh stop-worker $cfg.wslStateDir 2>&1
-        Write-Host "WSL2 Worker: $out"
-    }
+$after = Inspect-HappyInstanceProcesses $InstallDir
+if ((-not $WorkerOnly -and $after.LauncherProcesses.Count) -or
+    (-not $LauncherOnly -and ($after.WorkerProcesses.Count -or $after.HostedDotProcesses.Count))) {
+    throw '本实例仍有启动器、Worker 或 Dot 在运行。请检查 logs 后重试，未清除数据。'
 }
+if (-not $LauncherOnly -and $cfg.runtimeMode -eq 'windows') {
+    foreach ($name in 'worker.pid','worker.proc.json') { [IO.File]::Delete("$InstallDir\state\$name") }
+}
+$ports = @()
+if (-not $WorkerOnly) { $ports += [int]$cfg.port }
+if ($daemonPort -and -not $LauncherOnly) { $ports += $daemonPort }
+foreach ($port in $ports) {
+    $deadline = (Get-Date).AddSeconds(6)
+    do {
+        $info = Get-LoopbackPortOwnerInfo $port
+        if (-not $info.inUse) { break }
+        Start-Sleep -Milliseconds 250
+    } while ((Get-Date) -lt $deadline)
+    if ($info.inUse) { throw "[PORT_CONFLICT] 端口 $port 仍被占用（PID $($info.pid)），未结束其他进程。检查端口后重试。" }
+}
+if ($after.ActiveTaskProcesses.Count) { Write-Host '已保留独立运行的任务。' }
+if ((-not $WorkerOnly -and $before.LauncherProcesses.Count) -or
+    (-not $LauncherOnly -and ($before.WorkerProcesses.Count -or $before.HostedDotProcesses.Count))) {
+    Write-Host 'STOPPED 已停止所选本机服务。'
+} else { Write-Host 'ALREADY_STOPPED 所选本机服务已经停止。' }
+exit 0

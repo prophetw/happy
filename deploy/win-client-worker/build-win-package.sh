@@ -178,10 +178,15 @@ git -C "$TESTLOOP_ROOT" archive "$TESTLOOP_SHA" src package.json pnpm-lock.yaml 
     pnpm install --frozen-lockfile --ignore-scripts --prefer-offline
     pnpm exec tsc --noEmit -p tsconfig.json
 )
-node_modules/.bin/esbuild "$STAGE/testloop/src/windows-dot-host.ts" --bundle --platform=node --target=node22 --format=esm \
+# The host imports stopHostedDots internally but does not re-export it.
+cat > "$STAGE/testloop/src/windows-entry.ts" <<'EOF'
+export { runLocalHost } from './windows-dot-host.js';
+export { stopHostedDots } from './assistant-dot-runtime.js';
+EOF
+node_modules/.bin/esbuild "$STAGE/testloop/src/windows-entry.ts" --bundle --platform=node --target=node22 --format=esm \
     --banner:js='import {createRequire as makeRequire} from "node:module"; const require=makeRequire(import.meta.url), __filename=import.meta.filename, __dirname=import.meta.dirname;' \
     --outfile="$WIN_WORKER_DIR/testloop.mjs"
-"$NODE_BIN" --input-type=module -e 'import {pathToFileURL} from "node:url"; if(typeof (await import(pathToFileURL(process.argv[1]))).runLocalHost!=="function") process.exit(1)' "$WIN_WORKER_DIR/testloop.mjs"
+"$NODE_BIN" --input-type=module -e 'import {pathToFileURL} from "node:url"; const api=await import(pathToFileURL(process.argv[1])); for(const name of ["runLocalHost","stopHostedDots"]) if(typeof api[name]!=="function") throw Error("Missing Windows export: "+name)' "$WIN_WORKER_DIR/testloop.mjs"
 mkdir -p "$WIN_WORKER_DIR/gateways"
 for gw in assistant-hosted-host-read-gateway assistant-hosted-memory-gateway assistant-hosted-todo-gateway assistant-hosted-mcp-gateway assistant-hosted-tools-gateway; do
     node_modules/.bin/esbuild "$STAGE/testloop/src/${gw}.ts" --bundle --platform=node --target=node22 --format=esm \
@@ -439,6 +444,15 @@ Wsl2LinuxCodex 0.173.0-linux-x64
 DefaultRelay ${DEFAULT_RELAY_URL:-${DEFAULT_ORIGIN:-generic}}
 BuiltAt $(date -u +%Y-%m-%dT%H:%M:%SZ)
 EOF
+
+# Exact relative paths, including files inside the compressed Worker. Uninstall
+# never recursively deletes a directory just because it has a familiar name.
+(
+    cd "$STAGE/pkg"
+    find scripts launcher runtime-win -type f
+    cd "$STAGE"
+    find worker-win -type f
+) | LC_ALL=C sort > "$STAGE/pkg/program-files.txt"
 
 # Zero-secret & personal-host sanity guard
 if grep -rqE "BEGIN (ENCRYPTED )?PRIVATE KEY|hsvc1\.|sk-[A-Za-z0-9]{20,}|(OPENAI_API_KEY|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)=[A-Za-z0-9_-]{8,}|desktop-8ut4p0p|taild92624|100\.116\.89\.36" \

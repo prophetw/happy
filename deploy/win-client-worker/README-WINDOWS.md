@@ -2,6 +2,14 @@
 
 本安装包为独立 Windows 桌面客户端与执行机（Worker）分发包，内置 Happy CLI、自动化 Worker、本地启动器与 Windows 本地 TestLoop Host。**日常界面直接使用正式 Happy Web**（跟随远端站点自动更新，不再内置重复的 `web/` 静态包），安装包仅保留最小首次配置页 `/setup` 与本机设置控制台 `/client-setup`。安装包不含账号和模型密钥。
 
+## 本机服务管理（Windows 原生版）
+
+在 Happy 主窗口点「本机服务管理」，也可右键托盘图标选择「本机服务管理与卸载」，或从桌面「Happy 本机服务管理」进入。关闭主窗口只隐藏到托盘，退出桌面窗口也可以保留后台服务。停止服务会关闭本实例的启动器与 Worker，管理窗口仍能使用。发现正在运行的任务时，建议先等任务完成。
+
+离线、服务已停或桌面打不开时，在**安装目录**双击 `查看服务状态.cmd`、`停止服务.cmd`、`启动服务.cmd`、`重启服务.cmd` 或 `卸载客户端.cmd`。`本机服务管理.cmd` 可单独打开管理窗口。启动和重启会检查本机端口、启动器及已配对 Worker 的 Relay 连接。若未上线，检查网络、配对和 `logs\worker.log`，恢复后再点启动。端口冲突时先核对占用程序，不要按进程名批量结束 Node。
+
+卸载前核对目录，在管理窗口确认，或在命令窗口输入 `YES`，直接回车取消。卸载只移除本实例的程序、桌面快捷方式及当前用户启动项。保留 `config.json`、`state`、桌面登录数据、会话、日志及项目文件。若提示占用，请等任务完成，退出此实例后重试。重装、覆盖升级或回退时从独立解压目录运行对应版本安装程序，使用原目录和原实例名，再启动服务。不要删除保留目录或恢复出厂设置。
+
 **随时打开本机配置**  双击解压目录 `happy-win` 里的 `Open-Happy-Console.cmd`，或桌面「Happy 本机配置 (default)」。前者在尚未安装时启动首次安装，已有默认实例时只打开控制台。升级请运行安装脚本并沿用原实例和目录。
 
 默认安装目录是 `%LOCALAPPDATA%\HappyClientWorker\default`。自定义目录或多实例请直接运行对应安装目录的 `Open-Happy-Console.cmd`。脚本按实例实际端口启动服务。也可在正式 Web「设置 → Windows 本机配置」打开，端口以安装目录 `Status-Happy.cmd` 的 Console URL 为准。浏览器拦截或连接失败时用上述脚本。请在安装客户端的电脑上操作，手机和其他电脑无法通过回环地址访问该实例。
@@ -55,13 +63,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1 -R
 
 - `Open-Happy-Web.cmd`：启动本机启动器并打开入口 `http://127.0.0.1:<port>/`——未完成配置时进入 `/setup` 首次引导，已完成配置（含老版本原目录升级用户）直接跳转正式 Happy Web（支持公网 `https://szsp.suitbim.com.cn:7100/happy/` 及自定义/内网实例）；若本机已配对且未手动停止 Worker，会自动拉起 Worker。
 - `Open-Happy-Console.cmd`：仅确保本地启动器运行并打开本机设置控制台 (`http://127.0.0.1:<port>/client-setup`)，用于管理 Worker、模型供应商、换绑与恢复出厂设置。
-- `Start-Happy.cmd`：启动本地网页启动器（已配对且未手动停止时同时恢复 Worker；加 `-LauncherOnly` 仅启启动器，加 `-StartWorker` 显式启动 Worker）。
+- `Start-Happy.cmd`：启动本地网页启动器（原生模式同时恢复已配对 Worker；加 `-LauncherOnly` 仅启启动器，加 `-StartWorker` 显式启动 Worker）。
 - `Stop-Happy.cmd`：优雅停止本地启动器与 Worker，并记录 Worker 为“显式停止”（支持 `-WorkerOnly` 仅停 Worker 或 `-LauncherOnly` 仅停启动器；原生模式先发 Daemon `/stop`，不误杀独立子会话）。
-- `Restart-Happy.cmd`：平滑重启启动器与运行中的 Worker（若 Worker 此前已显式停止则仅重启启动器；支持 `-LauncherOnly`、`-WorkerOnly`、`-StartWorker`）。
+- `Restart-Happy.cmd`：原生模式重启启动器并恢复已配对 Worker（支持 `-LauncherOnly`、`-WorkerOnly`、`-StartWorker`）。
 - `Status-Happy.cmd`：查看当前 `RuntimeMode`、网页启动器（含端口占用检测）、私有状态 ACL 健康度与 Worker 状态。
 - `Repair-Happy.cmd`：原地安全修复 `state` 目录的当前用户 NTFS ACL 权限并校验身份/配对完整性，不删除、不重置，也不接管他人文件或跟随链接目标。
 - `happy.cmd`：内置便携 Happy CLI 入口（原生模式直接使用内置 `runtime-win\node.exe`，无需系统 Node.js）。
-- `Uninstall-Happy.cmd`：停止并卸载当前实例（默认保留私有状态目录；加 `-RemoveState` 或 `-RemoveWslState` 一并清除状态）。
+- `Uninstall-Happy.cmd`：确认后停止并卸载当前原生实例，始终保留用户数据。
 
 ## 4. Windows 原生空闲休眠、唤醒与跨重启安全接管
 
@@ -96,7 +104,7 @@ Worker 仅在**当前所选运行环境**内自动探测本地执行器（`codex
 - Codex 的 Workspace（safe-yolo）在工作区写入沙箱内免询问。YOLO 关闭沙箱和审批，可使用当前 Windows 用户的全部权限。Claude Code 的 Auto、acceptEdits、plan 和跳过审批的 bypassPermissions 有独立授权，实际可用项受本机执行器与连接范围限制。Windows 本机 Dot 目前只派发 Codex。
 - 在「设置 → 派活模型」选择机器和连接，核对权限是否可见，再选择默认权限并保存。机器专属设置优先于账号默认值。保存后无需额外弹窗或再次审批即可生效。若某受限连接或旧版未升级客户端未提供对应模式，请核对限制或升级客户端。已选的单次权限与执行会话回执不符时停止发送。
 - 本机对话显示 Dot 收到消息、准备派活、Worker 排队、任务送达和执行回合状态。只有创建会话的回执还不能说明任务已送达。遇到连接中断请核对原请求，不要重复派发。
-- 升级保留旧授权和本地 `state/`、`config.json`，并自动清理旧版残留 `<InstallDir>\web`。旧版只有四档 Codex 权限的普通登记在升级并启动新版 Worker 后，会在现有可信签名链路内自动同步为五档（保留原身份、工作台与历史，保留所有模型限制与用户明确收窄的权限），无需打开控制台勾选开关、手动更新登记或前往助手连接再次审批。
+- 升级保留旧授权和本地 `state/`、`config.json`。旧版只有四档 Codex 权限的普通登记在升级并启动新版 Worker 后，会在现有可信签名链路内自动同步为五档（保留原身份、工作台与历史，保留所有模型限制与用户明确收窄的权限），无需打开控制台勾选开关、手动更新登记或前往助手连接再次审批。
 - 原生 Windows 自带密钥配置使用 Codex 非提权沙盒。受限 PowerShell 可用内置命令和纯文本输出。只读模式下写入会被拒绝。「执行回合已结束」表示已经收到该回合的结果，是否完成目标需核对正文。工作详情的「移出待办」只将卡片放入历史，可恢复，保留执行会话和目录。
 - 本地 Dot 默认沿用本机权限，无需绑定项目。登记目录是起始位置，单次选择其他工作目录会单独核验路径。执行器权限、签名登记、明确设置的目录限制和撤销仍然有效。模型目录需要 options.list 和 tasks.create。执行还需要 sessions.send、requests.get、sessions.status、sessions.logs 和 sessions.result。若看到授权范围拒绝，请核对提示中的阶段、账号、机器、登记目录和权限。结果未知时保留原实例和连接，重连后核对原请求，勿撤销或重发。
 - 看到「尚无法核实」时，先保留配对和原工作目录，从「工作」进入详情并选择「在对话中跟进此工作」。跟进按当前对话中的工作编号查询，不再创建执行任务。新版暂停查询时也可发“进度如何”复查原请求。可在「本 Dot → ⋯ → 管理连接与授权 → 电脑访问范围」核对当前机器。Windows 原生执行器无法强制目录隔离，有限制时阻止新派活，原工作目录仍被允许时可查询原回执。升级请保留原安装目录和账号。若安装器提示文件占用，先确认执行回合已结束，再关闭该实例的空闲执行会话和 Worker，原目录安装后从本机引导启动。不要恢复出厂设置。只有显示「未送达」或「尚未创建执行会话或发送任务」才能确认这一阶段没有派出任务。

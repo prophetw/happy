@@ -20,10 +20,10 @@
     </header>
 
     <div id="confirmBanner" class="confirm-banner hidden" role="alertdialog" aria-live="assertive">
-      <div class="confirm-title">检测到进行中的活动任务</div>
+      <div id="confirmTitle" class="confirm-title">检测到进行中的活动任务</div>
       <p id="confirmMessage" class="confirm-text"></p>
       <div class="row">
-        <button id="btnConfirmCancel" class="btn secondary" type="button">取消（保留在途任务）</button>
+        <button id="btnConfirmCancel" class="btn secondary" type="button">取消</button>
         <button id="btnConfirmProceed" class="btn danger" type="button">我已确认，继续执行</button>
       </div>
     </div>
@@ -32,7 +32,7 @@
 
     <section class="card">
       <div class="card-head">
-        <h2>服务状态与恢复入口</h2>
+        <h2>本机服务管理</h2>
         <span id="diagBadge" class="badge">检测中</span>
       </div>
       <p id="diagDetail" class="desc">正在探测本机启动器、Worker 与正式站点连通性…</p>
@@ -64,11 +64,13 @@
         </div>
       </div>
 
+      <p class="desc">关闭主窗口只会隐藏到托盘。停止服务会关闭本机启动器和 Worker，管理窗口仍可用。再次启动会恢复已配对的 Worker。</p>
       <div class="row actions-row">
         <button id="btnStartService" class="btn primary" type="button">启动本机服务</button>
         <button id="btnStartWorker" class="btn secondary" type="button">启动 Worker</button>
         <button id="btnRestartService" class="btn secondary" type="button">重启服务</button>
         <button id="btnStopService" class="btn danger" type="button">停止本机服务</button>
+        <button id="btnUninstall" class="btn danger" type="button" disabled>卸载此客户端…</button>
         <button id="btnRepairAcl" class="btn secondary" type="button">原地修复权限</button>
         <button id="btnRefresh" class="btn secondary" type="button">刷新探测</button>
       </div>

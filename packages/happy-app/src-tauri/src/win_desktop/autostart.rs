@@ -38,7 +38,7 @@ pub fn get_autostart_status(instance_name: &str, install_dir: &Path) -> AutoStar
     let expected_dir = install_dir.to_string_lossy().to_ascii_lowercase();
     let enabled = existing
         .as_deref()
-        .map(|cmd| !cmd.trim().is_empty() && cmd.to_ascii_lowercase().contains(&expected_dir))
+        .map(|cmd| !cmd.trim().is_empty() && cmd.to_ascii_lowercase().contains(&format!("--install-dir \"{expected_dir}\"")))
         .unwrap_or(false);
     AutoStartStatus {
         enabled,
@@ -59,6 +59,10 @@ pub fn set_autostart(instance_name: &str, install_dir: &Path, enabled: bool) -> 
         .create_subkey(RUN_SUBKEY)
         .map_err(|e| format!("无法打开用户启动项注册表键: {e}"))?;
 
+    let current = get_autostart_status(instance_name, install_dir);
+    if !current.command.is_empty() && !current.enabled {
+        return Err("同名启动项属于其他安装，已保留。请使用不同实例名。".into());
+    }
     if enabled {
         let exe = std::env::current_exe().map_err(|e| format!("无法解析当前可执行文件路径: {e}"))?;
         let exe_clean = crate::config::canonicalize_best_effort(&exe);

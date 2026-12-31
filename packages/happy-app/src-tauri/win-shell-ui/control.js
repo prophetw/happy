@@ -23,6 +23,7 @@
   }
   let pendingConfirmAction = null;
   let busy = false;
+  let currentStatus;
 
   const $ = (id) => document.getElementById(id);
 
@@ -45,8 +46,13 @@
 
   function showConfirm(action, message) {
     pendingConfirmAction = action;
+    const uninstall = action === 'uninstall';
+    $('confirmTitle').textContent = uninstall ? '确认卸载此安装目录的 Happy？' : '检测到进行中的活动任务';
+    $('btnConfirmProceed').textContent = uninstall ? '确认卸载并保留数据' : '我已确认，继续执行';
     $('confirmMessage').textContent = message || '存在进行中的活动任务，请确认是否继续操作。';
     $('confirmBanner').classList.remove('hidden');
+    $('confirmBanner').scrollIntoView({ block: 'nearest' });
+    $('btnConfirmCancel').focus();
   }
 
   function clearConfirm() {
@@ -57,6 +63,7 @@
 
   function setButtonsBusy(flag) {
     busy = flag;
+    $('btnUninstall').disabled = flag || currentStatus?.config.runtimeMode !== 'windows';
     const ids = [
       'btnStartService', 'btnStartWorker', 'btnRestartService',
       'btnStopService', 'btnRepairAcl', 'btnRefresh',
@@ -72,6 +79,8 @@
   function renderStatus(snap) {
     if (!snap || !snap.config) return;
     const cfg = snap.config;
+    currentStatus = snap;
+    $('btnUninstall').disabled = busy || cfg.runtimeMode !== 'windows';
     $('headerTitle').textContent = 'Happy 本机状态与设置 · ' + cfg.instanceName;
     $('headerMeta').textContent =
       '安装目录：' + cfg.installDir + ' ｜ 模式：' + cfg.runtimeMode + ' ｜ 回环端口：' + cfg.port;
@@ -88,7 +97,7 @@
     if (snap.workerRunning) {
       workerTxt = '运行中 (PID ' + (snap.workerPid || '-') + (snap.relayConnected ? ' · 已连 Relay' : ' · 连接中') + ')';
     } else if (cfg.launcherIntent && cfg.launcherIntent.workerDesired === 'stopped') {
-      workerTxt = '已手动停止（保持尊重）';
+      workerTxt = '已停止';
     } else if (!snap.paired) {
       workerTxt = '待配对';
     }
@@ -190,7 +199,7 @@
       } else if (res && res.ok) {
         setFeedback(res.message || '操作已完成。', false);
       } else {
-        setFeedback((res && res.message) || '操作失败。', true);
+        setFeedback(((res && res.message) || '操作失败。') + ' 请刷新状态，检查日志和端口后重试。', true);
       }
       await refreshStatus(false);
     } catch (err) {
@@ -302,11 +311,24 @@
     runServiceCommand('quit_and_stop_service', { force: false }, 'quit_and_stop');
   });
 
+  $('btnUninstall').addEventListener('click', () => {
+    if (busy || !currentStatus) return;
+    const { config, activeTasks } = currentStatus;
+    showConfirm('uninstall', (activeTasks.activeCount ? '有活动任务，请等任务完成后再卸载。' : '') +
+      '将停止本实例、退出客户端并移除程序、自启动和快捷方式。保留配置、身份、会话和工作区。目录 ' + config.installDir);
+  });
   $('btnConfirmCancel').addEventListener('click', clearConfirm);
   $('btnConfirmProceed').addEventListener('click', () => {
     const action = pendingConfirmAction;
     clearConfirm();
-    if (action === 'stop_service') {
+    if (action === 'uninstall') {
+      if (busy) return;
+      setButtonsBusy(true);
+      invoke('uninstall_local_client', { confirmed: true })
+        .then(() => setFeedback('已打开卸载窗口，请在那里查看进度和结果。'))
+        .catch(e => setFeedback(String(e), true))
+        .finally(() => setButtonsBusy(false));
+    } else if (action === 'stop_service') {
       runServiceCommand('stop_local_service', { workerOnly: false, force: true }, null);
     } else if (action === 'restart_service') {
       runServiceCommand('restart_local_service', { force: true }, null);
@@ -315,6 +337,7 @@
     }
   });
 
+  void listenEvent('desktop:service-result', ({ payload }) => setFeedback(payload.message, !payload.ok));
   void listenEvent('desktop:status-updated', (ev) => {
     if (ev && ev.payload) renderStatus(ev.payload);
   });

@@ -160,7 +160,7 @@ pub async fn check_launcher_health(cfg: &ResolvedDesktopConfig) -> LauncherHealt
                         .install_dir
                         .as_deref()
                         .map(|d| paths_match_case_insensitive(d, &cfg.install_dir))
-                        .unwrap_or(true);
+                        .unwrap_or(false);
                     if same_inst && same_dir {
                         return LauncherHealth::HealthyThisInstance { pid: body.pid };
                     }
@@ -644,65 +644,12 @@ pub async fn start_service_explicit(
         };
     }
 
-    // If launcher is already running and user explicitly asks to start Worker, call existing local API directly (idempotent)
-    if start_worker {
-        if let LauncherHealth::HealthyThisInstance { .. } = check_launcher_health(&cfg).await {
-            if let Ok(client) = build_http_client(&cfg.ca_cert_path, Duration::from_secs(25)) {
-                let url = format!("{}/api/local/worker/start", cfg.local_origin);
-                match client
-                    .post(&url)
-                    .header("Origin", &cfg.local_origin)
-                    .header("X-Happy-Local", "1")
-                    .send()
-                    .await
-                {
-                    Ok(resp) if resp.status().is_success() => {
-                        let out = resp
-                            .json::<serde_json::Value>()
-                            .await
-                            .ok()
-                            .and_then(|v| v.get("output").and_then(|x| x.as_str()).map(|s| s.to_string()))
-                            .unwrap_or_else(|| "Worker 已就绪".to_string());
-                        append_desktop_log(install_dir, "INFO", &format!("worker/start ok: {out}"));
-                        return ServiceActionResult {
-                            ok: true,
-                            code: "WORKER_STARTED".to_string(),
-                            message: format!("本机 Worker 启动成功：{out}"),
-                            requires_confirmation: false,
-                            active_tasks: None,
-                        };
-                    }
-                    Ok(resp) => {
-                        let err_text = resp.text().await.unwrap_or_default();
-                        let clean = redact_sensitive_text(&err_text);
-                        return ServiceActionResult {
-                            ok: false,
-                            code: "WORKER_START_FAILED".to_string(),
-                            message: format!("启动 Worker 失败：{clean}"),
-                            requires_confirmation: false,
-                            active_tasks: None,
-                        };
-                    }
-                    Err(e) => {
-                        return ServiceActionResult {
-                            ok: false,
-                            code: "WORKER_START_FAILED".to_string(),
-                            message: format!("调用本机启动器失败：{e}"),
-                            requires_confirmation: false,
-                            active_tasks: None,
-                        };
-                    }
-                }
-            }
-        }
-    }
-
     let dir = install_dir.to_path_buf();
     let res = tokio::task::spawn_blocking(move || {
         if start_worker {
             run_instance_script(&dir, "start.ps1", &["-StartWorker"])
         } else {
-            run_instance_script(&dir, "start.ps1", &[])
+            run_instance_script(&dir, "start.ps1", &["-ResumePaired"])
         }
     })
     .await
@@ -769,11 +716,10 @@ pub async fn stop_service_safe(
 
     let dir = install_dir.to_path_buf();
     let res = tokio::task::spawn_blocking(move || {
-        if worker_only {
-            run_instance_script(&dir, "stop.ps1", &["-WorkerOnly"])
-        } else {
-            run_instance_script(&dir, "stop.ps1", &[])
-        }
+        let mut args = Vec::new();
+        if worker_only { args.push("-WorkerOnly"); }
+        if force_despite_active_tasks { args.push("-TasksConfirmed"); }
+        run_instance_script(&dir, "stop.ps1", &args)
     })
     .await
     .map_err(|e| format!("task join error: {e}"))
@@ -785,10 +731,10 @@ pub async fn stop_service_safe(
             ServiceActionResult {
                 ok: true,
                 code: "STOPPED".to_string(),
-                message: if worker_only {
-                    "已优雅停止本机 Worker（已记录显式停止状态）。".to_string()
+                message: if msg.contains("ALREADY_STOPPED") {
+                    "本机服务已经停止，无需重复操作。".into()
                 } else {
-                    "已优雅停止本机启动器与 Worker（已记录显式停止状态）。".to_string()
+                    msg
                 },
                 requires_confirmation: false,
                 active_tasks: Some(active),
@@ -829,7 +775,8 @@ pub async fn restart_service_safe(
     }
 
     let dir = install_dir.to_path_buf();
-    let res = tokio::task::spawn_blocking(move || run_instance_script(&dir, "restart.ps1", &[]))
+    let res = tokio::task::spawn_blocking(move || run_instance_script(&dir, "restart.ps1",
+        if force_despite_active_tasks { &["-TasksConfirmed"] } else { &[] }))
         .await
         .map_err(|e| format!("task join error: {e}"))
         .and_then(|r| r);
@@ -1134,7 +1081,7 @@ mod tests {
 
         let marker = dir.join("stop-called.txt");
         let stop_script = format!(
-            "param([string]$InstallDir='', [switch]$WorkerOnly)\nSet-Content -Path '{}' -Value 'STOPPED'\nWrite-Output 'STOPPED'\n",
+            "param([string]$InstallDir='', [switch]$WorkerOnly, [switch]$TasksConfirmed)\nSet-Content -Path '{}' -Value 'STOPPED'\nWrite-Output 'STOPPED'\n",
             marker.to_string_lossy().replace('\'', "''")
         );
         fs::write(dir.join("scripts").join("stop.ps1"), stop_script).unwrap();

@@ -30,6 +30,10 @@ done
 
 mkdir -p "$OUTPUT_DIR"
 
+# The managed release unit uses a minimal Linux PATH without Windows interop tools.
+if ! command -v powershell.exe >/dev/null 2>&1 && [[ -x /mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe ]]; then
+    export PATH="$PATH:/mnt/c/Windows/System32/WindowsPowerShell/v1.0"
+fi
 if ! command -v powershell.exe >/dev/null 2>&1 || ! command -v wslpath >/dev/null 2>&1; then
     echo "[win-desktop] ERROR: powershell.exe / wslpath not available. Run deploy/win-desktop/build-win-desktop.ps1 directly on Windows." >&2
     exit 1

@@ -1034,43 +1034,27 @@ async function probeExecutors(stateDir, cfg = {}) {
 
 function findRunningWin32InstanceWorkers(stateDir, excludePid = process.pid) {
   if (!IS_WIN) return [];
-  const normState = resolve(stateDir).replace(/[\\/]+$/, '');
-  const parentDir = dirname(normState);
-  const ps = [
-    "$ErrorActionPreference='SilentlyContinue'",
-    "$installPrefix = ([System.IO.Path]::GetFullPath($env:HAPPY_INSPECT_INSTALL_DIR).TrimEnd('\\') + '\\')",
-    "$bootScript = [System.IO.Path]::GetFullPath((Join-Path $installPrefix 'worker-win\\worker-bootstrap.mjs'))",
-    "$cfgPath = [System.IO.Path]::GetFullPath((Join-Path $installPrefix 'config.json'))",
-    "$exPid = [int]$env:HAPPY_INSPECT_EXCLUDE_PID",
-    "$out = @()",
-    "foreach ($p in @(Get-CimInstance Win32_Process -Filter \"Name='node.exe'\")) {",
-    "  $pidInt = [int]$p.ProcessId",
-    "  if ($pidInt -eq $exPid -or $pidInt -eq $PID) { continue }",
-    "  $cmd = if ($p.CommandLine) { [string]$p.CommandLine } else { '' }",
-    "  $matchesBoot = ($cmd.IndexOf($bootScript, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or (($cmd.IndexOf('worker-bootstrap.mjs', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -and ($cmd.IndexOf($cfgPath, [System.StringComparison]::OrdinalIgnoreCase) -ge 0))",
-    "  if ($matchesBoot -and ($cmd -match '(?i)\\brun\\b')) { $out += $pidInt }",
-    "}",
-    "ConvertTo-Json -InputObject $out -Compress",
+  const root = dirname(runtimeRoot);
+  if (resolve(stateDir).toLowerCase() !== join(root, 'state').toLowerCase()) throw Error('INSTANCE_STATE_MISMATCH');
+  const command = [
+    "$ErrorActionPreference='Stop'",
+    ". (Join-Path $env:HAPPY_INSPECT_INSTALL_DIR 'scripts\\acl-helpers.ps1')",
+    "$workers = (Inspect-HappyInstanceProcesses $env:HAPPY_INSPECT_INSTALL_DIR).WorkerProcesses",
+    "ConvertTo-Json -InputObject @($workers | ForEach-Object { $_.ProcessId }) -Compress",
   ].join('\n');
-  try {
-    const encoded = Buffer.from(ps, 'utf16le').toString('base64');
-    const stdout = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: 8000,
-      windowsHide: true,
-      env: { ...process.env, HAPPY_INSPECT_INSTALL_DIR: parentDir, HAPPY_INSPECT_EXCLUDE_PID: String(excludePid) },
-    }).trim();
-    if (!stdout) return [];
-    const parsed = JSON.parse(stdout);
-    const arr = Array.isArray(parsed) ? parsed : (typeof parsed === 'number' ? [parsed] : []);
-    return arr.filter((n) => Number.isInteger(n) && n > 0 && n !== excludePid);
-  } catch {
-    return [];
-  }
+  const stdout = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+    '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')], {
+    encoding: 'utf8', timeout: 10000, windowsHide: true,
+    env: { ...process.env, HAPPY_INSPECT_INSTALL_DIR: root },
+  });
+  return JSON.parse(stdout).filter(pid => pid > 0 && pid !== excludePid);
 }
 
 function isWorkerRunning(stateDir, { checkLiveScan = false } = {}) {
+  if (IS_WIN && checkLiveScan) {
+    const [pid] = findRunningWin32InstanceWorkers(stateDir);
+    return { running: !!pid, pid: pid ?? null };
+  }
   const pidFile = join(stateDir, 'worker.pid');
   if (existsSync(pidFile)) {
     const raw = readFileSync(pidFile, 'utf8').trim();
@@ -1096,10 +1080,6 @@ function isWorkerRunning(stateDir, { checkLiveScan = false } = {}) {
         } catch {}
       }
     }
-  }
-  if (IS_WIN && checkLiveScan) {
-    const live = findRunningWin32InstanceWorkers(stateDir, process.pid);
-    if (live.length > 0) return { running: true, pid: live[0] };
   }
   return { running: false, pid: null };
 }
@@ -2717,7 +2697,7 @@ function isPidAlive(pid) {
 
 async function cmdWorkerStatus(cfg) {
   const stateDir = ensurePrivateStateDir(cfg);
-  const proc = isWorkerRunning(stateDir);
+  const proc = isWorkerRunning(stateDir, { checkLiveScan: true });
   if (proc.running && proc.pid) {
     process.stdout.write(`RUNNING:${proc.pid}\n`);
   } else {
@@ -2739,84 +2719,27 @@ function listOwnedDotRoots(stateDir) {
   return roots;
 }
 
-function findStuckWin32OwnedHostedDotPids(stateDir) {
-  if (!IS_WIN) return [];
-  const dotsDir = join(stateDir, 'dots');
-  if (!existsSync(dotsDir)) return [];
-  const ps = [
-    "$ErrorActionPreference='SilentlyContinue'",
-    "$dotsPrefix = ([System.IO.Path]::GetFullPath($env:HAPPY_INSPECT_DOTS_DIR).TrimEnd('\\') + '\\')",
-    "$out = @()",
-    "foreach ($p in @(Get-CimInstance Win32_Process)) {",
-    "  $cmd = if ($p.CommandLine) { [string]$p.CommandLine } else { '' }",
-    "  if (-not $cmd) { continue }",
-    "  $isHostedDot = ($cmd.IndexOf('happy-hosted-dot.mjs', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -and ($cmd.IndexOf($dotsPrefix, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)",
-    "  if ($isHostedDot) { $out += [int]$p.ProcessId }",
-    "}",
-    "ConvertTo-Json -InputObject $out -Compress",
-  ].join('\n');
-  try {
-    const encoded = Buffer.from(ps, 'utf16le').toString('base64');
-    const stdout = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: 8000,
-      windowsHide: true,
-      env: { ...process.env, HAPPY_INSPECT_DOTS_DIR: dotsDir },
-    }).trim();
-    if (!stdout) return [];
-    const parsed = JSON.parse(stdout);
-    const arr = Array.isArray(parsed) ? parsed : (typeof parsed === 'number' ? [parsed] : []);
-    return arr.filter((n) => Number.isInteger(n) && n > 0 && n !== process.pid);
-  } catch {
-    return [];
-  }
-}
-
 async function stopOwnedHostedDotsSafely(stateDir) {
   const roots = listOwnedDotRoots(stateDir);
-  let stoppedAny = false;
-  if (roots.length > 0 && existsSync(join(runtimeRoot, 'testloop.mjs'))) {
-    try {
-      const { stopHostedDots } = await importLocalModule(join(runtimeRoot, 'testloop.mjs'));
-      if (typeof stopHostedDots === 'function') {
-        for (const root of roots) {
-          try {
-            await stopHostedDots(root);
-            stoppedAny = true;
-          } catch {}
-        }
-      }
-    } catch {}
-  }
-  if (!IS_WIN) return stoppedAny;
-  // Verify no owned happy-hosted-dot.mjs producer for THIS instance's stateDir/dots remains stuck.
-  // Killing a verified Hosted Dot tree only stops its codex app-server & stdio MCP gateways,
-  // never detached user coding tasks (which belong to the Worker daemon, not Hosted Dot).
-  const stuckPids = findStuckWin32OwnedHostedDotPids(stateDir);
-  for (const pid of stuckPids) {
-    stoppedAny = true;
-    try {
-      execFileSync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
-        stdio: 'ignore',
-        timeout: 8000,
-        windowsHide: true,
-      });
-    } catch {}
-  }
-  return stoppedAny;
+  if (!roots.length || (!IS_WIN && !existsSync(join(runtimeRoot, 'testloop.mjs')))) return false;
+  const { stopHostedDots } = await importLocalModule(join(runtimeRoot, 'testloop.mjs'));
+  for (const root of roots) await stopHostedDots(root);
+  return true;
 }
 
 async function cmdStopWorker(cfg) {
   const stateDir = ensurePrivateStateDir(cfg);
-  const proc = isWorkerRunning(stateDir, { checkLiveScan: true });
+  if (IS_WIN) {
+    // The desktop, CLI and local Worker API share the same ownership and shutdown checks.
+    const output = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+      '-File', join(dirname(runtimeRoot), 'scripts', 'stop.ps1'), '-WorkerOnly', '-PreserveWorkerIntent'],
+      { encoding: 'utf8', timeout: 65000, windowsHide: true });
+    process.stdout.write(output.includes('ALREADY_STOPPED') ? 'ALREADY_STOPPED\n' : 'STOPPED\n');
+    return;
+  }
+  const proc = isWorkerRunning(stateDir);
   const pidsToStop = new Set();
   if (proc.running && proc.pid) pidsToStop.add(proc.pid);
-  if (IS_WIN) {
-    for (const extraPid of findRunningWin32InstanceWorkers(stateDir, process.pid)) {
-      pidsToStop.add(extraPid);
-    }
-  }
 
   // Also check daemon.state.json for graceful HTTP /stop and daemon PID
   let daemonPort = null;
@@ -2868,20 +2791,9 @@ async function cmdStopWorker(cfg) {
   if (!(await waitDead(25000))) {
     for (const pid of pidsToStop) {
       if (!isPidAlive(pid)) continue;
-      if (IS_WIN) {
-        try {
-          // Intentionally omit /T so force-stopping the Worker/daemon does not kill surviving detached sessions.
-          execFileSync('taskkill.exe', ['/PID', String(pid), '/F'], {
-            stdio: 'ignore',
-            timeout: 8000,
-            windowsHide: true,
-          });
-        } catch {}
-      } else {
-        try { process.kill(pid, 'SIGTERM'); } catch {}
-      }
+      try { process.kill(pid, 'SIGTERM'); } catch {}
     }
-    if (!(await waitDead(3000)) && !IS_WIN) {
+    if (!(await waitDead(3000))) {
       for (const pid of pidsToStop) {
         if (isPidAlive(pid)) {
           try { process.kill(pid, 'SIGKILL'); } catch {}
@@ -3000,6 +2912,7 @@ try {
   else if (cmd === 'pair') await cmdPair(cfg, flags['account-file']);
   else if (cmd === 'run') await cmdRun(cfg);
   else if (cmd === 'worker-status') await cmdWorkerStatus(cfg);
+  else if (cmd === 'stop-dots' && IS_WIN) await stopOwnedHostedDotsSafely(ensurePrivateStateDir(cfg));
   else if (cmd === 'stop-worker') await cmdStopWorker(cfg);
   else if (cmd === 'factory-reset') await cmdFactoryReset(cfg);
   else throw new Error('Usage: worker-bootstrap.mjs <init|probe|repair-acl|web-pair|activate-dot|enroll|set-model-key|list-providers|save-provider|bind-provider|delete-provider|test-provider|pair|run|worker-status|stop-worker|factory-reset> --config <path>');

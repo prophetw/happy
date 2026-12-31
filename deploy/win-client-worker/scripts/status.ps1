@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$InstallDir = ""
 )
 
@@ -24,7 +24,7 @@ if ($cfg.runtimeMode -eq "wsl2") {
 $port = [int]$cfg.port
 $intent = Get-LauncherIntentState $InstallDir
 
-Write-Host "=== Happy Windows Client & Worker Status ==="
+Write-Host "=== Happy 本机服务状态（关闭窗口不会停止服务）==="
 Write-Host "RuntimeMode : $runtimeMode"
 Write-Host "Instance    : $($cfg.instanceName)"
 Write-Host "InstallDir  : $InstallDir"
@@ -47,13 +47,13 @@ if ($runtimeMode -eq "windows") {
 $launcherRunning = $false
 try {
     $health = Invoke-RestMethod -Uri "http://127.0.0.1:$port/api/local/health" -TimeoutSec 2
-    $sameDir = $true
+    $sameDir = $false
     if ($health.installDir) {
         $sameDir = ([System.IO.Path]::GetFullPath([string]$health.installDir).TrimEnd('\')).Equals($InstallDir.TrimEnd('\'), [System.StringComparison]::OrdinalIgnoreCase)
     }
-    if ($health.ok -and $health.instanceName -eq $cfg.instanceName -and $sameDir) {
+    if ($health.ok -and $health.instanceName -eq $cfg.instanceName -and $sameDir -and $health.pid -in (Find-HappyInstanceLaunchers $InstallDir).ProcessId) {
         $launcherRunning = $true
-        Write-Host "Web Launcher: RUNNING (ok=$($health.ok), mode=$($health.runtimeMode), url=http://127.0.0.1:$port/)"
+        Write-Host "本机启动器：运行中 RUNNING (ok=$($health.ok), mode=$($health.runtimeMode), url=http://127.0.0.1:$port/)"
     } else {
         Write-Host "Web Launcher: PORT_CONFLICT (port $port served by another Happy instance '$($health.instanceName)' at '$($health.installDir)')"
     }
@@ -62,7 +62,7 @@ try {
     if ($portOwner.inUse) {
         Write-Host "Web Launcher: PORT_CONFLICT (port $port occupied by PID $($portOwner.pid) / $($portOwner.processName))"
     } else {
-        Write-Host "Web Launcher: STOPPED (run Open-Happy-Console.cmd or Start-Happy.cmd to start without reinstalling)"
+        Write-Host "本机启动器：已停止 STOPPED (run Open-Happy-Console.cmd or Start-Happy.cmd to start without reinstalling)"
     }
 }
 
@@ -86,7 +86,9 @@ if ($runtimeMode -eq "windows") {
     $nodeExe = Join-Path $InstallDir "runtime-win\node.exe"
     $bootScript = Join-Path $InstallDir "worker-win\worker-bootstrap.mjs"
     if ((Test-Path -LiteralPath $nodeExe -PathType Leaf) -and (Test-Path -LiteralPath $bootScript -PathType Leaf)) {
-        $wStatus = (& $nodeExe $bootScript worker-status --config $configPath 2>&1 | Out-String).Trim()
+        $wStatus = (& $nodeExe --disable-warning=ExperimentalWarning $bootScript worker-status --config $configPath | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        if ($wStatus -like 'RUNNING:*') { Write-Host '本机 Worker 运行中' } else { Write-Host '本机 Worker 已停止' }
         $intentNote = if ($intent.workerDesired -eq "stopped") { " (explicitly stopped)" } else { "" }
         Write-Host "Win Worker  : $wStatus$intentNote"
     } else {

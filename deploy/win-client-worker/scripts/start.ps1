@@ -1,13 +1,15 @@
-param(
+﻿param(
     [string]$InstallDir = "",
     [switch]$OpenBrowser,
     [switch]$OpenConsole,
     [switch]$StartWorker,
     [switch]$LauncherOnly,
+    [switch]$ResumePaired,
     [switch]$NoAutoWorker
 )
 
 $ErrorActionPreference = "Stop"
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new()
 
 if (-not $InstallDir) { $InstallDir = Split-Path -Parent $PSScriptRoot }
 $InstallDir = [System.IO.Path]::GetFullPath($InstallDir)
@@ -26,6 +28,7 @@ if ($cfg.runtimeMode -eq "wsl2") {
     $runtimeMode = "wsl2"
 }
 
+if ($runtimeMode -eq 'windows') { Assert-HappyNativePaths $InstallDir $cfg }
 $logsDir = Join-Path $InstallDir "logs"
 New-Item -ItemType Directory -Path $logsDir -Force | Out-Null
 
@@ -45,13 +48,13 @@ function Test-HealthyInstanceLauncher([int]$Port, [string]$InstanceName, [string
             return [PSCustomObject]@{ match = $false; otherHappy = $false; info = $null }
         }
         $sameInstance = ($resp.instanceName -eq $InstanceName)
-        $sameDir = $true
+        $sameDir = $false
         if ($resp.installDir) {
             $normResp = [System.IO.Path]::GetFullPath([string]$resp.installDir).TrimEnd('\')
             $normExp = [System.IO.Path]::GetFullPath($ExpectedInstallDir).TrimEnd('\')
             $sameDir = $normResp.Equals($normExp, [System.StringComparison]::OrdinalIgnoreCase)
         }
-        if ($sameInstance -and $sameDir) {
+        if ($sameInstance -and $sameDir -and $resp.service -eq 'happy-windows-client-launcher' -and $resp.pid -in (Find-HappyInstanceLaunchers $ExpectedInstallDir).ProcessId) {
             return [PSCustomObject]@{ match = $true; otherHappy = $false; info = $resp }
         }
         return [PSCustomObject]@{ match = $false; otherHappy = $true; info = $resp }
@@ -117,7 +120,7 @@ if (-not $running) {
     } catch {}
     if (-not $launchedPid) {
         $proc = Start-Process -FilePath $nodeExe `
-            -ArgumentList @($serverScript, "--config", $configPath, "--port", "$port", "--log-file", $launcherLog) `
+            -ArgumentList @(('"'+$serverScript+'"'), "--config", ('"'+$configPath+'"'), "--port", "$port", "--log-file", ('"'+$launcherLog+'"')) `
             -WorkingDirectory $InstallDir `
             -WindowStyle Hidden `
             -PassThru
@@ -165,7 +168,7 @@ if ($runtimeMode -eq "windows") {
 }
 
 $shouldStartWorker = $false
-if ($StartWorker) {
+if ($StartWorker -or ($ResumePaired -and $isPaired -and -not $LauncherOnly -and $runtimeMode -eq "windows")) {
     $shouldStartWorker = $true
 } elseif (-not $LauncherOnly -and -not $NoAutoWorker -and $isPaired) {
     if ($intent.workerDesired -eq "stopped") {
@@ -178,11 +181,26 @@ if ($StartWorker) {
 if ($shouldStartWorker) {
     try {
         if ($runtimeMode -eq "windows") {
-            $wResp = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$port/api/local/worker/start" -TimeoutSec 25
+            $wResp = Invoke-RestMethod -Method Post -ContentType "application/json" -Body "{}" -MaximumRedirection 0 -Uri "http://127.0.0.1:$port/api/local/worker/start" -TimeoutSec 25
             if (-not $wResp.ok) {
                 throw "Failed to start Native Windows Worker: $($wResp.error)"
             }
-            Write-Host "Windows Native Worker: $($wResp.output)"
+            $deadline = (Get-Date).AddSeconds(20)
+            $ready = $false
+            do {
+                $workers = (Inspect-HappyInstanceProcesses $InstallDir).WorkerProcesses
+                $daemon = Get-HappyDaemonPort $InstallDir $workers.ProcessId
+                if ($daemon) {
+                    try {
+                        $status = Invoke-RestMethod -Method Post -ContentType "application/json" -Body "{}" -MaximumRedirection 0 -Uri "http://127.0.0.1:$daemon/status" -TimeoutSec 2
+                        if ($status.connected) { $ready = $true; break }
+                    } catch {}
+                }
+                if (-not $workers.Count) { break }
+                Start-Sleep -Milliseconds 500
+            } while ((Get-Date) -lt $deadline)
+            if (-not $ready) { throw 'Worker 未确认上线。检查网络、配对及 logs\worker.log 后重试。' }
+            Write-Host "本机服务已就绪，Worker 已连接 Relay（PID $($workers.ProcessId)）。"
         } else {
             $wslConfig = "/mnt/" + $configPath.Substring(0,1).ToLowerInvariant() + "/" + $configPath.Substring(3).Replace('\', '/')
             $wslOpsPath = Join-Path $InstallDir "scripts\wsl-ops.sh"
@@ -196,7 +214,7 @@ if ($shouldStartWorker) {
             Write-Host "WSL2 Worker: $wOut"
         }
     } catch {
-        if ($StartWorker) {
+        if ($StartWorker -or $ResumePaired) {
             throw
         } else {
             Write-Warning "Web Launcher is running, but auto-starting paired Worker failed: $($_.Exception.Message)"
@@ -205,6 +223,7 @@ if ($shouldStartWorker) {
     }
 }
 
+if ($ResumePaired -and -not $isPaired) { Write-Host '本机启动器已就绪。Worker 尚未配对，请打开本机配置。' }
 if ($OpenConsole) {
     $consoleUrl = "http://127.0.0.1:$port/client-setup"
     Start-Process $consoleUrl | Out-Null

@@ -1,9 +1,10 @@
-param(
+﻿param(
     [string]$InstallDir = "",
     [switch]$OpenBrowser,
     [switch]$OpenConsole,
     [switch]$StartWorker,
     [switch]$LauncherOnly,
+    [switch]$TasksConfirmed,
     [switch]$WorkerOnly
 )
 
@@ -26,16 +27,16 @@ if ($cfg.runtimeMode -eq "wsl2") {
     $runtimeMode = "wsl2"
 }
 
+if ($runtimeMode -eq 'windows') {
+    & "$PSScriptRoot\stop.ps1" -InstallDir $InstallDir -LauncherOnly:$LauncherOnly -WorkerOnly:$WorkerOnly -PreserveWorkerIntent -TasksConfirmed:$TasksConfirmed
+    if ($LASTEXITCODE -ne 0) { throw '停止失败，未继续重启。' }
+    & "$PSScriptRoot\start.ps1" -InstallDir $InstallDir -LauncherOnly:$LauncherOnly -StartWorker:($WorkerOnly -or $StartWorker) -ResumePaired -OpenBrowser:$OpenBrowser -OpenConsole:$OpenConsole
+    exit 0
+}
+
 $intentBefore = Get-LauncherIntentState $InstallDir
 $wasWorkerRunning = $false
-if ($runtimeMode -eq "windows") {
-    $nodeExe = Join-Path $InstallDir "runtime-win\node.exe"
-    $bootScript = Join-Path $InstallDir "worker-win\worker-bootstrap.mjs"
-    if ((Test-Path -LiteralPath $nodeExe -PathType Leaf) -and (Test-Path -LiteralPath $bootScript -PathType Leaf)) {
-        $st = (& $nodeExe $bootScript worker-status --config $configPath 2>$null | Out-String).Trim()
-        if ($st -like "RUNNING:*") { $wasWorkerRunning = $true }
-    }
-} elseif ($cfg.wslDistro -and $cfg.wslStateDir) {
+if ($cfg.wslDistro -and $cfg.wslStateDir) {
     $wslOpsPath = Join-Path $InstallDir "scripts\wsl-ops.sh"
     $wslOpsSh = "/mnt/" + $wslOpsPath.Substring(0,1).ToLowerInvariant() + "/" + $wslOpsPath.Substring(3).Replace('\', '/')
     $st = (& wsl.exe -d $cfg.wslDistro --exec /bin/bash $wslOpsSh worker-status $cfg.wslStateDir 2>$null | Out-String).Trim()

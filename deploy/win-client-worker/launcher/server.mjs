@@ -887,13 +887,13 @@ async function startWorkerProcess(cfg) {
 
     const stateDir = cfg.windowsStateDir || path.join(path.dirname(configPath), 'state');
     const pidFile = path.join(stateDir, 'worker.pid');
-    const deadline = Date.now() + 5000;
+    const deadline = Date.now() + 15000;
     while (Date.now() < deadline) {
       await new Promise(r => setTimeout(r, 200));
       if (fs.existsSync(pidFile)) {
         const pidText = fs.readFileSync(pidFile, 'utf8').trim();
         const pid = Number(pidText);
-        if (Number.isInteger(pid) && pid > 0) {
+        if (pid === child.pid && pid > 0) {
           try {
             process.kill(pid, 0);
             return `STARTED:${pid}`;
@@ -905,12 +905,6 @@ async function startWorkerProcess(cfg) {
         throw new Error(`WORKER_START_FAILED(exit=${child.exitCode}): ${tail}`);
       }
     }
-    try {
-      if (child.pid) {
-        process.kill(child.pid, 0);
-        return `STARTED:${child.pid}`;
-      }
-    } catch {}
     const tail = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8').slice(-800).trim() : '';
     throw new Error(`WORKER_START_TIMEOUT: ${tail}`);
   }
@@ -935,7 +929,7 @@ async function startWorkerProcess(cfg) {
 async function stopWorkerProcess(cfg) {
   const mode = resolveRuntimeMode(cfg);
   if (mode === 'windows') {
-    const { stdout } = await runWorkerBootstrap(cfg, ['stop-worker'], 25000);
+    const { stdout } = await runWorkerBootstrap(cfg, ['stop-worker'], 70000);
     return stdout || 'STOPPED';
   }
   return new Promise((resolve, reject) => {
@@ -955,7 +949,7 @@ async function stopWorkerProcess(cfg) {
 }
 
 async function restartWorkerProcess(cfg) {
-  await stopWorkerProcess(cfg).catch(() => {});
+  await stopWorkerProcess(cfg);
   return startWorkerProcess(cfg);
 }
 

@@ -196,7 +196,7 @@ function Get-LockedInstallFiles([string]$TargetInstallDir) {
 
 function Copy-TreeSafe([string]$Src, [string]$Dst) {
     New-Item -ItemType Directory -Path $Dst -Force | Out-Null
-    $output = & robocopy.exe $Src $Dst /MIR /R:2 /W:1 /NFL /NDL /NJH /NJS /NC /NS /NP 2>&1
+    $output = & robocopy.exe $Src $Dst /E /XJ /R:2 /W:1 /NFL /NDL /NJH /NJS /NC /NS /NP 2>&1
     $rc = $LASTEXITCODE
     if ($rc -ge 8) {
         $detail = ($output | ForEach-Object { [string]$_ } | Where-Object { $_.Trim() } | Select-Object -First 8) -join " | "
@@ -441,7 +441,7 @@ $initialSafeInstance = ($InstanceName -replace '[^A-Za-z0-9._-]', '_')
 if (-not $explicitInstallDir) {
     $InstallDir = Join-Path $env:LOCALAPPDATA "HappyClientWorker\$initialSafeInstance"
 }
-$InstallDir = [System.IO.Path]::GetFullPath($InstallDir)
+$InstallDir = Assert-CanonicalWindowsDir $InstallDir "InstallDir"
 
 # Read optional defaults.json (non-secret defaultRelayUrl / mobileDownloads only)
 $defaultsPath = Join-Path $PackageRoot "defaults.json"
@@ -627,6 +627,9 @@ if ($explicitProjectDir) {
     $ProjectDir = Assert-CanonicalWindowsDir (Join-Path $InstallDir "workspace") "ProjectDir"
 }
 
+Assert-HappyProgramDirs $InstallDir $ProjectDir
+if ($existingMode -eq 'windows') { Assert-HappyNativePaths $InstallDir $existingConfig }
+
 $wslProjectDir = ""
 if ($resolvedRuntimeMode -eq "wsl2") {
     $wslProjectDir = Convert-ToWslPath $ProjectDir
@@ -783,7 +786,7 @@ $wasWorkerRunning = $false
 $installDirExists = Test-Path -LiteralPath $InstallDir -PathType Container
 if ($installDirExists) {
     $procInfo = Inspect-TargetInstallProcesses $InstallDir
-    if ($procInfo.ActiveTaskProcesses.Count -gt 0) {
+    if (Test-HappyActiveTasks $InstallDir $procInfo) {
         [Console]::Error.WriteLine("[INSTALL_BLOCKED_ACTIVE_TASK]")
         [Console]::Error.WriteLine("Refusing to overwrite '$InstallDir' while active detached coding task(s) are running from this directory:")
         foreach ($tp in $procInfo.ActiveTaskProcesses) {
@@ -804,79 +807,26 @@ if ($installDirExists) {
     if ($procInfo.DesktopProcesses.Count -gt 0) {
         $desktopStopped = Stop-HappyInstanceDesktopGracefully $InstallDir 8
         if (-not $desktopStopped) {
-            foreach ($dp in @((Inspect-TargetInstallProcesses $InstallDir).DesktopProcesses)) {
-                try { Stop-Process -Id $dp.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
-            }
-            Start-Sleep -Milliseconds 400
+            throw '客户端仍在运行。请从托盘退出本实例后重试。'
         }
         Write-Host "  - Closed existing Happy Desktop window for '$SafeInstance'"
     }
 
-    # 2. Stop Launcher first so it cannot auto-respawn Worker while upgrading
-    if ($procInfo.LauncherProcesses.Count -gt 0) {
-        foreach ($lp in $procInfo.LauncherProcesses) {
-            try { Stop-Process -Id $lp.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
+    if ($existingMode -eq "windows") {
+        $wasWorkerRunning = $procInfo.WorkerProcesses.Count -gt 0 -and $existingMode -eq $resolvedRuntimeMode
+        # Use the new package's verified stop, even for 62249c8 upgrades.
+        if ($procInfo.LauncherProcesses.Count -or $procInfo.WorkerProcesses.Count -or $procInfo.HostedDotProcesses.Count) {
+            & "$PSScriptRoot\stop.ps1" -InstallDir $InstallDir -PreserveWorkerIntent
+            if ($LASTEXITCODE -ne 0) { throw '旧实例未停止，已取消覆盖。' }
         }
-        $waitDeadline = (Get-Date).AddSeconds(8)
-        while ((Get-Date) -lt $waitDeadline) {
-            $rem = @((Inspect-TargetInstallProcesses $InstallDir).LauncherProcesses)
-            if ($rem.Count -eq 0) { break }
-            Start-Sleep -Milliseconds 200
-        }
-        Remove-Item -Force (Join-Path $InstallDir "launcher.pid") -ErrorAction SilentlyContinue
-        Write-Host "  - Stopped existing Happy Web Launcher for '$SafeInstance'"
-    }
-
-    # 3. Stop existing worker + instance-owned Hosted Dots cleanly
-    if ($existingMode -eq "wsl2" -and $existingConfig.wslDistro -and $existingConfig.wslStateDir) {
+    } elseif ($existingMode -eq "wsl2" -and $existingConfig.wslDistro -and $existingConfig.wslStateDir) {
+        & "$PSScriptRoot\stop.ps1" -InstallDir $InstallDir -LauncherOnly
         $prevWslOps = Convert-ToWslPath (Join-Path $PackageRoot "scripts\wsl-ops.sh")
         $prevWStatus = (& wsl.exe -d ([string]$existingConfig.wslDistro) --exec /bin/bash $prevWslOps worker-status ([string]$existingConfig.wslStateDir) 2>$null | Out-String).Trim()
         if ($prevWStatus -like "RUNNING:*") {
             $wasWorkerRunning = ($existingMode -eq $resolvedRuntimeMode)
             & wsl.exe -d ([string]$existingConfig.wslDistro) --exec /bin/bash $prevWslOps stop-worker ([string]$existingConfig.wslStateDir) 2>&1 | Out-Null
             Write-Host "  - Stopped existing WSL2 Worker for '$SafeInstance'"
-        }
-    } elseif ($procInfo.WorkerProcesses.Count -gt 0 -or $procInfo.HostedDotProcesses.Count -gt 0 -or (Test-Path (Join-Path $InstallDir "state\worker.pid"))) {
-        $existingNode = Join-Path $InstallDir "runtime-win\node.exe"
-        $existingBoot = Join-Path $InstallDir "worker-win\worker-bootstrap.mjs"
-        if ($procInfo.WorkerProcesses.Count -gt 0 -and $existingMode -eq $resolvedRuntimeMode) {
-            $wasWorkerRunning = $true
-        }
-        if ((Test-Path $existingNode) -and (Test-Path $existingBoot) -and (Test-Path $configPath)) {
-            $stRes = Run-NodeWithOptionalCa $existingNode @($existingBoot, "worker-status", "--config", $configPath) ""
-            if ($stRes.Output -like "RUNNING:*") {
-                $wasWorkerRunning = ($existingMode -eq $resolvedRuntimeMode)
-            }
-            Run-NodeWithOptionalCa $existingNode @($existingBoot, "stop-worker", "--config", $configPath) "" | Out-Null
-            Write-Host "  - Stopped existing Native Windows Worker for '$SafeInstance'"
-        }
-
-        # Wait up to 8s for graceful Hosted Dot & Worker exit, then clean up ONLY verified
-        # instance-owned Worker PIDs (without /T) and verified Hosted Dot producer trees
-        # (handles upgrading from older packages whose stop-worker left Hosted Dot processes alive).
-        $stopDeadline = (Get-Date).AddSeconds(8)
-        while ((Get-Date) -lt $stopDeadline) {
-            $post = Inspect-TargetInstallProcesses $InstallDir
-            if ($post.WorkerProcesses.Count -eq 0 -and $post.HostedDotProcesses.Count -eq 0) { break }
-            Start-Sleep -Milliseconds 300
-        }
-        $post = Inspect-TargetInstallProcesses $InstallDir
-        foreach ($wp in $post.WorkerProcesses) {
-            try { & taskkill.exe /PID $wp.ProcessId /F 2>&1 | Out-Null } catch {}
-        }
-        foreach ($hd in $post.HostedDotRoots) {
-            try { & taskkill.exe /PID $hd.ProcessId /T /F 2>&1 | Out-Null } catch {}
-        }
-        Start-Sleep -Milliseconds 400
-        $postAfterRoots = Inspect-TargetInstallProcesses $InstallDir
-        foreach ($hp in $postAfterRoots.HostedDotProcesses) {
-            try { Stop-Process -Id $hp.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
-        }
-        $cleanupDeadline = (Get-Date).AddSeconds(5)
-        while ((Get-Date) -lt $cleanupDeadline) {
-            $rem = Inspect-TargetInstallProcesses $InstallDir
-            if ($rem.WorkerProcesses.Count -eq 0 -and $rem.HostedDotProcesses.Count -eq 0) { break }
-            Start-Sleep -Milliseconds 250
         }
     }
 
@@ -939,12 +889,7 @@ foreach ($folder in $foldersToCopy) {
     $dst = Join-Path $InstallDir $folder
     Copy-TreeSafe $src $dst
 }
-# Remove legacy duplicate bundled web/ folder on upgrade (UI is now served by formal Happy Web).
-$legacyWebDir = Join-Path $InstallDir "web"
-if (Test-Path -LiteralPath $legacyWebDir) {
-    Remove-Item -Recurse -Force $legacyWebDir -ErrorAction SilentlyContinue
-}
-foreach ($file in @("HappyDesktop.exe", "VERSION", "README-WINDOWS.md", "defaults.json")) {
+foreach ($file in @("HappyDesktop.exe", "VERSION", "README-WINDOWS.md", "defaults.json", "program-files.txt")) {
     $src = Join-Path $PackageRoot $file
     if (Test-Path $src) { Copy-Item -Force $src (Join-Path $InstallDir $file) }
 }
@@ -956,7 +901,6 @@ $winStateDir   = Join-Path $InstallDir "state"
 if ($resolvedRuntimeMode -eq "windows") {
     if ($useWinWorkerTar) {
         Write-Host "[3/6] Extracting zero-symlink Native Windows Worker runtime & hardening NTFS ACL..."
-        if (Test-Path $winWorkerDir) { Remove-Item -Recurse -Force $winWorkerDir -ErrorAction SilentlyContinue }
         New-Item -ItemType Directory -Path $winWorkerDir -Force | Out-Null
         $tarOut = & tar.exe -xzf $winWorkerTar -C $winWorkerDir 2>&1
         if ($LASTEXITCODE -ne 0) {
@@ -1054,7 +998,12 @@ $configObj = [ordered]@{
     exportEnrollmentPath   = $exportEnr
     model                  = $resolvedModel
 }
-Write-Utf8NoBomAtomic $configPath ($configObj | ConvertTo-Json -Depth 6)
+if ($hasExistingConfig -and $existingMode -eq $resolvedRuntimeMode) {
+    foreach ($field in $existingConfig.PSObject.Properties) {
+        if (-not $configObj.Contains($field.Name)) { $configObj[$field.Name] = $field.Value }
+    }
+}
+Write-Utf8NoBomAtomic $configPath ($configObj | ConvertTo-Json -Depth 16)
 
 if ($resolvedRuntimeMode -eq "windows") {
     Write-Host "[5/6] Initializing isolated Worker Ed25519 identity in native Windows private state..."
@@ -1090,7 +1039,16 @@ $statusCmd     = "@echo off`r`nsetlocal`r`npowershell.exe -NoProfile -ExecutionP
 $openWebCmd    = "@echo off`r`nsetlocal`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0scripts\start.ps1`" -InstallDir `"%~dp0.`" -OpenBrowser %*`r`n$cmdErrorTail"
 $openConsoleCmd = "@echo off`r`nsetlocal`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0scripts\start.ps1`" -InstallDir `"%~dp0.`" -OpenConsole -LauncherOnly %*`r`n$cmdErrorTail"
 $repairCmd     = "@echo off`r`nsetlocal`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0scripts\repair.ps1`" -InstallDir `"%~dp0.`" %*`r`nset `"EXIT_CODE=%ERRORLEVEL%`"`r`nif `"%HAPPY_NON_INTERACTIVE%`"==`"`" pause`r`nexit /b %EXIT_CODE%`r`n"
-$uninstallCmd  = "@echo off`r`nsetlocal`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0scripts\uninstall.ps1`" -InstallDir `"%~dp0.`" %*`r`n$cmdErrorTail"
+$uninstallCmd = @'
+@echo off
+setlocal EnableDelayedExpansion
+(
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\uninstall.ps1" %*
+  set "code=!errorlevel!"
+  if not defined HAPPY_NON_INTERACTIVE pause
+  exit /b !code!
+)
+'@
 
 if ($resolvedRuntimeMode -eq "windows") {
     $happyCliCmd = "@echo off`r`nsetlocal`r`nif `"%HAPPY_HOME_DIR%`"==""`" set `"HAPPY_HOME_DIR=%~dp0state\happy`"`r`nset `"PATH=%~dp0runtime-win;%~dp0runtime-win\codex\bin;%~dp0runtime-win\codex\codex-path;%PATH%`"`r`n`"%~dp0runtime-win\node.exe`" `"%~dp0worker-win\packages\happy-cli\bin\happy.mjs`" %*`r`nexit /b %ERRORLEVEL%`r`n"
@@ -1098,6 +1056,9 @@ if ($resolvedRuntimeMode -eq "windows") {
     $happyCliCmd = "@echo off`r`nsetlocal`r`nwsl.exe -d `"$resolvedWslDistro`" -- env `"HAPPY_HOME_DIR=$wslStateDir/happy`" `"$wslRuntimeDir/node/bin/node`" `"$wslRuntimeDir/packages/happy-cli/bin/happy.mjs`" %*`r`nexit /b %ERRORLEVEL%`r`n"
 }
 
+if ($resolvedRuntimeMode -eq 'windows') {
+    $startCmd = $startCmd.Replace(' %*', ' -ResumePaired %*')
+}
 Write-Utf8NoBomAtomic (Join-Path $InstallDir "Start-Happy.cmd") $startCmd
 Write-Utf8NoBomAtomic (Join-Path $InstallDir "Stop-Happy.cmd") $stopCmd
 Write-Utf8NoBomAtomic (Join-Path $InstallDir "Restart-Happy.cmd") $restartCmd
@@ -1108,6 +1069,26 @@ Write-Utf8NoBomAtomic (Join-Path $InstallDir "Repair-Happy.cmd") $repairCmd
 Write-Utf8NoBomAtomic (Join-Path $InstallDir "Uninstall-Happy.cmd") $uninstallCmd
 Write-Utf8NoBomAtomic (Join-Path $InstallDir "happy.cmd") $happyCliCmd
 
+if ($resolvedRuntimeMode -eq 'windows') {
+    $manageCmd = '@echo off' + [Environment]::NewLine + 'start "" "%~dp0HappyDesktop.exe" --install-dir "%~dp0." --open-control --no-auto-start-service'
+    Write-Utf8NoBomAtomic (Join-Path $InstallDir '本机服务管理.cmd') $manageCmd
+    $commands = @{ '查看服务状态' = 'status'; '启动服务' = 'start'; '停止服务' = 'stop'; '重启服务' = 'restart' }
+    foreach ($name in $commands.Keys) {
+        $script = $commands[$name]
+        $extra = if ($script -eq 'start') { ' -ResumePaired' } else { '' }
+        $cmd = @"
+@echo off
+setlocal
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\$script.ps1"$extra
+set "code=%errorlevel%"
+if not defined HAPPY_NON_INTERACTIVE pause
+exit /b %code%
+"@
+        Write-Utf8NoBomAtomic (Join-Path $InstallDir "$name.cmd") ($cmd -replace '\r?\n', [Environment]::NewLine)
+    }
+    Write-Utf8NoBomAtomic (Join-Path $InstallDir '卸载客户端.cmd') $uninstallCmd
+}
+
 $installedDesktopExe = Join-Path $InstallDir "HappyDesktop.exe"
 $hasDesktopExe = Test-Path -LiteralPath $installedDesktopExe -PathType Leaf
 if (-not $NoDesktopShortcut) {
@@ -1115,6 +1096,12 @@ if (-not $NoDesktopShortcut) {
         $desktop = [Environment]::GetFolderPath("Desktop")
         if ($desktop -and (Test-Path $desktop)) {
             $shell = New-Object -ComObject WScript.Shell
+            foreach ($linkName in @("Happy Client ($SafeInstance)", "Happy 本机配置 ($SafeInstance)", "Happy 本机服务管理 ($SafeInstance)")) {
+                $path = Join-Path $desktop "$linkName.lnk"
+                if ((Test-Path -LiteralPath $path) -and $shell.CreateShortcut($path).WorkingDirectory -ne $InstallDir) {
+                    throw '同名桌面快捷方式属于其他安装，已保留。'
+                }
+            }
             $lnk = $shell.CreateShortcut((Join-Path $desktop "Happy Client ($SafeInstance).lnk"))
             if ($hasDesktopExe) {
                 $lnk.TargetPath = $installedDesktopExe
@@ -1131,6 +1118,13 @@ if (-not $NoDesktopShortcut) {
             $consoleLink.TargetPath = Join-Path $InstallDir "Open-Happy-Console.cmd"
             $consoleLink.WorkingDirectory = $InstallDir
             $consoleLink.Save()
+            if ($hasDesktopExe -and $resolvedRuntimeMode -eq 'windows') {
+                $manage = $shell.CreateShortcut((Join-Path $desktop "Happy 本机服务管理 ($SafeInstance).lnk"))
+                $manage.TargetPath = $installedDesktopExe
+                $manage.Arguments = "--open-control --no-auto-start-service --install-dir `"$InstallDir`""
+                $manage.WorkingDirectory = $InstallDir
+                $manage.Save()
+            }
         }
     } catch {
         Write-Warning "Desktop shortcut skipped: $($_.Exception.Message)"

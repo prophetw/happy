@@ -1,171 +1,111 @@
 ﻿param(
     [string]$InstallDir = "",
     [switch]$KeepState,
-    [switch]$RemoveState,
-    [switch]$RemoveWslState,
-    [switch]$NonInteractive
+    [switch]$NonInteractive,
+    [switch]$Confirmed,
+    [switch]$ShowResult
 )
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new()
+. (Join-Path $PSScriptRoot 'acl-helpers.ps1')
 
-$ErrorActionPreference = "Continue"
-if (-not $InstallDir) { $InstallDir = Split-Path -Parent $PSScriptRoot }
-$InstallDir = [System.IO.Path]::GetFullPath($InstallDir)
-$configPath = Join-Path $InstallDir "config.json"
-$cfg = $null
-if (Test-Path $configPath) {
-    try { $cfg = Get-Content -Raw -Encoding UTF8 $configPath | ConvertFrom-Json } catch {}
-}
-
-$runtimeMode = "windows"
-if ($cfg) {
-    if ($cfg.runtimeMode -eq "wsl2") { $runtimeMode = "wsl2" }
-    elseif (-not $cfg.runtimeMode -and $cfg.wslDistro -and $cfg.wslRuntimeDir) { $runtimeMode = "wsl2" }
-}
-if ($KeepState -and ($RemoveState -or $RemoveWslState)) {
-    throw "Cannot specify -KeepState together with -RemoveState or -RemoveWslState."
-}
-$purgeState = [bool]($RemoveState -or $RemoveWslState)
-if (-not $KeepState -and -not $purgeState -and -not $NonInteractive -and [Environment]::UserInteractive) {
-    Write-Host ""
-    Write-Host "卸载 Happy Windows 实例：$InstallDir"
-    Write-Host "  [1] 保留本机配置与状态（默认，重装后可继续使用）"
-    Write-Host "  [2] 完全清除本实例本地数据（不影响项目目录、个人 CLI 配置、其他实例和云端历史）"
-    $choice = Read-Host "请选择 [1/2]（直接回车默认为 1）"
-    if ($choice -and $choice.Trim() -eq "2") {
-        $confirm = Read-Host "请输入 DELETE 确认完全清除本实例本地数据"
-        if ($confirm -eq "DELETE") {
-            $purgeState = $true
-        } else {
-            Write-Host "未确认 DELETE，将保留本机配置与状态。"
-        }
+function Remove-LocalClient {
+    $root = Split-Path -Parent $PSScriptRoot
+    if ($InstallDir -and [IO.Path]::GetFullPath($InstallDir).TrimEnd('\') -ne $root) { throw '请从目标实例的安装目录运行卸载。' }
+    $cfg = Get-Content -LiteralPath "$root\config.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+    Assert-HappyNativePaths $root $cfg
+    if ($cfg.instanceName -notmatch '^[a-z0-9._-]+$' -or
+        (Get-Content -LiteralPath "$root\VERSION" -TotalCount 1) -notmatch '^\d+\.\d+\.\d+-win-native\+') {
+        throw '不能核实本机实例和版本，已中止。'
     }
-}
+    $instance = $cfg.instanceName
+    Write-Host "卸载 Happy（$instance） $root"
+    Write-Host '将停止此实例、退出客户端，移除程序、自启动及快捷方式。保留配置、身份、会话和工作区。'
+    if (-not $Confirmed) {
+        if ($NonInteractive -or $env:HAPPY_NON_INTERACTIVE -eq '1') { throw '需要明确确认卸载。' }
+        if ((Read-Host '输入 YES 确认卸载，回车取消') -cne 'YES') { Write-Host '已取消，未做改动。'; return }
+    }
+    Assert-HappyProgramDirs $root $cfg.windowsProjectDir
+    $manifest = "$root\program-files.txt"
+    $files = [IO.File]::ReadAllLines($manifest)
+    if ('scripts/uninstall.ps1' -notin $files -or 'worker-win/worker-bootstrap.mjs' -notin $files) {
+        throw '程序清单不完整。'
+    }
+    foreach ($file in $files) {
+        if ($file -notmatch '^(scripts|launcher|runtime-win|worker-win)/' -or
+            $file -match '[:\\]|(^|/)\.{1,2}(/|$)|//|[ .](/|$)') { throw "程序清单路径无效 $file" }
+    }
+    $before = Inspect-HappyInstanceProcesses $root
+    if ((Test-HappyActiveTasks $root $before) -or $before.OtherDirProcesses.Count) {
+        throw '[UNINSTALL_BLOCKED_ACTIVE_TASK] 有活动任务或程序占用。请等待任务完成并关闭占用程序后重试。'
+    }
+    Write-Host '正在停止服务并等待文件释放…'
+    & "$PSScriptRoot\stop.ps1" -InstallDir $root
+    if ($LASTEXITCODE -ne 0) { throw '未能停止本机服务。' }
+    if ($before.DesktopProcesses.Count -and -not (Stop-HappyInstanceDesktopGracefully $root 10)) {
+        throw '桌面客户端仍在运行，请从托盘退出后重试。'
+    }
+    $after = Inspect-HappyInstanceProcesses $root
+    if ($after.DesktopProcesses.Count + $after.WorkerProcesses.Count + $after.LauncherProcesses.Count +
+        $after.ActiveTaskProcesses.Count + $after.OtherDirProcesses.Count + $after.HostedDotProcesses.Count) {
+        throw '仍有任务或程序运行，请等待退出后重试。'
+    }
 
-$aclHelpers = Join-Path $InstallDir "scripts\acl-helpers.ps1"
-if (Test-Path -LiteralPath $aclHelpers -PathType Leaf) {
-    . $aclHelpers
-}
-
-# Gracefully close HappyDesktop.exe and clean its autostart entry for THIS instance if installed
-$desktopExe = Join-Path $InstallDir "HappyDesktop.exe"
-if (-not (Test-Path -LiteralPath $desktopExe -PathType Leaf)) {
-    $desktopExe = Join-Path $InstallDir "desktop\HappyDesktop.exe"
-}
-if (Test-Path -LiteralPath $desktopExe -PathType Leaf) {
-    try {
-        $autostartProc = Start-Process -FilePath $desktopExe -ArgumentList @("--install-dir", $InstallDir, "--disable-autostart") -WindowStyle Hidden -PassThru -ErrorAction Stop
-        if ($autostartProc) { [void]$autostartProc.WaitForExit(8000) }
-    } catch {}
-    if (Get-Command Stop-HappyInstanceDesktopGracefully -ErrorAction SilentlyContinue) {
-        Stop-HappyInstanceDesktopGracefully $InstallDir 8 | Out-Null
-    } else {
+    # Same instance names may exist at unrelated paths. Require the exact launch command.
+    $run = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Run', $true)
+    if ($run) {
         try {
-            $quitProc = Start-Process -FilePath $desktopExe -ArgumentList @("--install-dir", $InstallDir, "--quit-desktop") -WindowStyle Hidden -PassThru -ErrorAction Stop
-            if ($quitProc) { [void]$quitProc.WaitForExit(8000) }
-        } catch {}
+            $key = "HappyDesktop_$instance"
+            $expected = '"{0}\HappyDesktop.exe" --install-dir "{0}" --start-hidden' -f $root
+            if ($run.GetValue($key) -eq $expected) { $run.DeleteValue($key) }
+        } finally { $run.Dispose() }
     }
-}
-
-$stopScript = Join-Path $InstallDir "scripts\stop.ps1"
-if (Test-Path $stopScript) {
-    & $stopScript -InstallDir $InstallDir
-}
-
-# Protect active detached coding tasks: never blindly taskkill everything under $InstallDir.
-if (Get-Command Inspect-HappyInstanceProcesses -ErrorAction SilentlyContinue) {
-    $postStop = Inspect-HappyInstanceProcesses $InstallDir
-    if ($postStop.ActiveTaskProcesses.Count -gt 0) {
-        [Console]::Error.WriteLine("[UNINSTALL_BLOCKED_ACTIVE_TASK]")
-        [Console]::Error.WriteLine("Refusing to remove runtime files while active detached coding task(s) are running:")
-        foreach ($tp in $postStop.ActiveTaskProcesses) {
-            [Console]::Error.WriteLine("  PID=$($tp.ProcessId) Name=$($tp.Name) Exe=$($tp.ExecutablePath)")
+    $desktop = [Environment]::GetFolderPath('Desktop')
+    if ($desktop) {
+        $shell = New-Object -ComObject WScript.Shell
+        foreach ($name in 'Happy Client','Happy 本机配置','Happy 本机服务管理') {
+            $link = Join-Path $desktop "$name ($instance).lnk"
+            if (-not [IO.File]::Exists($link)) { continue }
+            $shortcut = $shell.CreateShortcut($link)
+            if ($shortcut.WorkingDirectory -eq $root -and $shortcut.TargetPath -in @(
+                "$root\HappyDesktop.exe","$root\Open-Happy-Web.cmd","$root\Open-Happy-Console.cmd")) {
+                [IO.File]::Delete($link)
+            }
         }
-        exit 3
     }
-    foreach ($p in @($postStop.DesktopProcesses + $postStop.LauncherProcesses)) {
-        try { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
-    }
-    foreach ($hd in $postStop.HostedDotRoots) {
-        try { & taskkill.exe /PID $hd.ProcessId /T /F 2>$null | Out-Null } catch {}
-    }
-    Start-Sleep -Milliseconds 400
-    $postCleanup = Inspect-HappyInstanceProcesses $InstallDir
-    foreach ($hp in $postCleanup.HostedDotProcesses) {
-        try { Stop-Process -Id $hp.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
-    }
-}
 
-if ($runtimeMode -eq "wsl2" -and $cfg -and $cfg.wslDistro -and $cfg.wslBaseDir) {
-    if ($purgeState) {
-        & wsl.exe -d $cfg.wslDistro -- rm -rf "$($cfg.wslBaseDir)"
-        Write-Host "Removed WSL2 runtime and state: $($cfg.wslBaseDir)"
-    } else {
-        & wsl.exe -d $cfg.wslDistro -- rm -rf "$($cfg.wslRuntimeDir)"
-        Write-Host "Removed WSL2 runtime: $($cfg.wslRuntimeDir) (state preserved at $($cfg.wslStateDir))"
-    }
-}
-
-$desktop = [Environment]::GetFolderPath("Desktop")
-if ($cfg -and $desktop) {
-    $lnk = Join-Path $desktop "Happy Client ($($cfg.instanceName)).lnk"
-    if (Test-Path $lnk) { Remove-Item -Force $lnk -ErrorAction SilentlyContinue }
-    $consoleLink = Join-Path $desktop "Happy 本机配置 ($($cfg.instanceName)).lnk"
-    if (Test-Path $consoleLink) { Remove-Item -Force $consoleLink -ErrorAction SilentlyContinue }
-}
-
-foreach ($dirName in @("web", "launcher", "runtime-win", "worker-win", "desktop", "logs")) {
-    $p = Join-Path $InstallDir $dirName
-    if (Test-Path $p) { Remove-Item -Recurse -Force $p -ErrorAction SilentlyContinue }
-}
-foreach ($fileName in @(
-    "HappyDesktop.exe",
-    "Start-Happy.cmd", "Stop-Happy.cmd", "Restart-Happy.cmd", "Status-Happy.cmd",
-    "Open-Happy-Web.cmd", "Open-Happy-Console.cmd", "Repair-Happy.cmd", "Uninstall-Happy.cmd", "happy.cmd",
-    "VERSION", "defaults.json", "README-WINDOWS.md", "launcher.pid", "launcher-state.json",
-    "worker-registration.json", "worker-status.json", "worker-enrollment.json", "config.json.bak"
-)) {
-    $p = Join-Path $InstallDir $fileName
-    if (Test-Path $p) { Remove-Item -Force $p -ErrorAction SilentlyContinue }
-}
-
-if ($runtimeMode -eq "windows") {
-    $winStateDir = if ($cfg -and $cfg.windowsStateDir) { [string]$cfg.windowsStateDir } else { Join-Path $InstallDir "state" }
-    if ($purgeState) {
-        $resolvedState = [System.IO.Path]::GetFullPath($winStateDir).TrimEnd('\')
-        $stateRoot = [System.IO.Path]::GetPathRoot($resolvedState).TrimEnd('\')
-        $userHome = if ($env:USERPROFILE) { [System.IO.Path]::GetFullPath($env:USERPROFILE).TrimEnd('\') } else { "" }
-        $projDir = if ($cfg -and $cfg.windowsProjectDir) { [System.IO.Path]::GetFullPath([string]$cfg.windowsProjectDir).TrimEnd('\') } else { "" }
-        $containsProj = $projDir -and ($resolvedState.Equals($projDir, [System.StringComparison]::OrdinalIgnoreCase) -or $projDir.StartsWith($resolvedState + '\', [System.StringComparison]::OrdinalIgnoreCase))
-        if (-not $resolvedState -or $resolvedState.Equals($stateRoot, [System.StringComparison]::OrdinalIgnoreCase) -or ($userHome -and $resolvedState.Equals($userHome, [System.StringComparison]::OrdinalIgnoreCase)) -or $containsProj) {
-            throw "Refusing to remove unsafe state directory: $resolvedState"
+    # Delete only files shipped by this installation. Keep the recovery scripts
+    # until binaries are unlocked. Never traverse state, logs or the workspace.
+    $dirs = [Collections.Generic.HashSet[string]]::new()
+    foreach ($file in $files) {
+        if ($file -like 'scripts/*') { continue }
+        $path = "$root\" + $file.Replace('/','\')
+        $dir = [IO.Path]::GetDirectoryName($path)
+        if ([IO.Directory]::Exists($dir)) {
+            [IO.File]::Delete($path)
+            while ($dir -ne $root -and $dirs.Add($dir)) { $dir = [IO.Path]::GetDirectoryName($dir) }
         }
-        if (Test-Path $resolvedState) { Remove-Item -Recurse -Force $resolvedState -ErrorAction SilentlyContinue }
-        $desktopWebview = Join-Path $InstallDir "desktop-webview"
-        if (Test-Path $desktopWebview) { Remove-Item -Recurse -Force $desktopWebview -ErrorAction SilentlyContinue }
-        if (Test-Path $configPath) { Remove-Item -Force $configPath -ErrorAction SilentlyContinue }
-        Write-Host "Removed native Windows state and config: $resolvedState"
-    } else {
-        Write-Host "Preserved native Windows private state at: $winStateDir (pass -RemoveState to delete)"
     }
-} elseif ($purgeState -and (Test-Path $configPath)) {
-    Remove-Item -Force $configPath -ErrorAction SilentlyContinue
+    [IO.File]::Delete("$root\HappyDesktop.exe")
+    foreach ($name in 'Start-Happy','Stop-Happy','Restart-Happy','Status-Happy','Open-Happy-Web','Open-Happy-Console',
+        'Repair-Happy','Uninstall-Happy','happy','本机服务管理','查看服务状态','启动服务','停止服务','重启服务','卸载客户端') {
+        [IO.File]::Delete("$root\$name.cmd")
+    }
+    foreach ($file in $files) {
+        if ($file -like 'scripts/*') { [IO.File]::Delete("$root\$file") }
+    }
+    [void]$dirs.Add($PSScriptRoot)
+    foreach ($dir in ($dirs | Sort-Object -Descending)) {
+        if (-not [IO.Directory]::GetFileSystemEntries($dir).Length) { [IO.Directory]::Delete($dir) }
+    }
+    foreach ($name in 'VERSION','README-WINDOWS.md','defaults.json','program-files.txt') { [IO.File]::Delete("$root\$name") }
+    Write-Host "卸载完成。数据保留在 $root 及原工作区。重新安装到同一目录即可恢复。"
 }
 
-# Remove scripts directory and empty $InstallDir (strictly protecting workspace/ or any remaining user files).
-try {
-    $cwd = (Get-Location).Path
-    if ($cwd -and $cwd.StartsWith($InstallDir, [System.StringComparison]::OrdinalIgnoreCase)) {
-        Set-Location ([System.IO.Path]::GetTempPath())
-    }
-} catch {}
-$scriptsDir = Join-Path $InstallDir "scripts"
-if (Test-Path -LiteralPath $scriptsDir) {
-    Remove-Item -Recurse -Force $scriptsDir -ErrorAction SilentlyContinue
+$code = 0
+try { Remove-LocalClient } catch {
+    [Console]::Error.WriteLine("卸载未完成。$($_.Exception.Message) 请关闭占用程序，重试或原目录覆盖安装。")
+    $code = 1
 }
-if ($purgeState -and (Test-Path -LiteralPath $InstallDir -PathType Container)) {
-    $remainingItems = @(Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue)
-    if ($remainingItems.Count -eq 0) {
-        Remove-Item -Force $InstallDir -ErrorAction SilentlyContinue
-    }
-}
-
-Write-Host "Uninstall actions finished (mode=$runtimeMode). Remaining directory if any: $InstallDir"
+if ($ShowResult) { Read-Host '按回车关闭卸载窗口' | Out-Null }
+exit $code
