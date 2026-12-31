@@ -354,7 +354,7 @@ echo "[win-pkg] 6/7 Assembling launcher, scripts, defaults, metadata, and zero-s
 mkdir -p "$STAGE/pkg/launcher" "$STAGE/pkg/scripts"
 cp "$SCRIPT_DIR/launcher/server.mjs" "$STAGE/pkg/launcher/server.mjs"
 "$NODE_BIN" --check "$STAGE/pkg/launcher/server.mjs"
-cp "$SCRIPT_DIR/scripts/"*.ps1 "$STAGE/pkg/scripts/"
+cp "$SCRIPT_DIR/scripts/"*.ps1 "$SCRIPT_DIR/scripts/cli-62249c8.sha256" "$STAGE/pkg/scripts/"
 cp "$SCRIPT_DIR/scripts/download-component.mjs" "$STAGE/pkg/scripts/download-component.mjs"
 "$NODE_BIN" --check "$STAGE/pkg/scripts/download-component.mjs"
 cp "$SCRIPT_DIR/scripts/wsl-ops.sh" "$STAGE/pkg/scripts/wsl-ops.sh"

@@ -877,6 +877,8 @@ Write-Host "[2/6] Installing Happy Client files to $InstallDir..."
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 New-Item -ItemType Directory -Path $ProjectDir -Force | Out-Null
 
+$upgrade62249 = $existingMode -eq 'windows' -and [IO.File]::Exists("$InstallDir\VERSION") -and
+    (Get-Content -LiteralPath "$InstallDir\VERSION" -TotalCount 1) -eq '0.5.0-win-native+62249c8d7dc7'
 $foldersToCopy = @("launcher", "scripts", "runtime-win")
 $winWorkerTar = Join-Path $PackageRoot "worker-runtime-win-x64.tar.gz"
 $useWinWorkerTar = ($resolvedRuntimeMode -eq "windows") -and (Test-Path -LiteralPath $winWorkerTar -PathType Leaf)
@@ -908,6 +910,9 @@ if ($resolvedRuntimeMode -eq "windows") {
         }
     } else {
         Write-Host "[3/6] Hardening private Windows Worker state directory with NTFS ACL (current user SID only)..."
+    }
+    if ($upgrade62249) {
+        Remove-HappyLegacyChunks $InstallDir "$PSScriptRoot\cli-62249c8.sha256"
     }
     $ownerSid = Harden-WindowsPrivateDirAcl $winStateDir
     Write-Host "  - Protected state dir: $winStateDir (owner SID=$ownerSid)"

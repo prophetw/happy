@@ -30,20 +30,18 @@ function Stop-VerifiedProcess($Entry) {
 }
 
 $before = Inspect-HappyInstanceProcesses $InstallDir
+if ($LauncherOnly -and $before.WorkerProcesses.Count) { throw '请先停止本实例的 Worker，再单独关闭启动器。' }
 if (-not $LauncherOnly -and -not $TasksConfirmed -and (Test-HappyActiveTasks $InstallDir $before)) {
     if ($env:HAPPY_NON_INTERACTIVE -eq '1' -or (Read-Host '有活动任务，停止可能中断任务。建议等待完成。输入 YES 继续，回车取消') -cne 'YES') {
         throw '[ACTIVE_TASKS_RUNNING] 已取消，请等任务完成后再试。'
     }
 }
-if (-not $LauncherOnly -and -not $PreserveWorkerIntent) {
+# Fence pending auto-starts before asking the Worker to release its lock.
+# On Windows killing the launcher first can also terminate its child Worker.
+if (-not $LauncherOnly -and (-not $PreserveWorkerIntent -or -not $WorkerOnly)) {
     Set-LauncherIntentState $InstallDir 'stopped' 'stop.ps1'
 }
 $daemonPort = Get-HappyDaemonPort $InstallDir $before.WorkerProcesses.ProcessId
-if (-not $WorkerOnly) {
-    foreach ($entry in $before.LauncherProcesses) { Stop-VerifiedProcess $entry }
-    $hint = Join-Path $InstallDir 'launcher.pid'
-    if (Test-Path -LiteralPath $hint -PathType Leaf) { [IO.File]::Delete($hint) }
-}
 if (-not $LauncherOnly -and $cfg.runtimeMode -eq 'wsl2') {
     # Existing optional WSL mode only. Never infer a distro from a native config.
     if (-not $cfg.wslDistro -or -not $cfg.wslStateDir) { throw 'WSL2 实例配置不完整。' }
@@ -51,10 +49,8 @@ if (-not $LauncherOnly -and $cfg.runtimeMode -eq 'wsl2') {
     & wsl.exe -d $cfg.wslDistro --exec /bin/bash $ops stop-worker $cfg.wslStateDir
     if ($LASTEXITCODE -ne 0) { throw 'WSL2 Worker 未停止。' }
 } elseif (-not $LauncherOnly) {
-    $workers = (Inspect-HappyInstanceProcesses $InstallDir).WorkerProcesses
-    $livePort = Get-HappyDaemonPort $InstallDir $workers.ProcessId
-    if ($livePort) {
-        $daemonPort = $livePort
+    $workers = $before.WorkerProcesses
+    if ($daemonPort) {
         try {
             Invoke-RestMethod -Method Post -ContentType "application/json" -Body "{}" -MaximumRedirection 0 -Uri "http://127.0.0.1:$daemonPort/stop" -TimeoutSec 4 | Out-Null
         } catch { Write-Host "Worker 退出请求未收到回复，将核对进程。$($_.Exception.Message)" }
@@ -66,12 +62,23 @@ if (-not $LauncherOnly -and $cfg.runtimeMode -eq 'wsl2') {
             Stop-VerifiedProcess $entry
         }
     }
+    # Normal shutdown releases both lock and daemon state. Leave stale locks
+    # to the CLI ownership guard, never unlink a PID-only lock here.
+    $lockPath = "$InstallDir\state\happy\daemon.state.json.lock"
+    if ($workers.Count -and [IO.File]::Exists($lockPath)) {
+        Write-Host 'Worker 锁尚未释放，请等待进程退出后再启动。'
+    }
     # A 62249c8 upgrade has no standalone stop-dots command. Its running host
     # handles graceful shutdown; refuse the upgrade if any producer remains.
     if ($PSScriptRoot -eq "$InstallDir\scripts" -and (Test-Path -LiteralPath "$InstallDir\state\dots")) {
         & "$InstallDir\runtime-win\node.exe" --disable-warning=ExperimentalWarning "$InstallDir\worker-win\worker-bootstrap.mjs" stop-dots --config $configPath
         if ($LASTEXITCODE -ne 0) { throw "Dot 停止未确认（退出码 $LASTEXITCODE），请查看 logs\worker.log 后重试。" }
     }
+}
+if (-not $WorkerOnly) {
+    foreach ($entry in $before.LauncherProcesses) { Stop-VerifiedProcess $entry }
+    $hint = Join-Path $InstallDir 'launcher.pid'
+    if (Test-Path -LiteralPath $hint -PathType Leaf) { [IO.File]::Delete($hint) }
 }
 $after = Inspect-HappyInstanceProcesses $InstallDir
 if ((-not $WorkerOnly -and $after.LauncherProcesses.Count) -or

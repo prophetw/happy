@@ -1037,13 +1037,13 @@ function findRunningWin32InstanceWorkers(stateDir, excludePid = process.pid) {
   const root = dirname(runtimeRoot);
   if (resolve(stateDir).toLowerCase() !== join(root, 'state').toLowerCase()) throw Error('INSTANCE_STATE_MISMATCH');
   const command = [
-    "$ErrorActionPreference='Stop'",
+    "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'",
     ". (Join-Path $env:HAPPY_INSPECT_INSTALL_DIR 'scripts\\acl-helpers.ps1')",
     "$workers = (Inspect-HappyInstanceProcesses $env:HAPPY_INSPECT_INSTALL_DIR).WorkerProcesses",
     "ConvertTo-Json -InputObject @($workers | ForEach-Object { $_.ProcessId }) -Compress",
   ].join('\n');
   const stdout = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-    '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')], {
+    '-Command', command], {
     encoding: 'utf8', timeout: 10000, windowsHide: true,
     env: { ...process.env, HAPPY_INSPECT_INSTALL_DIR: root },
   });

@@ -47,6 +47,18 @@ try {
     ($files + 'worker-win/../workspace/keep.txt') | Set-Content "$root\program-files.txt" -Encoding UTF8
     Test-Command 'uninstall' '-Confirmed' 1
     $files | Set-Content "$root\program-files.txt" -Encoding UTF8
+    $dist = "$root\worker-win\packages\happy-cli\dist"
+    [void][IO.Directory]::CreateDirectory($dist)
+    $checks = foreach ($name in 'old-12345678.mjs','edited-12345678.cjs','current-12345678.mjs') {
+        'old' | Set-Content "$dist\$name"
+        (Get-FileHash "$dist\$name").Hash + '  ' + $name
+    }
+    $checks | Set-Content "$root\legacy.txt"
+    'modified' | Set-Content "$dist\edited-12345678.cjs"
+    'worker-win/packages/happy-cli/dist/current-12345678.mjs' | Add-Content "$root\program-files.txt" -Encoding UTF8
+    Remove-HappyLegacyChunks $root "$root\legacy.txt"
+    if ([IO.File]::Exists("$dist\old-12345678.mjs") -or ![IO.File]::Exists("$dist\edited-12345678.cjs") -or
+        ![IO.File]::Exists("$dist\current-12345678.mjs")) { throw 'legacy migration' }
     Test-Command 'uninstall' '-Confirmed' 0
     foreach ($path in 'workspace\keep.txt','worker-win\user.txt','state\happy\access.key','config.json') {
         if (-not (Test-Path "$root\$path")) { throw "removed $path" }

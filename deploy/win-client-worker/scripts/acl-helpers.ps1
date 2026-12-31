@@ -627,6 +627,22 @@ function Assert-HappyNativePaths($Root, $Config) {
     }
 }
 
+# 62249c8 had no program manifest. Pin the original ZIP's hashed CLI chunks
+# by both name and content. Never mirror-delete the user's dist directory.
+function Remove-HappyLegacyChunks($Root, $Checksums) {
+    $current = [Collections.Generic.HashSet[string]]::new([IO.File]::ReadAllLines("$Root\program-files.txt"))
+    foreach ($line in [IO.File]::ReadAllLines($Checksums)) {
+        if ($line -notmatch '^([a-f0-9]{64})  ([\w.-]+-[\w-]{8}\.[cm]js)$') { throw 'Invalid legacy CLI checksum' }
+        $hash = $Matches[1]
+        $file = "worker-win/packages/happy-cli/dist/$($Matches[2])"
+        $path = "$Root/$file"
+        if (!$current.Contains($file) -and [IO.File]::Exists($path) -and
+            (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -eq $hash) {
+            [IO.File]::Delete($path)
+        }
+    }
+}
+
 function Assert-HappyProgramDirs($Root, $Project) {
     $pending = New-Object 'System.Collections.Generic.Stack[string]'
     foreach ($name in 'launcher','scripts','runtime-win','worker-win') {
