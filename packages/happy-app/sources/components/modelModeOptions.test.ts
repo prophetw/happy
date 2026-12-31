@@ -117,7 +117,7 @@ describe('modelModeOptions', () => {
             configuredModelKey: 'gpt-6.2-sol',
         });
         expect(catalog.source).toBe('machine');
-        expect(catalog.codeDefaultModelKey).toBe('gpt-6.1-sol');
+        expect(catalog.codeDefaultModelKey).toBe('default');
         expect(catalog.machineDefaultModelKey).toBe('gpt-6.3-astra');
         expect(catalog.models.map(model => model.key)).toEqual(['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-9-unseen']);
         expect(catalog.models.find(model => model.key === 'gpt-6.2-sol')).toMatchObject({
@@ -325,35 +325,16 @@ describe('modelModeOptions', () => {
         expect(keys).not.toContain('plan');
     });
 
-    it('only offers the curated codex harness models, most capable first', () => {
-        const models = getCodexModelModes();
-        expect(models.map((model) => model.key)).toEqual([
-            'gpt-6-astra',
-            'gpt-6.1-sol',
-            'gpt-6-sol',
-            'gpt-6-luna',
-            'gpt-5.6-sol',
-            'gpt-5.6-terra',
-            'gpt-5.6-luna',
-        ]);
-        expect(models[0].name).toBe('GPT-6 Astra');
+    it('does not invent a catalog before discovery', () => {
+        expect(getCodexModelModes()).toEqual([]);
     });
 
     it('adds a configured custom codex model without expanding the shared catalog', () => {
         const models = getCodexModelModes();
         const withCustom = includeConfiguredModel('codex', models, 'my-workspace-model');
 
-        expect(withCustom.map((model) => model.key)).toEqual([
-            'gpt-6-astra',
-            'gpt-6.1-sol',
-            'gpt-6-sol',
-            'gpt-6-luna',
-            'gpt-5.6-sol',
-            'gpt-5.6-terra',
-            'gpt-5.6-luna',
-            'my-workspace-model',
-        ]);
-        expect(models).toHaveLength(7);
+        expect(withCustom.map(model => model.key)).toEqual(['my-workspace-model']);
+        expect(models).toHaveLength(0);
         expect(includeConfiguredModel('gemini', models, 'my-workspace-model')).toBe(models);
         expect(includeConfiguredModel('openclaw', models, 'my-workspace-model')).toBe(models);
     });
@@ -396,29 +377,9 @@ describe('modelModeOptions', () => {
         expect(models.some((model) => model.key === row)).toBe(true);
     });
 
-    it('offers every codex model the levels its own registry publishes', () => {
-        // Straight from Codex's model registry: astra, every sol, and terra publish
-        // ultra, neither luna does. The difference is the whole point of asking
-        // per model rather than per flavor.
-        expect(getEffortLevelsForModel('codex', 'gpt-6-astra').map((level) => level.key))
-            .toEqual(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
-        expect(getEffortLevelsForModel('codex', 'gpt-6.1-sol').map((level) => level.key))
-            .toEqual(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
-        expect(getEffortLevelsForModel('codex', 'gpt-6-sol').map((level) => level.key))
-            .toEqual(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
-        expect(getEffortLevelsForModel('codex', 'gpt-6-luna').map((level) => level.key))
-            .toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
-        expect(getEffortLevelsForModel('codex', 'gpt-5.6-sol').map((level) => level.key))
-            .toEqual(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
-        expect(getEffortLevelsForModel('codex', 'gpt-5.6-terra').map((level) => level.key))
-            .toEqual(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
-        expect(getEffortLevelsForModel('codex', 'gpt-5.6-luna').map((level) => level.key))
-            .toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
-    });
-
-    it('falls back to the conservative codex range for an unknown model', () => {
-        const keys = getEffortLevelsForModel('codex', 'my-workspace-model').map((level) => level.key);
-        expect(keys).toEqual(['low', 'medium', 'high', 'xhigh']);
+    it('does not synthesize levels from a model name', () => {
+        expect(getEffortLevelsForModel('codex', 'gpt-6.1-sol')).toEqual([]);
+        expect(getEffortLevelsForModel('codex', 'unreported')).toEqual([]);
     });
 
     it('offers claude the SDK effort union for every model', () => {
@@ -436,13 +397,13 @@ describe('modelModeOptions', () => {
         expect(getDefaultPermissionModeKey('claude')).toBe('auto');
         expect(getDefaultModelKey('claude')).toBe('default');
         expect(getDefaultModelKey('claude', '1.2.6-beta.0')).toBe('default');
-        expect(getDefaultEffortKey('claude')).toBe('max');
+        expect(getDefaultEffortKey('claude')).toBeNull();
         expect(getDefaultPermissionModeKey('codex')).toBe('auto');
-        expect(getDefaultModelKey('codex')).toBe('gpt-6.1-sol');
-        expect(getDefaultEffortKey('codex')).toBe('medium');
+        expect(getDefaultModelKey('codex')).toBe('default');
+        expect(getDefaultEffortKey('codex')).toBeNull();
         expect(getDefaultPermissionModeKey('agy')).toBe('default');
-        expect(getDefaultModelKey('agy')).toBe('Gemini 3.8 Flash');
-        expect(getDefaultEffortKey('agy')).toBe('medium');
+        expect(getDefaultModelKey('agy')).toBe('default');
+        expect(getDefaultEffortKey('agy')).toBeNull();
     });
 
     it('prefers metadata models over hardcoded fallbacks', () => {
@@ -499,22 +460,9 @@ describe('modelModeOptions', () => {
         ]);
     });
 
-    it('gives agy its own models, not the claude fallback', () => {
-        const models = getAvailableModels('agy', null, translate);
-        // must be agy's own list, not claude's opus/sonnet/haiku
-        expect(models).toEqual(getAgyModelModes());
-        const keys = models.map((m) => m.key);
-        // the agentDefaults agy default must be selectable
-        expect(keys).toContain('Gemini 3.8 Flash');
-        expect(getDefaultModelKey('agy')).toBe('Gemini 3.8 Flash');
-        expect(keys.filter((key) => key.startsWith('Gemini '))).toEqual(['Gemini 3.8 Flash']);
-        expect(getEffortLevelsForModel('agy', 'Gemini 3.8 Flash').map((level) => level.key))
-            .toEqual(['low', 'medium', 'high']);
-        // no 'default' entry — agy would receive the literal string "default" as --model
-        expect(keys).not.toContain('default');
-        // not the claude list
-        expect(keys).not.toContain('opus');
-        expect(keys).not.toContain('sonnet');
+    it('waits for Agy discovery', () => {
+        expect(getAvailableModels('agy', null, translate)).toEqual([]);
+        expect(getEffortLevelsForModel('agy', 'unreported')).toEqual([]);
     });
 
     it('keeps a saved legacy agy model selectable without restoring it to the catalog', () => {

@@ -1,3 +1,5 @@
+import { useAgentModels } from '@/hooks/useAgentModels';
+import { AUTO_EFFORT, sessionModelOptions } from '@/sync/sessionModelOptions';
 import * as React from 'react';
 import { storage, useAllMachines, useSetting } from '@/sync/storage';
 import { getCodeAgentDefaults, resolveAgentDefaultConfig, retireModelMode } from '@/sync/agentDefaults';
@@ -17,10 +19,8 @@ import { isMachineOnline } from '@/utils/machineUtils';
 import { resolveAbsolutePath } from '@/utils/pathUtils';
 import { createWorktree } from '@/utils/worktree';
 import {
-    getEffortLevelsForModel,
     getMachinePermissionModes,
     getSupportsWorktree,
-    resolveAgentModelCatalog,
 } from '@/components/modelModeOptions';
 import { Modal } from '@/modal';
 import { t } from '@/text';
@@ -236,6 +236,7 @@ function resolveOption<T extends { key: string }>(
 
 export function useStartSessionFromDraft() {
     const machines = useAllMachines({ includeOffline: true });
+    const { value: account } = useAgentModels();
     const defaultOverrides = useSetting('agentDefaultOverrides');
     const navigateToSession = useNavigateToSession();
     // The composer stays on screen for the whole flow, so what it is waiting on
@@ -379,27 +380,16 @@ export function useStartSessionFromDraft() {
                 ? [defaults.permissionMode, rigCreation ? null : getCodeAgentDefaults(agentType, machine.metadata?.happyCliVersion).permissionMode]
                 : [draft.permissionMode, defaults.permissionMode, rigCreation ? null : getCodeAgentDefaults(agentType, machine.metadata?.happyCliVersion).permissionMode],
         );
-        const model = resolveOption<{ key: string }>(
-            rigCreation?.models ?? resolveAgentModelCatalog({
-                flavor: agentType,
-                translate: t,
-                machineMetadata: machine.metadata,
-                configuredModelKey: defaults.modelMode,
-            }).models,
-            agentChanged
-                ? [defaults.modelMode]
-                : [retireModelMode(agentType, draft.modelMode), defaults.modelMode],
-        );
-        const effortDefault = rigCreation?.defaultEffortForModel(model?.key)
-            ?? defaults.effortLevel;
-        const effort = resolveOption<{ key: string }>(
-            rigCreation
-                ? rigCreation.effortsForModel(model?.key).map((key) => ({ key, name: key }))
-                : getEffortLevelsForModel(agentType, model?.key ?? 'default', undefined, machine.metadata),
-            agentChanged
-                ? [effortDefault]
-                : [draft.effortLevel, effortDefault],
-        );
+        const selection = sessionModelOptions(agentType, machine.metadata,
+            account?.policy.agents.find(row => row.agent === agentType), agentChanged ? undefined : draft);
+        if (!rigCreation && (!account || selection.error)) {
+            Modal.alert('Agents', !account ? '无法读取偏好，请在「设置 → Agents」重试。' : selection.error!);
+            return false;
+        }
+        const model = rigCreation ? resolveOption(rigCreation.models, [draft.modelMode, defaults.modelMode]) : { key: selection.key };
+        const effort = rigCreation ? resolveOption(rigCreation.effortsForModel(model?.key).map(key => ({ key })),
+            [draft.effortLevel, rigCreation.defaultEffortForModel(model?.key)])
+            : selection.effortKey === AUTO_EFFORT ? null : { key: selection.effortKey };
         if (!permission || !model) {
             Modal.alert(t('common.error'), 'The selected agent configuration is unavailable');
             return false;
@@ -747,6 +737,10 @@ export function useStartSessionFromDraft() {
                 if (currentDraft.input === draft.input) currentDraft.setInput('');
                 if (currentDraft.attachments === attachments) currentDraft.setAttachments([]);
             }
+            if (currentDraft.modelMode === draft.modelMode && currentDraft.effortLevel === draft.effortLevel) {
+                currentDraft.setModelMode(null);
+                currentDraft.setEffortLevel(null);
+            }
             (openSession ?? navigateToSession)(sessionId);
             return true;
         } catch (error) {
@@ -767,7 +761,7 @@ export function useStartSessionFromDraft() {
                 if (isMountedRef.current) setPhase(null);
             }
         }
-    }, [defaultOverrides, machines, navigateToSession]);
+    }, [account, defaultOverrides, machines, navigateToSession]);
 
     return { isStarting: phase !== null, phase, startSession, cancelStart };
 }

@@ -65,7 +65,7 @@ export async function saveDotDispatchModelsPolicy(
         // Re-read the effective machine value, including the latest account policy on reset.
         const current = await readDotDispatchModels(server, token, controller.signal, machineId);
         const saved = current.inherited ? normalized === null
-            : JSON.stringify(dotDispatchModelsPolicySchema.parse(current.policy)) === JSON.stringify(normalized);
+            : JSON.stringify(dotDispatchModelsPolicySchema.parse(current.machinePolicy ?? current.policy)) === JSON.stringify(normalized);
         return { saved, current };
     } finally {
         clearTimeout(timer);

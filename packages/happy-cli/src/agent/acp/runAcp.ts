@@ -8,7 +8,7 @@ import type { AgentMessage } from '@/agent/core';
 import { AcpBackend, USER_CANCELLED_DETAIL, type AcpPermissionHandler } from './AcpBackend';
 import { DefaultTransport, type TransportHandler } from '@/agent/transport';
 import { AcpSessionManager } from './AcpSessionManager';
-import { classifyExecutorServiceError, defaultCodeBuddyEffort, type ExecutorFailure, type SessionEnvelope } from '@slopus/happy-wire';
+import { classifyExecutorServiceError, type ExecutorFailure, type SessionEnvelope } from '@slopus/happy-wire';
 import { logger } from '@/ui/logger';
 import { MessageQueue2 } from '@/utils/MessageQueue2';
 import { hashObject } from '@/utils/deterministicJson';
@@ -931,7 +931,7 @@ export async function runAcp(opts: {
   const applyCodeBuddyEffort = async (requested?: string) => {
     const model = selectedCodeBuddyModel();
     const efforts = codeBuddyEfforts();
-    const effort = requested ?? defaultCodeBuddyEffort(efforts);
+    const effort = requested;
     if (effort === undefined) return;
     if (!model || !efforts?.includes(effort) || !thoughtLevelSelector?.options.some(option => option.code === effort)
       || !await backend.setSessionConfigOption(thoughtLevelSelector.configId, effort, true)

@@ -40,7 +40,7 @@ export function dispatchGuidance(code: string) {
         case 'mandate_budget_exhausted':
             return '原有限制仍然有效。请先核对已完成和在途的工作，不会自动重启或追加授权。';
         default:
-            return '请在「本 Dot → 执行机器与模型」核对原机器的可用执行器和默认设置。确认授权与选择一致后，再让 Dot 继续。';
+            return '请在「本 Dot → 执行机器与权限」核对原机器的可用执行器和默认设置。确认授权与选择一致后，再让 Dot 继续。';
     }
 }
 

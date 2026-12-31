@@ -34,15 +34,11 @@ const codeAgentDefaults: Record<AgentKey, AgentDefaultConfig> = {
     // Auto is the reviewed everyday mode for both shipped code agents. The
     // old CLI fallback is applied only when a machine version is known below;
     // a user override is kept separate and is never rewritten here.
-    // Ordinary Claude sessions default to max, matching the automation catalog
-    // and CLI fallback. Explicit session picks and saved overrides still win.
-    claude: { permissionMode: 'auto', modelMode: 'default', effortLevel: 'max' },
-    codex: { permissionMode: 'auto', modelMode: 'gpt-6.1-sol', effortLevel: 'medium' },
-    gemini: { permissionMode: 'default', modelMode: 'gemini-2.5-pro', effortLevel: null },
+    claude: { permissionMode: 'auto', modelMode: 'default', effortLevel: null },
+    codex: { permissionMode: 'auto', modelMode: 'default', effortLevel: null },
+    gemini: { permissionMode: 'default', modelMode: 'default', effortLevel: null },
     openclaw: { permissionMode: 'default', modelMode: 'default', effortLevel: null },
-    agy: { permissionMode: 'default', modelMode: 'Gemini 3.8 Flash', effortLevel: 'medium' },
-    // dsh's model catalog arrives over ACP (session config options), so the
-    // default here only selects the catalog's ambient "no override" entry.
+    agy: { permissionMode: 'default', modelMode: 'default', effortLevel: null },
     dsh: { permissionMode: 'default', modelMode: 'default', effortLevel: null },
     codebuddy: { permissionMode: 'default', modelMode: 'default', effortLevel: null },
 };
@@ -159,8 +155,8 @@ export function resolveAgentDefaultConfig(
     const userOverride = getAgentDefaultOverride(overrides, flavor);
     return {
         permissionMode: userOverride.permissionMode ?? codeDefaults.permissionMode,
-        modelMode: userOverride.modelMode ?? codeDefaults.modelMode,
-        effortLevel: userOverride.effortLevel ?? codeDefaults.effortLevel,
+        modelMode: codeDefaults.modelMode,
+        effortLevel: codeDefaults.effortLevel,
     };
 }
 

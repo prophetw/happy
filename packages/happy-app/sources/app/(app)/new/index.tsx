@@ -1,3 +1,5 @@
+import { useAgentModels } from '@/hooks/useAgentModels';
+import { AUTO_EFFORT, sessionModelOptions } from '@/sync/sessionModelOptions';
 import React from 'react';
 import {
     View,
@@ -63,8 +65,6 @@ import {
 } from '@/sync/machineChoices';
 import {
     getMachinePermissionModes,
-    resolveAgentModelCatalog,
-    getEffortLevelsForModel,
     getSupportsWorktree,
     type PermissionMode,
     type ModelMode,
@@ -1205,28 +1205,17 @@ function NewSessionScreen() {
             effortLevel: rigCreation.defaultEffortForModel(rigCreation.defaultModelKey),
         }
         : resolveAgentDefaultConfig(agentDefaultOverrides, selectedAgent, happyCliVersion), [agentDefaultOverrides, happyCliVersion, selectedAgent, rigCreation]);
-    // Model options follow the computer that will spawn the session.
-    const modelModes = React.useMemo<ModelMode[]>(
-        () => rigCreation?.models ?? resolveAgentModelCatalog({
-            flavor: selectedAgent,
-            translate: t,
-            machineMetadata: selectedChoice?.happyMachine?.metadata,
-            configuredModelKey: effectiveAgentDefaults.modelMode,
-        }).models,
-        [selectedAgent, selectedChoice, effectiveAgentDefaults.modelMode, rigCreation],
-    );
-
-    const currentModel = resolveSelectedOption(modelModes, modelIndex);
+    const { value: account } = useAgentModels();
+    const selection = React.useMemo(() => sessionModelOptions(selectedAgent, selectedChoice?.happyMachine?.metadata,
+        account?.policy.agents.find(row => row.agent === selectedAgent), draft),
+        [selectedAgent, selectedChoice, account, draft.modelMode, draft.effortLevel]);
+    const modelModes = rigCreation?.models ?? selection.models;
+    const currentModel = rigCreation ? resolveSelectedOption(modelModes, modelIndex) : modelModes.find(row => row.key === selection.key);
     const currentModelKey = currentModel?.key ?? 'default';
-
-    const effortLevels = React.useMemo<EffortLevel[]>(
-        () => rigCreation
-            ? rigCreation.effortsForModel(currentModelKey).map((key) => ({ key, name: key }))
-            : getEffortLevelsForModel(selectedAgent, currentModelKey, undefined, selectedChoice?.happyMachine?.metadata),
-        [selectedAgent, currentModelKey, rigCreation, selectedChoice?.happyMachine?.metadata],
-    );
-    const effectiveEffortDefault = rigCreation?.defaultEffortForModel(currentModelKey)
-        ?? effectiveAgentDefaults.effortLevel;
+    const effortLevels = React.useMemo<EffortLevel[]>(() => rigCreation
+        ? rigCreation.effortsForModel(currentModelKey).map(key => ({ key, name: key })) : selection.efforts,
+        [currentModelKey, rigCreation, selection]);
+    const effectiveEffortDefault = rigCreation?.defaultEffortForModel(currentModelKey) ?? selection.effortKey;
     const showModel = !simple && modelModes.length > 1;
     const showEffort = !simple && effortLevels.length > 0;
     const showPermission = permissionModes.length > 1;
@@ -1366,7 +1355,9 @@ function NewSessionScreen() {
     // A Rig machine can publish an empty catalog, so every current pick is
     // nullable — the composer hides the picker instead of rendering a pick.
     const currentPermission = resolveSelectedOption(permissionModes, permissionIndex);
-    const currentEffort = resolveSelectedOption(effortLevels, effortIndex);
+    const currentEffort = rigCreation ? resolveSelectedOption(effortLevels, effortIndex)
+        : effortLevels.find(row => row.key === selection.effortKey);
+    const launchEffort = currentEffort?.key === AUTO_EFFORT ? undefined : currentEffort?.key;
     const permissionStyle = resolvePermissionStyle(currentPermission);
     const composerSettingsItems = React.useMemo(() => {
         const items: Array<{
@@ -1608,6 +1599,10 @@ function NewSessionScreen() {
             );
             return;
         }
+        if (agentType !== 'rig' && (!account || selection.error || selectedAgent !== agentType)) {
+            Modal.alert('Agents', selection.error ?? '无法确认当前偏好，请在「设置 → Agents」核对。');
+            return;
+        }
         const spawnRigCreation = agentType === 'rig'
             ? getRigMachineSessionCreation(machine.metadata)
             : null;
@@ -1726,7 +1721,7 @@ function NewSessionScreen() {
                         ? permissionKey
                         : undefined,
                     modelMode: currentModelKey !== 'default' ? currentModelKey : undefined,
-                    effortLevel: currentEffort?.key,
+                    effortLevel: launchEffort,
                 };
             let result = existingSessionId
                 ? { type: 'success' as const, sessionId: existingSessionId }
@@ -1767,7 +1762,7 @@ function NewSessionScreen() {
                         return;
                     }
 
-                    const currentEffortKey = currentEffort?.key ?? null;
+                    const currentEffortKey = launchEffort ?? null;
                     // Pin the actual launch selection to this session. A
                     // later settings/default change must not silently rewrite
                     // an existing session's permission, model, or effort.
@@ -1807,6 +1802,10 @@ function NewSessionScreen() {
                         ...(selectedProjectId ? { projectId: selectedProjectId } : {}),
                     });
                     const currentDraft = useNewSessionDraft.getState();
+                    if (isCurrentTarget()) {
+                        currentDraft.setModelMode(null);
+                        currentDraft.setEffortLevel(null);
+                    }
                     if (currentDraft.input === draftState.input) currentDraft.setInput('');
                     if (currentDraft.attachments === attachments) currentDraft.setAttachments([]);
 
@@ -1846,7 +1845,7 @@ function NewSessionScreen() {
             if (sendingRef.current === controller) sendingRef.current = null;
             if (isMountedRef.current) setIsSpawning(false);
         }
-    }, [agentWorkspaces, allMachines, canPickWorktree, currentEffort?.key, currentModelKey, currentPermission?.key, draftProjectId, effectiveAgentDefaults.effortLevel, effectiveAgentDefaults.modelMode, effectiveAgentDefaults.permissionMode, navigateToSession, picksWorkspaces, router, selectedAgent, selectedMachineId, selectedPath, selectedProjectId, worktreeKey]);
+    }, [account, selection, launchEffort, agentWorkspaces, allMachines, canPickWorktree, currentEffort?.key, currentModelKey, currentPermission?.key, draftProjectId, effectiveAgentDefaults.effortLevel, effectiveAgentDefaults.modelMode, effectiveAgentDefaults.permissionMode, navigateToSession, picksWorkspaces, router, selectedAgent, selectedMachineId, selectedPath, selectedProjectId, worktreeKey]);
 
     const noAvailableModel = Boolean(
         selectedChoice

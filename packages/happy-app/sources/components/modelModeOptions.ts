@@ -1,3 +1,4 @@
+import { agyDispatchModelEfforts, codeBuddyModelEfforts } from '@slopus/happy-wire';
 import type { MachineMetadata, Metadata } from '@/sync/storageTypes';
 import { getMachineDshModelCatalog } from '@/sync/dshModelCatalog';
 import { hackModes } from '@/sync/modeHacks';
@@ -83,15 +84,6 @@ type MetadataOption = {
     thinkingLevels?: string[];
     defaultThinkingLevel?: string | null;
 };
-
-const GEMINI_MODEL_FALLBACKS: ModelMode[] = [
-    { key: 'gemini-3.1-pro-preview', name: 'Gemini 3.1 Pro', description: 'latest & most capable' },
-    { key: 'gemini-3-flash-preview', name: 'Gemini 3 Flash', description: 'latest & fast' },
-    { key: 'gemini-3.1-flash-lite-preview', name: 'Gemini 3.1 Flash Lite', description: 'latest & fastest' },
-    { key: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', description: 'most capable' },
-    { key: 'gemini-2.5-flash', name: 'Gemini 2.5 Flash', description: 'fast & efficient' },
-    { key: 'gemini-2.5-flash-lite', name: 'Gemini 2.5 Flash Lite', description: 'fastest' },
-];
 
 export function mapMetadataOptions(options?: MetadataOption[] | null): ModelMode[] {
     if (!options || options.length === 0) {
@@ -182,15 +174,7 @@ export function getCodexModelModes(catalog?: MachineMetadata['codexModels'] | nu
             ...model, providerId: 'openai', providerName: 'OpenAI',
         }));
     }
-    return [
-        { key: 'gpt-6-astra', name: 'GPT-6 Astra', description: 'most capable', providerId: 'openai', providerName: 'OpenAI' },
-        { key: 'gpt-6.1-sol', name: 'GPT-6.1 Sol', description: null, providerId: 'openai', providerName: 'OpenAI' },
-        { key: 'gpt-6-sol', name: 'GPT-6 Sol', description: null, providerId: 'openai', providerName: 'OpenAI' },
-        { key: 'gpt-6-luna', name: 'GPT-6 Luna', description: null, providerId: 'openai', providerName: 'OpenAI' },
-        { key: 'gpt-5.6-sol', name: 'GPT-5.6 Sol', description: null, providerId: 'openai', providerName: 'OpenAI' },
-        { key: 'gpt-5.6-terra', name: 'GPT-5.6 Terra', description: null, providerId: 'openai', providerName: 'OpenAI' },
-        { key: 'gpt-5.6-luna', name: 'GPT-5.6 Luna', description: null, providerId: 'openai', providerName: 'OpenAI' },
-    ];
+    return [];
 }
 
 /**
@@ -225,7 +209,7 @@ export function includeConfiguredModel(
 }
 
 export function getGeminiModelModes(): ModelMode[] {
-    return GEMINI_MODEL_FALLBACKS;
+    return [];
 }
 
 // runOpenClaw never reads permissionMode, so neither of these changes what
@@ -434,12 +418,7 @@ export function getAgyModelModes(catalog?: MachineMetadata['agyModels'] | null):
         return [{ key: 'default', name: currentLabel, description: 'Agy default' },
             ...mapMetadataOptions(catalog.options).filter(model => model.key !== 'default')];
     }
-    return [
-        { key: 'Gemini 3.8 Flash', name: 'Gemini 3.8 Flash', description: null, providerId: 'google', providerName: 'Google' },
-        { key: 'Claude Sonnet 4.6 (Thinking)', name: 'Claude Sonnet 4.6 (Thinking)', description: null, providerId: 'anthropic', providerName: 'Anthropic' },
-        { key: 'Claude Opus 4.6 (Thinking)', name: 'Claude Opus 4.6 (Thinking)', description: null, providerId: 'anthropic', providerName: 'Anthropic' },
-        { key: 'GPT-OSS 120B (Medium)', name: 'GPT-OSS 120B (Medium)', description: null, providerId: 'openai', providerName: 'OpenAI' },
-    ];
+    return [];
 }
 
 export function getHardcodedModelModes(flavor: AgentFlavor, _translate: Translate): ModelMode[] {
@@ -818,54 +797,12 @@ function effortLevels(keys: readonly string[]): EffortLevel[] {
 // `off`: Claude's floor is `low`.
 const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 
-// Antigravity exposes Gemini 3.8 Flash's three selectable thinking variants as
-// separate model display names. Happy presents them through its effort picker;
-// happy-cli performs the final model-name mapping at the provider boundary.
-const AGY_EFFORTS_BY_MODEL: Record<string, readonly string[]> = {
-    'Gemini 3.8 Flash': ['low', 'medium', 'high'],
-};
-
-// Exactly what each model publishes in Codex's own registry, in its order
-// (codex-rs/models-manager/models.json; astra verified against the 0.153.4
-// host registry). This really is per-model: astra, sol, and terra reach
-// `ultra`, luna stops at `max`. `ultra` is documented as maximum reasoning
-// with automatic task delegation, so it is a different kind of run rather
-// than one more notch — but it is a level these models accept, so the picker
-// offers it rather than deciding for you.
-const CODEX_EFFORTS_BY_MODEL: Record<string, readonly string[]> = {
-    'gpt-6-astra': ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
-    'gpt-6.1-sol': ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
-    'gpt-6-sol': ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
-    'gpt-6-luna': ['low', 'medium', 'high', 'xhigh', 'max'],
-    'gpt-5.6-sol': ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
-    'gpt-5.6-terra': ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
-    'gpt-5.6-luna': ['low', 'medium', 'high', 'xhigh', 'max'],
-};
-const CODEX_EFFORTS_FALLBACK = ['low', 'medium', 'high', 'xhigh'] as const;
-
 export function getClaudeEffortLevels(): EffortLevel[] {
     return effortLevels(CLAUDE_EFFORTS);
 }
 
-export function getAgyEffortLevels(modelKey?: string | null): EffortLevel[] {
-    return effortLevels((modelKey ? AGY_EFFORTS_BY_MODEL[modelKey] : undefined) ?? []);
-}
-
-/**
- * Codex efforts for one model. An unknown model — a workspace's own, or one
- * newer than this table — gets the conservative set every gpt-5 accepts rather
- * than a guess at the top of its range.
- */
-export function getCodexEffortLevels(modelKey?: string | null): EffortLevel[] {
-    return effortLevels(
-        (modelKey ? CODEX_EFFORTS_BY_MODEL[modelKey] : undefined) ?? CODEX_EFFORTS_FALLBACK,
-    );
-}
-
 export function getHardcodedEffortLevels(flavor: AgentFlavor): EffortLevel[] {
     if (flavor === 'claude') return getClaudeEffortLevels();
-    if (flavor === 'codex') return getCodexEffortLevels();
-    if (flavor === 'agy') return getAgyEffortLevels(getDefaultModelKey('agy'));
     return [];
 }
 
@@ -898,7 +835,7 @@ export function getEffortLevelsForModel(
         const levels = machineMetadata?.codexModels?.options.find(model => model.code === modelKey)?.thinkingLevels
             ?? metadata?.models?.find(model => model.code === modelKey)?.thinkingLevels;
         if (levels) return effortLevels(levels);
-        return getCodexEffortLevels(modelKey);
+        return [];
     }
     if (flavor === 'agy') {
         if (metadata?.agyEngine === 'acp' || metadata?.agyAcpSessionId) {
@@ -906,9 +843,11 @@ export function getEffortLevelsForModel(
                 ? (metadata.thoughtLevels ?? []).map(level => ({ key: level.code, name: level.value }))
                 : [];
         }
-        return getAgyEffortLevels(modelKey);
+        const catalog = machineMetadata?.agyModels;
+        return effortLevels(agyDispatchModelEfforts(modelKey, catalog?.options.map(row => row.code) ?? [], catalog?.currentCode));
     }
     if (flavor === 'codebuddy') {
+        if (!metadata) return effortLevels(codeBuddyModelEfforts(machineMetadata?.codebuddyOptions?.details ?? undefined, modelKey) ?? []);
         return (metadata?.thoughtLevels ?? []).map(level => ({ key: level.code, name: level.value }));
     }
     return [];
@@ -918,11 +857,8 @@ export function getRigCurrentModelOptionKey(metadata: Metadata | null | undefine
     return getRigSelectedModelKey(metadata);
 }
 
-// Default effort for a model — highest the model allows
-export function getDefaultEffortKeyForModel(flavor: AgentFlavor, modelKey: string): string | null {
-    const levels = getEffortLevelsForModel(flavor, modelKey);
-    if (levels.length === 0) return null;
-    return getCodeAgentDefaults(flavor).effortLevel ?? levels[levels.length - 1].key;
+export function getDefaultEffortKeyForModel(flavor: AgentFlavor, _modelKey: string): string | null {
+    return getDefaultEffortKey(flavor);
 }
 
 export function getSupportsWorktree(flavor: AgentFlavor): boolean {

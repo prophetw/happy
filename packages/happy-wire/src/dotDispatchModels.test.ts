@@ -55,7 +55,7 @@ describe('dot dispatch models policy', () => {
             .toEqual({ version: 1, agents: [{ agent: 'codex', hiddenModels: [], hiddenEfforts: {}, hiddenPermissionModes: [], defaultPermissionMode: 'auto' }] });
     });
 
-    it('inherits both legacy records until overridden and keeps the machine version on reset', async () => {
+    it('keeps account model preferences even with a machine permission record and preserves CAS on reset', async () => {
         const fetchMock = vi.fn<typeof fetch>();
         vi.stubGlobal('fetch', fetchMock);
         const account = [
@@ -73,7 +73,7 @@ describe('dot dispatch models policy', () => {
         expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({ keys: [
             DOT_DISPATCH_MODELS_KEY, DOT_DISPATCH_DEFAULTS_KEY, 'dots:dispatch-machine:machine-a',
         ] });
-        await expect(read()).resolves.toEqual({ ...inherited, policy: emptyDotDispatchModelsPolicy, inherited: false, version: 1 });
+        await expect(read()).resolves.toEqual({ ...inherited, machinePolicy: emptyDotDispatchModelsPolicy, inherited: false, version: 1 });
         await expect(read()).resolves.toEqual({ ...inherited, version: 2 });
     });
 

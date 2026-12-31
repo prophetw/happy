@@ -13,10 +13,10 @@ describe('agent defaults', () => {
         expect(getCodeAgentDefaults('codex').permissionMode).toBe('auto');
     });
 
-    it('defaults Claude effort to max while keeping saved explicit picks', () => {
-        expect(getCodeAgentDefaults('claude').effortLevel).toBe('max');
-        expect(resolveAgentDefaultConfig({}, 'claude').effortLevel).toBe('max');
-        expect(resolveAgentDefaultConfig({ claude: { effortLevel: 'medium' } }, 'claude').effortLevel).toBe('medium');
+    it('leaves effort to the executor until Agents settings are resolved', () => {
+        expect(getCodeAgentDefaults('claude').effortLevel).toBeNull();
+        expect(resolveAgentDefaultConfig({}, 'claude').effortLevel).toBeNull();
+        expect(resolveAgentDefaultConfig({ claude: { effortLevel: 'medium' } }, 'claude').effortLevel).toBeNull();
     });
 
     it.each(['claude', 'codex'] as const)('falls back to Default for %s on an old CLI', (flavor) => {
@@ -61,9 +61,9 @@ describe('agent defaults', () => {
         },
     );
 
-    it.each(['1.2.5', '1.2.6-beta.0', '1.3.0', undefined])('lets a saved Claude model win on CLI %s', (version) => {
+    it.each(['1.2.5', '1.2.6-beta.0', '1.3.0', undefined])('never reapplies the retired preference store on CLI %s', (version) => {
         for (const modelMode of ['claude-opus-5-5', 'claude-opus-5', 'claude-sonnet-5-5', 'claude-haiku-5-5']) {
-            expect(resolveAgentDefaultConfig({ claude: { modelMode } }, 'claude', version).modelMode).toBe(modelMode);
+            expect(resolveAgentDefaultConfig({ claude: { modelMode } }, 'claude', version).modelMode).toBe('default');
         }
     });
 
@@ -77,7 +77,7 @@ describe('agent defaults', () => {
         expect(retireModelMode('claude', saved)).toBe(row);
         expect(getAgentDefaultOverride(overrides, 'claude')).toEqual({ modelMode: row, effortLevel: 'high' });
         expect(getAgentDefaultOverrideValue(overrides, 'claude', 'modelMode')).toBe(row);
-        expect(resolveAgentDefaultConfig(overrides, 'claude', '1.2.6').modelMode).toBe(row);
+        expect(resolveAgentDefaultConfig(overrides, 'claude', '1.2.6').modelMode).toBe('default');
     });
 
     it('keeps a saved Claude default that is still its own model', () => {
@@ -85,7 +85,7 @@ describe('agent defaults', () => {
         const overrides = { claude: { modelMode: 'claude-sonnet-5' } };
         expect(retireModelMode('claude', 'claude-sonnet-5')).toBe('claude-sonnet-5');
         expect(getAgentDefaultOverride(overrides, 'claude')).toBe(overrides.claude);
-        expect(resolveAgentDefaultConfig(overrides, 'claude', '1.2.6').modelMode).toBe('claude-sonnet-5');
+        expect(resolveAgentDefaultConfig(overrides, 'claude', '1.2.6').modelMode).toBe('default');
     });
 
     it('retires model keys for Claude only', () => {
@@ -97,8 +97,8 @@ describe('agent defaults', () => {
     });
 
     it('does not gate other agents\' default models on the CLI version', () => {
-        expect(getCodeAgentDefaults('codex', '1.2.0').modelMode).toBe('gpt-6.1-sol');
-        expect(getCodeAgentDefaults('agy').modelMode).toBe('Gemini 3.8 Flash');
+        expect(getCodeAgentDefaults('codex', '1.2.0').modelMode).toBe('default');
+        expect(getCodeAgentDefaults('agy').modelMode).toBe('default');
     });
 
     it('does not change non-code-agent defaults for an old CLI', () => {

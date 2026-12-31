@@ -26,10 +26,10 @@ describe('automation catalog parity with published Happy machine models', () => 
     });
     it('uses current Agy discovery metadata and updates when that metadata changes', () => {
         expect(buildAutomationCatalog(metadata).find(a => a.agent === 'agy')?.models.map(m => m.key))
-            .toEqual(['default', 'Gemini Future (High)']);
+            .toEqual(['Gemini Future (High)']);
         const next = { ...metadata, agyModels: { options: [{ code: 'new-agy-model', value: 'New model' }] } };
         expect(buildAutomationCatalog(next).find(a => a.agent === 'agy')?.models.map(m => m.key))
-            .toEqual(['default', 'new-agy-model']);
+            .toEqual(['new-agy-model']);
     });
     it('does not list an unavailable executable or invent Agy models before discovery', () => {
         expect(buildAutomationCatalog({ ...metadata, cliAvailability: { ...metadata.cliAvailability, agy: false } })
@@ -54,17 +54,17 @@ describe('automation catalog parity with published Happy machine models', () => 
         expect(buildAutomationCatalog({ ...metadata, cliAvailability: { codebuddy: false } })).toEqual([]);
     });
 
-    it('uses a single-host configured model and the model provider’s default effort', () => {
+    it('does not promote a legacy config value or the first model to native default', () => {
         const codex = buildAutomationCatalog(metadata, 'authorized-model').find(a => a.agent === 'codex');
-        expect(codex).toMatchObject({ defaultModel: 'authorized-model', defaultEffort: '' });
-        expect(codex?.models).toContainEqual({ key: 'authorized-model', name: 'authorized-model' });
-        expect(buildAutomationCatalog(metadata).find(a => a.agent === 'codex'))
+        expect(codex).toMatchObject({ defaultModel: 'default', defaultEffort: '' });
+        expect(codex?.models).not.toContainEqual({ key: 'authorized-model', name: 'authorized-model' });
+        expect(buildAutomationCatalog({ ...metadata, codexModels: { ...metadata.codexModels, currentCode: 'host-codex' } }).find(a => a.agent === 'codex'))
             .toMatchObject({ defaultModel: 'host-codex', defaultEffort: '', efforts: ['high'], models: [{ key: 'host-codex' }] });
     });
 
-    it('defaults ordinary Claude dispatch to max while keeping explicit levels selectable', () => {
+    it('uses native Claude effort while keeping explicit levels selectable', () => {
         const claude = buildAutomationCatalog(metadata).find(a => a.agent === 'claude');
-        expect(claude).toMatchObject({ defaultEffort: 'max' });
+        expect(claude).toMatchObject({ defaultEffort: '' });
         expect(claude?.efforts).toEqual(expect.arrayContaining(['low', 'medium', 'high', 'xhigh', 'max']));
     });
 

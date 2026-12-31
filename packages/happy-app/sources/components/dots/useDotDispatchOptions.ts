@@ -10,7 +10,10 @@ export function savedDotDispatchDefaults(
     machineID: string | undefined,
 ): { savedEntry: DotMachineDispatchDefault | undefined; savedDispatch: DotDispatchValue } {
     const savedEntry = machineID ? machineDefaults?.find(row => row.machineID === machineID) : undefined;
-    return { savedEntry, savedDispatch: savedEntry ? savedEntry.defaults : dot?.dispatchDefaults ?? null };
+    const saved = savedEntry ? savedEntry.defaults : dot?.dispatchDefaults;
+    if (!saved) return { savedEntry, savedDispatch: null };
+    const { model, effort, ...routing } = saved;
+    return { savedEntry, savedDispatch: routing };
 }
 
 export function updateDotDispatchChanges(

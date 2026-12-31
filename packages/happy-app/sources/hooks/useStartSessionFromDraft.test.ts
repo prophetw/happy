@@ -41,6 +41,12 @@ vi.mock('react', () => ({
     useEffect: (effect: () => void | (() => void)) => { effect(); },
 }));
 
+vi.mock('@/hooks/useAgentModels', () => ({
+    useAgentModels: () => ({ value: { policy: { agents: Object.entries(mocks.defaultOverrides).map(([agent, row]: [string, any]) => ({
+        agent, defaultModel: row.modelMode, defaultEffort: row.effortLevel, hiddenModels: [],
+    })) } } }),
+}));
+
 vi.mock('@/sync/storage', () => ({
     useAllMachines: () => mocks.machines,
     useSetting: () => mocks.defaultOverrides,
@@ -194,6 +200,7 @@ function createDraft(overrides: Record<string, unknown> = {}) {
         botName: '',
         botFaceSeeds: ['seed0000', 'seed1111', 'seed2222', 'seed3333'],
         botFaceSlot: 0,
+        setModelMode: vi.fn(), setEffortLevel: vi.fn(),
         setInput: vi.fn(),
         setAttachments: vi.fn(),
         setBotName: vi.fn(),
@@ -223,7 +230,7 @@ describe('useStartSessionFromDraft', () => {
             { key: 'default', name: 'Default' },
             { key: 'opus', name: 'Opus' },
             { key: 'my-workspace-model', name: 'Workspace model' },
-        ], source: 'static', codeDefaultModelKey: 'default', machineDefaultModelKey: null });
+        ], source: 'machine', codeDefaultModelKey: 'default', machineDefaultModelKey: 'opus' });
         mocks.sessions = [];
         mocks.machines = [{ id: 'machine-1', online: true, metadata: { homeDir: '/Users/dev' } }];
         mocks.draft = createDraft();
@@ -252,12 +259,12 @@ describe('useStartSessionFromDraft', () => {
             agent: 'codex',
             permissionMode: 'auto',
             modelMode: undefined,
-            effortLevel: 'medium',
+            effortLevel: undefined,
         });
         expect(mocks.sessionSetAgentModes).toHaveBeenCalledWith('session-1', {
             permissionMode: 'auto',
             modelMode: 'default',
-            effortLevel: 'medium',
+            effortLevel: null,
         });
         expect(mocks.ensureSessionReady).toHaveBeenCalledWith('session-1');
         expect(mocks.rememberRecentProject).toHaveBeenCalledWith({ machineId: 'machine-1', path: '/absolute/project' });
@@ -337,7 +344,7 @@ describe('useStartSessionFromDraft', () => {
         }));
     });
 
-    it('uses the selected host catalog and omits an obsolete Claude model at spawn', async () => {
+    it('blocks an obsolete Claude model before spawn', async () => {
         const metadata = { homeDir: '/Users/dev', claudeModels: {
             currentCode: 'host-model', options: [{ code: 'host-model', value: 'host-model' }],
         } };
@@ -347,15 +354,9 @@ describe('useStartSessionFromDraft', () => {
             { key: 'default', name: 'host-model' }, { key: 'host-model', name: 'host-model' },
         ], source: 'machine', codeDefaultModelKey: 'default', machineDefaultModelKey: null });
         const { startSession } = useStartSessionFromDraft();
-        await expect(startSession()).resolves.toBe(true);
-        expect(mocks.resolveAgentModelCatalog).toHaveBeenCalledWith({
-            flavor: 'claude',
-            translate: expect.any(Function),
-            machineMetadata: metadata,
-            configuredModelKey: 'default',
-        });
-        expect(mocks.machineSpawnNewSession).toHaveBeenCalledWith(expect.objectContaining({ agent: 'claude', modelMode: undefined }));
-        expect(mocks.sessionSetAgentModes).toHaveBeenCalledWith('session-1', expect.objectContaining({ modelMode: 'default' }));
+        await expect(startSession()).resolves.toBe(false);
+        expect(mocks.machineSpawnNewSession).not.toHaveBeenCalled();
+        expect(mocks.alert).toHaveBeenCalledWith('Agents', expect.stringContaining('claude-fable-5-1'));
     });
 
     it('starts codex with a custom model saved in agent settings', async () => {
@@ -379,6 +380,17 @@ describe('useStartSessionFromDraft', () => {
             modelMode: 'my-workspace-model',
             effortLevel: 'medium',
         });
+    });
+
+    it('applies a current model independently of account effort at the spawn boundary', async () => {
+        mocks.defaultOverrides = { codex: { modelMode: 'my-workspace-model', effortLevel: 'medium' } };
+        mocks.draft = createDraft({ agentType: 'codex', modelMode: 'opus' });
+        const { startSession } = useStartSessionFromDraft();
+        await expect(startSession()).resolves.toBe(true);
+        expect(mocks.machineSpawnNewSession).toHaveBeenCalledWith(expect.objectContaining({
+            modelMode: 'opus', effortLevel: 'medium',
+        }));
+        expect(mocks.defaultOverrides).toEqual({ codex: { modelMode: 'my-workspace-model', effortLevel: 'medium' } });
     });
 
     it('does not spawn a stale Claude draft when the machine only has Codex', async () => {

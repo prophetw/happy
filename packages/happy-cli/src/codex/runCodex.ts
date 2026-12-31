@@ -117,8 +117,7 @@ function isArchived(metadata: Metadata): boolean {
     return metadata.lifecycleState === 'archived' || metadata.lifecycleState === 'archiveRequested';
 }
 
-const DEFAULT_CODEX_MODEL = 'gpt-6.1-sol';
-const DEFAULT_CODEX_EFFORT: ReasoningEffort = 'medium';
+
 // Codex's app-server protocol requires a concrete approval policy and sandbox
 // on every turn, so unlike Claude there is no "send nothing" here. This is the
 // closest honest equivalent: `auto` is Codex's own shipped default preset
@@ -201,8 +200,8 @@ export async function runCodex(opts: {
     const initialPermissionMode = restriction ? 'read-only' : opts.permissionMode ?? DEFAULT_CODEX_PERMISSION_MODE;
     const launchMode = {
         permissionMode: initialPermissionMode,
-        model: opts.model ?? (opts.resumeThreadId ? undefined : DEFAULT_CODEX_MODEL),
-        effort: opts.effort ?? (opts.resumeThreadId ? undefined : DEFAULT_CODEX_EFFORT),
+        model: opts.model,
+        effort: opts.effort,
     };
     // Lineage from the daemon's spawn RPC (set by app-side fork / duplicate).
     const forkedFromSessionId = process.env.HAPPY_FORKED_FROM_SESSION_ID;

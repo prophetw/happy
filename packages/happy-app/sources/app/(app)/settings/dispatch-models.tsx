@@ -16,8 +16,8 @@ import { t } from '@/text';
 import { getServerUrl } from '@/sync/serverConfig';
 import { useAllMachines } from '@/sync/storage';
 import { saveDotDispatchModelsPolicy, useDotDispatchModelsPolicy, type DotDispatchModelsValue } from '@/sync/dotDispatchModels';
-import { migrateDispatchPolicyForCatalog, type DotDispatchAgentCatalog, type DispatchTargets, type AuthorizedDispatchCatalog, emptyDispatchPolicy, withDispatchModelDefaults,
-    withExecutorEnabled, withDispatchDefaultPermissionMode, withDispatchEffortVisible, withDispatchModelVisible, withDispatchPermissionModeVisible } from '@/sync/dotDispatchModelCatalog';
+import { type DotDispatchAgentCatalog, type DispatchTargets, type AuthorizedDispatchCatalog, emptyDispatchPolicy,
+    withExecutorEnabled, withDispatchDefaultPermissionMode, withDispatchPermissionModeVisible } from '@/sync/dotDispatchModelCatalog';
 
 const FOLLOW_SYSTEM = '__system__';
 
@@ -140,11 +140,11 @@ function Editor({ server, token, machineID, account, api, machine, editing, targ
     const [saving, setSaving] = React.useState(false);
     const pending = React.useRef(false);
     const base = draft?.base ?? value;
-    const policy = draft?.policy ?? base?.policy ?? emptyDispatchPolicy();
+    const policy = draft?.policy ?? base?.machinePolicy ?? base?.policy ?? emptyDispatchPolicy();
     const { agents: catalog, management, defaultAgent, fixed } = React.useMemo(
         () => collectMachineCatalog(live ?? [], account, machine, policy, t), [live, account, machine, policy]);
     const [executor, setExecutor] = React.useState<string>();
-    const changed = !!draft && JSON.stringify(draft.policy) !== JSON.stringify(draft.base.policy);
+    const changed = !!draft && JSON.stringify(draft.policy) !== JSON.stringify(draft.base.machinePolicy ?? draft.base.policy);
     const inheritedChanged = draft && value?.inherited && JSON.stringify(value.policy) !== JSON.stringify(draft.base.policy);
     const latest = draft && value && (value.version > draft.base.version || inheritedChanged) ? value : conflict;
     const canRestore = !!base && (account ? base.policy.agents.length > 0 : !base.inherited);
@@ -176,7 +176,12 @@ function Editor({ server, token, machineID, account, api, machine, editing, targ
                 setStatus('可用选项已变化，请核对后再保存。');
                 return;
             }
-            const payload = next ? migrateDispatchPolicyForCatalog(next, collectMachineCatalog(current, account, machine, next, t).agents) : null;
+            // Edit permissions only. Never snapshot account model fields into a machine override.
+            const payload = !next || account || base.machinePolicy ? next : {
+                ...next, agents: next.agents.map(({ defaultModel, defaultEffort, ...item }) => ({
+                    ...item, hiddenModels: [], hiddenEfforts: {},
+                })),
+            };
             const result = await saveDotDispatchModelsPolicy(server, token, base.version, payload, base.defaultsVersion, machineId);
             acceptSaved(result.current);
             if (result.saved) {
@@ -196,10 +201,16 @@ function Editor({ server, token, machineID, account, api, machine, editing, targ
     };
     const restore = async () => {
         if (!base || base.machineId !== machineId || !targets || !live || pending.current || latest) return;
+        if (!account && base.machinePolicy?.agents.some(row => row.defaultModel || row.defaultEffort
+            || row.hiddenModels.length || Object.keys(row.hiddenEfforts).length)) {
+            setStatus('请先到「设置 → Agents」核对这台机器的旧偏好，再恢复权限继承。');
+            return;
+        }
         const confirmed = await Modal.confirm(account ? '恢复账号默认值？' : '恢复继承账号设置？',
-            account ? '清除整个账号的隐藏和默认值，所有继承账号设置的机器都会受到影响。机器专属设置保留。'
-                : '清除这台机器的专属设置，今后跟随账号默认值。', { cancelText: '取消', confirmText: '确认恢复' });
-        if (confirmed) await save(account ? emptyDispatchPolicy() : null);
+            account ? '恢复账号派发权限，不改变模型偏好。'
+                : '清除这台机器的权限覆盖，恢复继承账号设置。', { cancelText: '取消', confirmText: '确认恢复' });
+        if (confirmed) await save(account ? { ...policy, agents: policy.agents.map(
+            ({ hiddenPermissionModes, defaultPermissionMode, ...row }) => row) } : null);
     };
 
     if (!targets) return null;
@@ -208,11 +219,11 @@ function Editor({ server, token, machineID, account, api, machine, editing, targ
         <Pressable accessibilityRole="button" onPress={retry} style={styles.action}><Text style={[styles.actionText, { color: theme.colors.textLink }]}>重试</Text></Pressable>
     </Card>;
     if (value === null) return <Card>
-        <Text style={[styles.body, { color: theme.colors.textSecondary }]}>无法读取 Dot 派发模型设置。</Text>
+        <Text style={[styles.body, { color: theme.colors.textSecondary }]}>无法读取 Dot 执行权限设置。</Text>
         <Pressable accessibilityRole="button" onPress={reload} style={styles.action}><Text style={[styles.actionText, { color: theme.colors.textLink }]}>重试读取</Text></Pressable>
     </Card>;
     if (!live || !value) return <Card>
-        <ActivityIndicator accessibilityLabel="正在读取 Dot 派发模型设置" color={theme.colors.textSecondary} />
+        <ActivityIndicator accessibilityLabel="正在读取 Dot 执行权限设置" color={theme.colors.textSecondary} />
     </Card>;
 
     // A removed choice must not remain in a draft and be saved invisibly on retry.
@@ -240,14 +251,6 @@ function Editor({ server, token, machineID, account, api, machine, editing, targ
     const modes = agent.permissionModes.filter(mode => agent.allowedModes.includes(mode.key))
         .map(mode => ({ key: mode.key, label: dotPermissionModeLabel(agent.agent, mode.key, mode.label) }));
     const savedMode = modes.find(mode => mode.key === agentRow?.defaultPermissionMode);
-    const models = agent.availableModels;
-    const systemModel = agent.systemModel;
-    const savedModel = models.find(m => m.model === agent.savedDefaultModel);
-    const effectiveModel = savedModel ?? systemModel;
-    const efforts = effectiveModel?.efforts ?? [];
-    const savedEffort = efforts.find(e => e.key === agentRow?.defaultEffort && (!agentRow.defaultModel || savedModel));
-    const automatic = '自动选择（推荐）';
-    const systemLabel = systemModel ? `${automatic} · 默认 ${systemModel.label}` : automatic;
     const executorLabel = (item: DotDispatchAgentCatalog) => item === preferred ? `${item.label}（默认执行器）` : item.label;
     return <View style={styles.stack}>
         <Card>
@@ -259,41 +262,16 @@ function Editor({ server, token, machineID, account, api, machine, editing, targ
             <DotChoicePicker title="配置执行器" value={agent.agent} label={executorLabel(agent)}
                 disabled={catalog.length === 1} choices={catalog.map(item => ({ key: item.agent, label: executorLabel(item) }))}
                 onSelect={setExecutor} />
-            {!preferred && <Text style={caption}>默认执行器未获共同授权。可在「本 Dot → 执行机器与模型」指定执行器。</Text>}
+            {!preferred && <Text style={caption}>默认执行器未获共同授权。可在「本 Dot → 执行机器与权限」指定执行器。</Text>}
             {agentRow?.disabled && <Text style={caption}>此执行器已停用，可在下方恢复派发。</Text>}
-            <Text style={caption}>指定模型或强度后，自动派活会遵守该选择。本次指定和本 Dot 的指定值优先。自动项按职责和全局分工选择，无策略时沿用系统默认。</Text>
-            <Text style={caption}>默认模型{agentRow?.defaultModel ? ' · 用户指定' : ''}</Text>
-            <DotChoicePicker title={`${agent.label} 默认模型`} value={savedModel?.model ?? FOLLOW_SYSTEM}
-                label={savedModel?.label ?? (agentRow?.defaultModel ? '不可用 · ' + agentRow.defaultModel : systemLabel)} disabled={!models.length && !agentRow?.defaultModel}
-                choices={[{ key: FOLLOW_SYSTEM, label: systemLabel }, ...models.map(m => ({ key: m.model, label: m.label }))]}
-                onSelect={key => {
-                    const next = key === FOLLOW_SYSTEM ? systemModel : models.find(m => m.model === key);
-                    update(withDispatchModelDefaults(policy, agent.agent, key === FOLLOW_SYSTEM ? undefined : key,
-                        next?.efforts.some(e => e.key === agentRow?.defaultEffort) ? agentRow?.defaultEffort : undefined, agent.modelIdentities));
-                }} />
-            {!models.length && <Text style={caption}>暂无可选模型，请检查授权和下方的模型可见性。</Text>}
-            <Text style={caption}>推理强度{agentRow?.defaultEffort ? ' · 用户指定' : ''}</Text>
-            <DotChoicePicker title={`${agent.label} 默认推理强度`} value={savedEffort?.key ?? FOLLOW_SYSTEM}
-                label={savedEffort?.label ?? (agentRow?.defaultEffort ? '不可用 · ' + agentRow.defaultEffort : automatic)} disabled={!efforts.length && !agentRow?.defaultEffort}
-                choices={[{ key: FOLLOW_SYSTEM, label: automatic }, ...efforts]}
-                onSelect={key => update(withDispatchModelDefaults(policy, agent.agent, agentRow?.defaultModel,
-                    key === FOLLOW_SYSTEM ? undefined : key, agent.modelIdentities))} />
             <Text style={caption}>权限模式</Text>
             <DotChoicePicker title={`${agent.label} 默认权限`} value={savedMode?.key ?? FOLLOW_SYSTEM}
                 label={savedMode?.label ?? (modes.length ? '跟随系统' : '暂无可选权限')} disabled={!modes.length}
                 choices={[{ key: FOLLOW_SYSTEM, label: '跟随系统' }, ...modes]}
                 onSelect={key => update(withDispatchDefaultPermissionMode(policy, agent.agent, key === FOLLOW_SYSTEM ? undefined : key))} />
-            {((agentRow?.defaultModel && !savedModel) || (agentRow?.defaultEffort && !savedEffort) ||
-                (agentRow?.defaultPermissionMode && !savedMode)) &&
-                <Text style={caption}>部分已保存的默认选项当前不可用，派发仍受实际授权限制。</Text>}
             {!agentRow?.disabled && !agent.effectivePermission && <Text style={[styles.body, { color: theme.colors.textDestructive }]}>
                 当前没有安全的默认权限，请恢复可用权限或明确选择已授权的模式。
             </Text>}
-            {(agentRow?.defaultModel || agentRow?.defaultEffort) && <Pressable accessibilityRole="button"
-                accessibilityLabel={`恢复 ${agent.label} 默认模型和推理强度`} style={styles.action}
-                onPress={() => update(withDispatchModelDefaults(policy, agent.agent))}>
-                <Text style={[styles.actionText, { color: theme.colors.textLink }]}>恢复系统模型和推理强度</Text>
-            </Pressable>}
             {!!latest && <View style={styles.notice}>
                 <Text style={[styles.body, { color: theme.colors.text }]}>设置已在别处修改。请核对后以最新版本为基准保留草稿，或放弃本地修改。</Text>
                 <Pressable accessibilityRole="button" style={styles.action} onPress={() => {
@@ -308,7 +286,7 @@ function Editor({ server, token, machineID, account, api, machine, editing, targ
                 }}><Text style={[styles.actionText, { color: theme.colors.textSecondary }]}>放弃本地修改</Text></Pressable>
             </View>}
             <View style={styles.buttons}>
-                <Pressable accessibilityRole="button" accessibilityLabel="保存 Dot 派发模型设置" accessibilityState={{ disabled: !changed || saving || Boolean(latest) }}
+                <Pressable accessibilityRole="button" accessibilityLabel="保存 Dot 执行权限设置" accessibilityState={{ disabled: !changed || saving || Boolean(latest) }}
                     disabled={!changed || saving || Boolean(latest)} onPress={() => void save(policy)}
                     style={[styles.button, { backgroundColor: theme.colors.button.primary.background }, (!changed || saving || latest) && styles.dimmed]}>
                     <Text style={[styles.buttonText, { color: theme.colors.button.primary.tint }]}>{saving ? '保存中…' : '保存设置'}</Text>
@@ -331,12 +309,11 @@ function Visibility({ agent, policy, update, management }: {
     const { theme } = useUnistyles();
     const [expanded, setExpanded] = React.useState(false);
     const agentRow = policy.agents.find(row => row.agent === agent.agent);
-    const visibleCount = agent.models.filter(model => !model.hiddenByAlias && !model.hidden).length;
     return <Card>
         <Pressable accessibilityRole="button" accessibilityState={{ expanded }} onPress={() => setExpanded(value => !value)}
             style={styles.agentHeader}>
-            <Text style={[styles.agentTitle, { color: theme.colors.text }]}>{agent.label} 可见性与权限</Text>
-            <Text style={[styles.badge, { color: theme.colors.textSecondary }]}>{agentRow?.disabled ? '已停用' : `${visibleCount}/${agent.models.length} 个模型`}</Text>
+            <Text style={[styles.agentTitle, { color: theme.colors.text }]}>{agent.label} 执行权限</Text>
+            <Text style={[styles.badge, { color: theme.colors.textSecondary }]}>{agentRow?.disabled ? '已停用' : '权限模式'}</Text>
             <Ionicons name={expanded ? 'chevron-up' : 'chevron-down'} size={18} color={theme.colors.textSecondary} />
         </Pressable>
         {expanded && <>
@@ -346,37 +323,6 @@ function Visibility({ agent, policy, update, management }: {
                 <Check checked={!agentRow?.disabled} />
                 <Text style={[styles.body, { color: theme.colors.text }]}>允许派发 {agent.label}</Text>
             </Pressable>}
-            {!visibleCount && agent.models.length > 0 && <Text style={[styles.body, { color: theme.colors.textDestructive }]}>
-                模型已全部隐藏，Dot 不能派发到 {agent.label}。
-            </Text>}
-            {agent.models.map(model => {
-                const visible = !model.hiddenByAlias && !model.hidden;
-                const hiddenEfforts = model.hiddenEfforts;
-                return <View key={model.model} style={[styles.model, { borderTopColor: theme.colors.divider }]}>
-                    <Pressable accessibilityRole="checkbox" disabled={model.hiddenByAlias} accessibilityState={{ checked: visible, disabled: model.hiddenByAlias }} accessibilityLabel={`${visible ? '隐藏' : '显示'} ${agent.label} 模型 ${model.label}`}
-                        onPress={() => update(withDispatchModelVisible(policy, agent.agent, model.model, !visible, agent.modelIdentities))}
-                        style={styles.modelRow}>
-                        <Check checked={visible} />
-                        <Text style={[styles.modelLabel, { color: visible ? theme.colors.text : theme.colors.textSecondary }]} numberOfLines={2}>{model.label}</Text>
-                        <Text style={[styles.modelKey, { color: theme.colors.textSecondary }]} numberOfLines={1}>{model.model}</Text>
-                    </Pressable>
-                    {model.hiddenByAlias && <Text style={[styles.caption, { color: theme.colors.textSecondary }]}>
-                        当前默认模型已隐藏。请先在对应模型上恢复可见性。
-                    </Text>}
-                    {visible && model.efforts.length > 0 && <View style={styles.efforts}>
-                        <Text style={[styles.caption, { color: theme.colors.textSecondary }]}>可用于 Dot 的推理档位</Text>
-                        {model.efforts.map(effort => {
-                            const checked = !hiddenEfforts.includes(effort.key);
-                            return <Pressable key={effort.key} accessibilityRole="checkbox" accessibilityState={{ checked }}
-                                accessibilityLabel={`${checked ? '隐藏' : '显示'} ${model.label} 的推理强度 ${effort.label}`}
-                                onPress={() => update(withDispatchEffortVisible(policy, agent.agent, model.model, effort.key, !checked, agent.modelIdentities))}
-                                style={[styles.chip, { borderColor: checked ? theme.colors.textLink : theme.colors.divider }]}>
-                                <Text style={[styles.chipText, { color: checked ? theme.colors.textLink : theme.colors.textSecondary }]}>{effort.label}</Text>
-                            </Pressable>;
-                        })}
-                    </View>}
-                </View>;
-            })}
         </>}
         {(expanded || agent.automatic) && agent.permissionModes.length > 0 && <View style={[styles.permissions, { borderTopColor: theme.colors.divider }]}>
             <Text style={[styles.caption, { color: theme.colors.textSecondary }]}>可用于 Dot 的权限模式</Text>

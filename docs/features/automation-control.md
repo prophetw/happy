@@ -43,7 +43,7 @@ REST 控制组件和 connector 会看见批准范围内的任务明文。Happy r
 
 新 Windows/WSL Worker 登记默认提交 `launchOptions: { "version": 1, "agentSource": "machine", "agents": [] }`，由 Owner 审批当前和以后发现的执行器。注册证明和审批摘要绑定该策略，审批请求也须确认 `agentSource`。旧客户端不能静默批准新策略。启动、安装和移除执行器不会改写已批准的策略。旧静态注册仍按明确名单执行，未配置策略的旧 Worker 仍只能固定启动。历史注册需要 Owner 明确批准迁移，不能从名称、当前安装项或其他机器推断。
 
-自动发现仅覆盖已支持的本机执行器。未单列的执行器跟随本机模型，初始仅允许普通 `default`。在「Dot 派发模型」选择机器后，所有者可勾选实时探测到的其他权限并保存。每个模式必须单独选中。单列项完整保留其模型和权限限制。Control 利用既有 Worker 签名校验返回本机注册上限，Worker 和最终启动均取两端注册、连接和账号策略共同允许的范围。旧 Control 缺少该证据时自动发现 Worker 拒绝授权，旧名单路径仍可运行。
+自动发现仅覆盖已支持的本机执行器。未单列的执行器跟随本机模型，初始仅允许普通 `default`。在「设置 → Agents → Dot 执行权限」选择机器后，所有者可勾选实时探测到的其他权限并保存。每个模式必须单独选中。单列项完整保留其模型和权限限制。Control 利用既有 Worker 签名校验返回本机注册上限，Worker 和最终启动均取两端注册、连接和账号策略共同允许的范围。旧 Control 缺少该证据时自动发现 Worker 拒绝授权，旧名单路径仍可运行。
 
 AGY 统一使用 ACP。普通审批使用 `default`。只有原先已授权的 `bypassPermissions` 才能手选或按已保存的明确偏好使用。没有可用权限、未登录或模型探测失败时，AGY 不出现在派活目录。启动时校验原生版本和会话加载能力，安装和升级不会自动切换到免审批模式。
 
@@ -87,25 +87,26 @@ Claude Code 和 Codex 与 Happy 选择器共用本机模型探测；Agy 复用�
 
 机器发布 CodeBuddy 能力且 Worker 和连接授权允许时，调用方可以在创建任务时选择 `options.agent: "codebuddy"`。`options.list` 的 `agents` 提供获准的模型与权限覆盖值，可选的 `codebuddy` 对象提供来自 ACP 的模型元数据和会话选择器。省略覆盖项时沿用本机 CLI 模型和默认权限，推理档位由 CLI 决定。 [CodeBuddy 使用和派活说明](codebuddy-cli.md)
 
-**按机器设置派活模型**
+**账号模型偏好与机器权限**
 
-在 Happy「设置 → 个人助理 → Dot 派发模型」选择执行机器和编辑范围。页面优先显示机器别名、主机名或 Worker 名，重名时用序号区分。校验和存储仍使用完整 ID。进入页面、切换机器和保存前自动查询该机的在线授权。多条授权只提供共同允许的执行器、模型、各模型的推理档位和权限。任一查询失败时暂停编辑，固定执行器仍按固定方式启动。
+在「设置 → Agents」选择机器目录和执行器。普通新会话与 Dot 派活共用账号的模型、推理强度和模型可见性。切换机器只查看该机能力，保存具体值后不会按机器改写。每个字段优先用本次指定的值，其次用账号固定值。自动时 Dot 可采用与已选字段兼容的建议，其余交给执行器。缺少可用默认、指定模型下线或强度不受支持时，请回到 Agents 核对，也可以本次指定可用值。旧会话不受影响。
 
-「配置执行器」用于编辑各执行器的默认模型、推理强度和权限模式。页面标出机器上报的默认执行器，单个 Dot 的执行器仍在「本 Dot → 机器与派活」中指定。展开「可见性与权限」可恢复隐藏项。「账号默认值」影响所有继承账号设置的机器，不能审批机器专属权限。
+已有账号模型偏好沿用原 KV。Agents 中可对照旧普通会话偏好、当前机器旧值，选择合并到账号或保留账号并清除旧记录。旧的分模型强度可见性已停用。每个 Dot 的历史值仅供核对，原执行器、速度与权限规则继续生效。
+
+「Dot 执行权限」按机器核对授权，权限编辑保留账号与单机两个范围。多条授权取交集，读取失败时暂停编辑。固定执行器保持原授权边界。
 
 - 进入页面和切机时核对授权版本及在线状态。客户端仅查询所选机器，同一登录会话可在 30 秒内复用授权版本相同的在线目录。掉线、撤权、读取失败或授权变更时丢弃旧结果。保存和恢复前重新查询实时目录，校验完整授权集合和选项，再按原 KV 版本写入。
 - 仅同一用户、Dot、路径与权限版本的并发目录预览共享一次探测，完成即释放。正式派发的 `/options` 独立读取，可用状态查询槽，回执专用槽仍保留。Control 对超时返回 503 和 `CATALOG_TIMEOUT`，审计区分排队与 Worker 回报耗时。已持久化的回执若需补查人工接续，补查最多使用剩余时间的七成且不超过四秒，失败时仍复核授权并返回原回执。
 - Control 的账号接口 `GET /dispatch-targets` 返回已获批且具备 `options.list` 和 `tasks.create` 的连接和每台机器的授权版本。包含 Dot 托管连接，排除受目录隔离限制的连接。`GET /dispatch-catalog?machineID=…` 由 Control 确定完整授权集合。同版本并发请求共用一个只读任务，保留回执专用槽。Worker 在一次 `options` 查询前后通过原签名通道核验所有授权和路径，仅为不同的执行范围生成目录。客户端核对分组覆盖全部连接，再取交集。旧客户端的 `/connections/{id}/dispatch-catalog` 仍可用。多授权遇到仅返回单连接目录的旧 Worker 时拒绝编辑。普通服务令牌不能调用所有者接口。
-- 原账号 KV `dots:dispatch-models` 和 `dots:dispatch-model-defaults` 保持不变。未单独保存的机器继续继承账号设置。“仅这台机器”从当前有效策略开始编辑，保存整份 v1 策略到 `dots:dispatch-machine:<完整机器 ID>`，独立校验版本。空策略表示使用该机原始授权目录与系统默认值。“恢复账号继承”写入编码的 JSON `null`，保留键版本，重新跟随账号后续修改。
-- 在 Worker 和连接允许且选项可见的前提下，当次明确选择优先。“管理 Dot”按目标机器填充兼容的缺省项。没有对应机器记录时使用旧 Dot 默认值，明确清空该机器的 Dot 默认值会跳过旧值。剩余缺省项由 Worker 使用本机专属策略或继承的账号策略解析，最后使用执行器默认值。隐藏项不能由 Dot 默认值或显式选择重新开放。
+- 账号沿用 `dots:dispatch-models` 和 `dots:dispatch-model-defaults`。机器记录 `dots:dispatch-machine:<完整机器 ID>` 只参与权限和启用状态解析。恢复继承前须先处理该机器待迁移的值，恢复操作保留 KV 版本。
 - CodeBuddy 的安装、机器探测、注册和连接授权分开核对。在机器服务用户的 PATH 中探测到 CLI 并获取 ACP 目录后，还要核对该机和 Control 上对应 Worker 的执行器来源和显式限制，再看连接的 `options` 和适用的 `codebuddyLaunch`。即使 CLI 已发现，缺少注册、连接不允许、所有模型被隐藏或无安全默认权限时，派活目录都可能不含 CodeBuddy。账号隐藏了 `default` 而本机只准用 `default` 时，可在本机专属设置中恢复该模式。无需为此授权 Bypass 或 Full Access。
 
 只有所有者的 `dispatch-catalog` 包含 `management`。其中 `supported` 是本机探测结果，`unavailable` 记录未安装、未登录或待刷新，`agents` 给出注册与当前连接范围内的编辑选项。机器 KV 的 `approvedModes` 仅补充自动发现行，`disabled` 停用该行。账号记录不能授予这些权限。旧 Worker 仍提供原目录。升级 Control 和 Worker 后再编辑新字段，旧版严格解析器遇到新字段会拒绝读取。
 
-daemon 使用自身凭据及启动时核验的机器 ID 读取策略。派活目录、新建和恢复时强制刷新，失败时拒绝使用旧授权。更改默认值不会替换已启动会话的模型。撤销权限会阻止继续派发，不终止已在执行的进程。Dot 的独立范围在「本 Dot → 机器与派活」设置。
+daemon 使用自身凭据及启动时核验的机器 ID 读取策略。派活目录、新建和恢复时强制刷新，失败时拒绝使用旧授权。更改默认值不会替换已启动会话的模型。撤销权限会阻止继续派发，不终止已在执行的进程。Dot 的独立范围在「本 Dot → 执行机器与权限」设置。
 
-- `options.list`（MCP `happy_options`）在按 grant 过滤之后再按策略过滤：隐藏模型同时从 `agents[].models`、`agents[].efforts` 的并集、以及 CodeBuddy 的顶层 `codebuddy.models[].effortOptions` 等重复字段移除；隐藏的权限模式同时从 `agents[].permissionModes` 和顶层 `codebuddy.permissionModes` 移除，顶层 `codebuddy.currentPermissionMode` 命中隐藏时省略。某执行器没有可见模型时从 `agents` 中移除；被隐藏的原默认模型/档位会改写为可见替换值。权限模式不使用“第一个可见值”：只有不高于原默认安全等级的已知档位才能作为替换，避免自动提升权限；没有安全替换（包括模式全部隐藏、未知档位或无法由 worker/grant 允许）时该执行器不从 `happy_options` 暴露，也不能自动派发。`agents[].defaultPermissionMode` 返回实际生效的默认：保存的默认仍在可见目录且由 worker/grant 允许时使用它，否则回退到上述系统解析规则。
-- `tasks.create` 与 daemon 最终 spawn 解析用同一策略；显式请求已隐藏的模型、档位或权限模式返回 `OPTION_DENIED`，不会静默回落到其他选项。未显式指定权限时，已保存且仍有效的 `defaultPermissionMode` 优先，否则使用系统 ambient/安全替换；当前消息或调用方显式指定的权限始终优先。替换值还必须同时落在 worker 与 grant 的白名单内；原 ambient 默认在未被隐藏时保持原有“即使不在覆盖白名单也可启动”的行为。已在运行的任务保留创建时冻结的 `resolvedOptions`。AGY 在发送、停止恢复和休眠唤醒前，按原请求和当前机主偏好重新核验权限，同时核对 Worker、授权和实时目录允许的型号与档位。创建凭据缺失、选择不可用或权限与确认值不一致时拒绝派发，不自动换型或提权。
+- `options.list`（MCP `happy_options`）在按 grant 过滤之后再按策略过滤：隐藏模型同时从 `agents[].models`、`agents[].efforts` 的并集、以及 CodeBuddy 的顶层 `codebuddy.models[].effortOptions` 等重复字段移除；隐藏的权限模式同时从 `agents[].permissionModes` 和顶层 `codebuddy.permissionModes` 移除，顶层 `codebuddy.currentPermissionMode` 命中隐藏时省略。某执行器没有可见模型时从 `agents` 中移除；无法确认可用默认时需明确选择可用模型。权限模式不使用“第一个可见值”：只有不高于原默认安全等级的已知档位才能作为替换，避免自动提升权限；没有安全替换（包括模式全部隐藏、未知档位或无法由 worker/grant 允许）时该执行器不从 `happy_options` 暴露，也不能自动派发。`agents[].defaultPermissionMode` 返回实际生效的默认：保存的默认仍在可见目录且由 worker/grant 允许时使用它，否则回退到上述系统解析规则。
+- `tasks.create` 与 daemon 最终 spawn 解析用同一策略；显式请求已隐藏的模型、不支持的强度或已隐藏的权限模式返回 `OPTION_DENIED`，不会静默回落到其他选项。未显式指定权限时，已保存且仍有效的 `defaultPermissionMode` 优先，否则使用系统 ambient/安全替换；当前消息或调用方显式指定的权限始终优先。替换值还必须同时落在 worker 与 grant 的白名单内；原 ambient 默认在未被隐藏时保持原有“即使不在覆盖白名单也可启动”的行为。已在运行的任务保留创建时冻结的 `resolvedOptions`。AGY 在发送、停止恢复和休眠唤醒前，按原请求和当前机主偏好重新核验权限，同时核对 Worker、授权和实时目录允许的型号与档位。创建凭据缺失、选择不可用或权限与确认值不一致时拒绝派发，不自动换型或提权。
 - 创建或编辑 Dot 主对话时，Happy 按该会话宿主的机器 ID 读取策略，筛选宿主实际支持的模型。普通手动会话的目录及 Worker、连接的授权边界保持不变。使用机器策略需升级 Control、实际运行的 Worker 和 Happy 客户端，旧 Worker 仍只读取账号策略。
 
 Dot 宿主把用户消息里的 `meta.permissionMode` 当作本次派活已认证的权限。Happy Web/iOS 的消息构造因此只在 Dot 会话存在**显式会话选择**时写入该字段；普通 session 的 agent 默认不再作为 Dot 消息权限发送，避免它遮蔽已保存且受授权的派发默认。显式选择（包括用户在 Dot 会话里持续生效的选择）仍优先；没有显式值时由 Worker 解析默认。旧客户端继续按原行为发送其会话/agent 默认，宿主无法判定来源时保持保守绑定，并返回带 `requestedMode`、`messageMode` 和可执行恢复说明的 `message_mode_mismatch`；用户可在 Dot 会话中重新选择权限后由下一次用户轮次派发。冲突的显式请求仍在登记前拒绝，不派发、不自动重试；Full Access 只有同时获 Workers/grant 授权且被显式选择时才可用。

@@ -899,7 +899,9 @@ export function DotSessionContent({ session, metadata, active, children, search,
                 onSavedConfig: setDispatchConfig,
                 onOpenConnections: () => setManagingConnections(true),
                 onOpenAutomationSettings: () => router.push('/settings/automation' as Href),
-                onOpenDispatchModelsSettings: () => router.push('/settings/dispatch-models' as Href),
+                onOpenDispatchModelsSettings: legacy => router.push(legacy ? { pathname: '/settings/agents', params: {
+                    fromDot: legacy.agent, model: legacy.model, effort: legacy.effort, machineID: legacy.machineID,
+                } } as Href : '/settings/agents' as Href),
                 save: (requestId, expectedEditVersion, payload) => {
                     const current = currentDots.current, directory = current.projection?.snapshot;
                     if (!memoryIsCurrent() || !directory?.ok || directory.workspaceId !== metadata.workspaceId || current.pendingFor(profileDot.id))

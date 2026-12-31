@@ -119,8 +119,8 @@ export function resolveClonedChatSettings(
     if (!catalog.options.length) {
         return {
             agent: nextAgent,
-            model: sourceSettings && nextAgent === sourceSettings.agent ? sourceSettings.model : 'gpt-6.1-sol',
-            effort: sourceSettings && nextAgent === sourceSettings.agent ? sourceSettings.effort : 'xhigh',
+            model: sourceSettings && nextAgent === sourceSettings.agent ? sourceSettings.model : '',
+            effort: sourceSettings && nextAgent === sourceSettings.agent ? sourceSettings.effort : '',
         };
     }
     if (sourceSettings && nextAgent === sourceSettings.agent) {
@@ -190,7 +190,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     const [name, setName] = React.useState(''), [instruction, setInstruction] = React.useState(''), [workerInstruction, setWorkerInstruction] = React.useState('');
     const [agent, setAgent] = React.useState<DotConversationAgent>('codex');
     const [speed, setSpeed] = React.useState<CodexSpeed>();
-    const [model, setModel] = React.useState('gpt-6.1-sol'), [effort, setEffort] = React.useState('xhigh');
+    const [model, setModel] = React.useState(''), [effort, setEffort] = React.useState('');
     const [dispatchChanges, setDispatchChanges] = React.useState<DotDispatchChange[]>([]);
     const [editing, setEditing] = React.useState<TestloopDot | null>(null);
     const [cloning, setCloning] = React.useState<TestloopDot | null>(null);
@@ -275,7 +275,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
         } else {
             setAgent(dot.settings?.agent ?? 'codex');
             setSpeed(dot.settings?.speed);
-            setModel(dot.settings?.model ?? 'gpt-6.1-sol'); setEffort(dot.settings?.effort ?? 'xhigh');
+            setModel(dot.settings?.model ?? ''); setEffort(dot.settings?.effort ?? '');
         }
         setDispatchChanges([]);
         setEditing(dot); setEditName(dot.name); setEditInstruction(dot.instruction); setEditWorkerInstruction(dot.workerInstruction ?? '');
@@ -657,11 +657,11 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                                 {' · '}可用机器：{snapshot.allowedMachines?.[editing.id] ? `已选 ${snapshot.allowedMachines[editing.id].length} 台` : '全部可见机器'}
                                 {' · '}快捷目录：{(snapshot.projectBindings?.[editing.id] ?? []).length} 个
                             </Text>
-                            <Text style={s.muted}>常用机器启用、执行器范围、按机默认模型与快捷目录已集中到该 Dot 的「本 Dot → 执行机器与模型」，避免重复配置。</Text>
+                            <Text style={s.muted}>常用机器启用、执行器范围、按机默认模型与快捷目录已集中到该 Dot 的「本 Dot → 执行机器与权限」，避免重复配置。</Text>
                             <Pressable
                                 testID="dots-form-open-dot-machines"
                                 accessibilityRole="button"
-                                accessibilityLabel="前往本 Dot 配置执行机器与模型"
+                                accessibilityLabel="前往本 Dot 配置执行机器与权限"
                                 onPress={() => {
                                     const targetDot = editing;
                                     closeEdit();
@@ -669,7 +669,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                                 }}
                                 style={[s.button, { alignSelf: 'flex-start' }]}
                             >
-                                <Text style={{ color: theme.colors.textLink, fontWeight: '600' }}>打开「{editing.name}」配置执行机器与模型</Text>
+                                <Text style={{ color: theme.colors.textLink, fontWeight: '600' }}>打开「{editing.name}」配置执行机器与权限</Text>
                             </Pressable>
                         </View>
                     ) : <>

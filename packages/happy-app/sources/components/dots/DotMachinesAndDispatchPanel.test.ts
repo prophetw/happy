@@ -223,9 +223,9 @@ describe('DotMachinesAndDispatchPanel', () => {
 
         const text = allText(renderer.root);
         expect(text).toContain('主控机');
-        expect(text).toContain('默认使用：Codex · 自动选择（推荐）');
-        expect(text).toContain('执行器默认值：gpt-5');
-        expect(text).toContain('执行器默认值：High');
+        expect(text).toContain('默认使用：Codex · 跟随 Agents');
+        expect(text).not.toContain('执行器默认值：gpt-5');
+        expect(text).not.toContain('执行器默认值：High');
         expect(text).not.toContain('跟随 Worker');
         expect(text).toContain('在线 · 可接单');
         expect(text).toContain('在线 · 派活受阻（目录隔离拦截）');
@@ -324,8 +324,8 @@ describe('DotMachinesAndDispatchPanel', () => {
             renderer = create(React.createElement(DotMachinesAndDispatchPanel, { dotId: config.dotId, editor }));
         });
         const picker = () => renderer.root.findAllByProps({ title: '默认权限' })[0]!;
-        expect(allText(renderer.root)).toContain('默认模型 · 用户指定');
-        expect(allText(renderer.root)).toContain('默认推理强度 · 用户指定');
+        expect(allText(renderer.root)).not.toContain('默认模型 · 用户指定');
+        expect(allText(renderer.root)).not.toContain('默认推理强度 · 用户指定');
         expect(picker().props.label).toBe('使用默认权限');
         expect(picker().props.choices.map((c: any) => c.label)).toEqual([
             '使用默认权限',
@@ -333,7 +333,7 @@ describe('DotMachinesAndDispatchPanel', () => {
             '只读（禁止写入）',
             'YOLO（无沙箱免询问）',
         ]);
-        // Choosing only a permission pins the currently selected executor and preserves model/effort.
+        // Choosing only a permission pins only the executor and permission.
         await act(async () => { picker().props.onSelect('read-only'); });
         await act(async () => {
             renderer.root.findByProps({ testID: 'dot-machines-save' }).props.onPress();
@@ -342,7 +342,7 @@ describe('DotMachinesAndDispatchPanel', () => {
         expect(save).toHaveBeenCalledWith(expect.any(String), config.editVersion, {
             machineDispatchChanges: [{
                 machineID: 'machine-a',
-                defaults: { agent: 'codex', model: 'gpt-5', effort: 'high', permissionMode: 'read-only' },
+                defaults: { agent: 'codex', permissionMode: 'read-only' },
             }],
         });
         // Switching executor drops the old executor's permission and exposes the new executor's catalog.
@@ -356,7 +356,7 @@ describe('DotMachinesAndDispatchPanel', () => {
         });
         const agentPicker = () => renderer2.root.findAllByProps({ title: '默认执行器' })[0]!;
         await act(async () => { agentPicker().props.onSelect('claude'); });
-        expect(allText(renderer2.root)).toContain('执行器默认值：claude-sonnet');
+        expect(allText(renderer2.root)).toContain('跟随 Agents');
         expect(allText(renderer2.root)).not.toContain('执行器默认值：gpt-5');
         const claudePermission = () => renderer2.root.findAllByProps({ title: '默认权限' })[0]!;
         expect(claudePermission().props.label).toBe('使用默认权限');
@@ -407,7 +407,7 @@ describe('DotMachinesAndDispatchPanel', () => {
         });
         await act(async () => { await save3.mock.results[0]!.value; });
         expect(save3.mock.calls[0][2]).toEqual({
-            machineDispatchChanges: [{ machineID: 'machine-a', defaults: { agent: 'codex', model: 'gpt-5', effort: 'high' } }],
+            machineDispatchChanges: [{ machineID: 'machine-a', defaults: { agent: 'codex' } }],
         });
         // Top-level restore clears the whole default back to Worker.
         const save4 = vi.fn().mockResolvedValue(true);
@@ -580,7 +580,7 @@ describe('DotComposerDispatchBar', () => {
 
         // Legacy saved default "Gemini 4 Neon (High)" renders as current display label "Gemini Neon (High)" without unavailable alert.
         const text = allText(renderer.root);
-        expect(text).toContain('Gemini Neon (High)');
+        expect(text).toContain('跟随 Agents');
         expect(text).not.toContain('当前不在该机可用目录中');
         // Management page still shows disabled machine-b and allows toggling it back on!
         expect(text).toContain('MiniNeo');
@@ -594,7 +594,7 @@ describe('DotComposerDispatchBar', () => {
             allowedMachines: ['machine-a', 'machine-b', 'machine-c'],
         });
 
-        // Truly unavailable saved model surfaces explicit warning in UI.
+        // Inactive historical models are only reviewed in the Dot overview.
         agyConfig.machines[0]!.defaultDispatch = { agent: 'agy', model: 'Gemini Unknown (High)', effort: 'high' };
         let rendererBad!: ReturnType<typeof create>;
         await act(async () => {
@@ -612,7 +612,7 @@ describe('DotComposerDispatchBar', () => {
                 },
             }));
         });
-        expect(allText(rendererBad.root)).toContain('已保存的默认模型「Gemini Unknown (High)」当前不在该机可用目录中');
+        expect(allText(rendererBad.root)).not.toContain('Gemini Unknown (High)');
 
         await act(async () => {
             renderer.unmount();

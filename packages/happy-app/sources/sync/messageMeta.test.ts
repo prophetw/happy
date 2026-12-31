@@ -125,7 +125,7 @@ describe('resolveMessageModeMeta', () => {
         expect(meta).toEqual({ permissionMode: 'default' });
     });
 
-    it('seeds a new Agy session from the account defaults', () => {
+    it('leaves legacy Agy overrides inactive', () => {
         const meta = resolveMessageModeMeta({
             permissionMode: null,
             modelMode: null,
@@ -137,8 +137,8 @@ describe('resolveMessageModeMeta', () => {
 
         expect(meta).toEqual({
             permissionMode: 'default',
-            model: 'Gemini 4 Hydrogen (XHigh)',
-            effort: 'medium',
+            model: null,
+            effort: null,
         });
     });
 
@@ -426,11 +426,7 @@ describe('resolveMessageModeMeta', () => {
             },
         } as any, { isNewSession: true });
 
-        expect(meta).toEqual({
-            permissionMode: 'bypassPermissions',
-            model: 'opus',
-            effort: 'medium',
-        });
+        expect(meta).toEqual({ permissionMode: 'bypassPermissions' });
     });
 
     it('lets session overrides beat settings-level overrides', () => {
@@ -470,7 +466,7 @@ describe('resolveMessageModeMeta', () => {
         });
     });
 
-    it('uses a custom codex model saved in agent settings for a new session', () => {
+    it('ignores unconfirmed legacy Codex settings for a new session', () => {
         const meta = resolveMessageModeMeta({
             permissionMode: null,
             modelMode: null,
@@ -484,12 +480,12 @@ describe('resolveMessageModeMeta', () => {
 
         expect(meta).toEqual({
             permissionMode: 'auto',
-            model: 'my-workspace-model',
-            effort: 'medium',
+            model: null,
+            effort: null,
         });
     });
 
-    it('fills unset new-session Codex fields from settings while preserving session picks', () => {
+    it('preserves new-session Codex picks independently', () => {
         const meta = resolveMessageModeMeta({
             permissionMode: 'read-only',
             modelMode: 'gpt-6.2-sol',
@@ -508,7 +504,7 @@ describe('resolveMessageModeMeta', () => {
         expect(meta).toEqual({
             permissionMode: 'read-only',
             model: 'gpt-6.2-sol',
-            effort: 'high',
+            effort: null,
         });
     });
 
@@ -574,7 +570,7 @@ describe('resolveMessageModeMeta', () => {
         expect(meta).toEqual({ model: 'claude-sonnet-5-5[1m]' });
     });
 
-    it('seeds a new session with a saved claude [1m] default mapped to its current row', () => {
+    it('does not reapply a legacy Claude model on first send', () => {
         const meta = resolveMessageModeMeta({
             permissionMode: null,
             modelMode: null,
@@ -582,7 +578,7 @@ describe('resolveMessageModeMeta', () => {
             metadata: { flavor: 'claude' },
         } as any, { agentDefaultOverrides: { claude: { modelMode: 'claude-opus-5[1m]' } } }, { isNewSession: true });
 
-        expect(meta).toEqual({ model: 'claude-opus-5' });
+        expect(meta).toEqual({});
     });
 
     it('sends canonical Rig selection metadata using mode code rather than semantic kind', () => {

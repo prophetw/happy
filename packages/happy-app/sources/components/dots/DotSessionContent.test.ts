@@ -253,8 +253,9 @@ it.each(['web', 'ios'])('reads only the bound Dot in the shared detail tab on %s
     expect(text()).not.toContain('configured-model');
     expect(text()).not.toContain('chat-only-model');
     expect(renderer.root.findByProps({ testID: 'dot-about-instruction' }).props.numberOfLines).toBe(3);
-    await pressControl(renderer, '执行机器与模型');
-    expect(text()).toContain('configured-model');
+    await pressControl(renderer, '执行机器与权限');
+    expect(text()).not.toContain('configured-model');
+    expect(text()).toContain('模型与推理强度跟随「设置 → Agents」');
     await pressControl(renderer, '返回本 Dot 总览');
     await pressControl(renderer, '查看完整职责');
     expect(renderer.root.findByType('ReportMarkdown').props.markdown).toBe(instruction);
@@ -293,7 +294,7 @@ it.each(['web', 'ios'])('reads only the bound Dot in the shared detail tab on %s
         session: { ...props.session, id: second.sessionId }, metadata: { ...props.metadata, dotId: otherId } })));
     expect(text()).toContain('回归助理');
     expect(text()).toContain('尚未设置职责。');
-    await pressControl(renderer, '执行机器与模型');
+    await pressControl(renderer, '执行机器与权限');
     expect(text()).toContain('未单独配置，派活时使用执行端默认值。');
     expect(text()).not.toContain(instruction);
     expect(text()).not.toContain('configured-model');
@@ -1646,7 +1647,7 @@ it('edits, saves, cancels, restores and isolates per-Dot default dispatch settin
     const childTestIds = aboutPanel.props.children.filter(Boolean).map((child: any) => child?.props?.testID);
     expect(childTestIds).not.toContain('dot-about-dispatch-section');
     expect(aboutPanel.findByProps({ testID: 'dot-about-worker-section' })).toBeTruthy();
-    await pressControl(renderer, '执行机器与模型');
+    await pressControl(renderer, '执行机器与权限');
 
     // Read-only unset state clearly shows fallback and distinguishes from Dot's own chat model
     expect(allTexts()).toContain('默认派活设置');
@@ -1656,16 +1657,14 @@ it('edits, saves, cancels, restores and isolates per-Dot default dispatch settin
     expect(allTexts()).not.toContain('chat-only-model');
     expect(mocks.loadDispatchOptions).not.toHaveBeenCalled();
 
-    // Enter edit mode, select executor + model + effort, then cancel without saving
+    // Only the executor and permission controls remain in the per-Dot editor.
     await pressControl(renderer, '编辑默认派活设置');
     expect(mocks.loadDispatchOptions).toHaveBeenCalledWith(dotAId);
     const picker = (title: string) => renderer.root.findAllByType('NativeOptionsPicker' as any).find((n: any) => n.props.title === title)!;
     expect(panelControl(renderer, '保存默认派活设置')!.props.disabled).toBe(true);
     await act(async () => { picker('派活执行器').props.onSelect('claude'); });
-    await pressControl(renderer, '派活模型');
-    const opusOption = renderer.root.findAllByType('PickerSheetOption' as any).find((n: any) => n.props.label === 'claude-opus-4-6')!;
-    await act(async () => { opusOption.props.onPress(); });
-    await act(async () => { picker('派活推理强度').props.onSelect('max'); });
+    expect(panelControl(renderer, '派活模型')).toBeUndefined();
+    expect(picker('派活推理强度')).toBeUndefined();
     expect(panelControl(renderer, '保存默认派活设置')!.props.disabled).toBe(false);
     await pressControl(renderer, '取消默认派活编辑');
     expect(mocks.submit).not.toHaveBeenCalled();
@@ -1674,11 +1673,6 @@ it('edits, saves, cancels, restores and isolates per-Dot default dispatch settin
     // Re-enter edit mode, select values, simulate rejection preserving draft, then succeed
     await pressControl(renderer, '编辑默认派活设置');
     await act(async () => { picker('派活执行器').props.onSelect('claude'); });
-    await pressControl(renderer, '派活模型');
-    const sonnetOption = renderer.root.findAllByType('PickerSheetOption' as any).find((n: any) => n.props.label === 'claude-sonnet-4-6')!;
-    await act(async () => { sonnetOption.props.onPress(); });
-    await act(async () => { picker('派活推理强度').props.onSelect('high'); });
-
     mocks.submit.mockResolvedValueOnce(true);
     await pressControl(renderer, '保存默认派活设置');
     const req1 = mocks.submit.mock.calls[0][0];
@@ -1689,7 +1683,7 @@ it('edits, saves, cancels, restores and isolates per-Dot default dispatch settin
         dotId: dotAId,
         dotSessionId: dotA.sessionId,
         expectedEditVersion: editVersionA,
-        dispatchChanges: [{ connectionID: 'conn-a', machineID: 'machine-a', defaults: { agent: 'claude', model: 'claude-sonnet-4-6', effort: 'high' } }],
+        dispatchChanges: [{ connectionID: 'conn-a', machineID: 'machine-a', defaults: { agent: 'claude' } }],
     });
 
     // Rejection preserves draft and displays actionable Chinese alert
@@ -1698,8 +1692,8 @@ it('edits, saves, cancels, restores and isolates per-Dot default dispatch settin
         resultFor: (id: string) => id === req1.requestId ? { status: 'rejected', error: 'hosted_task_dispatch_model_unavailable' } : undefined,
     };
     await act(async () => renderer.update(React.createElement(DotSessionContent, propsA)));
-    expect(allTexts()).toContain('所选模型在目标机器上不可用。请刷新派活选项后重新选择。');
-    expect(panelControl(renderer, '派活模型')!.props.accessibilityValue.text).toBe('claude-sonnet-4-6');
+    expect(allTexts()).toContain('所选模型在目标机器上不可用。请在「设置 → Agents」核对。');
+    expect(picker('派活执行器').props.selectedKey).toBe('claude');
 
     // Retry save (clear old mock receipt first since mocked randomUUID is constant) and receive applied receipt
     mocks.data = { projection: { snapshot: baseSnapshot, details: {} } };
@@ -1710,19 +1704,18 @@ it('edits, saves, cancels, restores and isolates per-Dot default dispatch settin
     const savedSnapshot = {
         ...baseSnapshot,
         editVersions: { [dotAId]: editVersionA2, [dotBId]: editVersionB },
-        dispatchByMachine: { [dotAId]: [{ machineID: 'machine-a', defaults: { agent: 'claude', model: 'claude-sonnet-4-6', effort: 'high' } }] },
+        dispatchByMachine: { [dotAId]: [{ machineID: 'machine-a', defaults: { agent: 'claude' } }] },
     };
     mocks.data = {
         projection: { snapshot: savedSnapshot, details: {} },
         resultFor: (id: string) => id === req2.requestId ? { status: 'applied', snapshot: savedSnapshot } : undefined,
     };
     await act(async () => renderer.update(React.createElement(DotSessionContent, propsA)));
-    expect(panelControl(renderer, '执行机器与模型')).toBeTruthy();
-    await pressControl(renderer, '执行机器与模型');
+    expect(panelControl(renderer, '执行机器与权限')).toBeTruthy();
+    await pressControl(renderer, '执行机器与权限');
     expect(allTexts()).toContain('目标机器 · MiniNeo');
     expect(allTexts()).toContain('Claude Code');
-    expect(allTexts()).toContain('claude-sonnet-4-6');
-    expect(allTexts()).toContain('high');
+    expect(allTexts()).toContain('模型与推理强度跟随「设置 → Agents」');
 
     // Switch to Dot B: strictly isolated, no Dot A leak, and respects fixedAgent lock
     const propsB = {
@@ -1732,7 +1725,7 @@ it('edits, saves, cancels, restores and isolates per-Dot default dispatch settin
     };
     await act(async () => renderer.update(React.createElement(DotSessionContent, propsB)));
     expect(allTexts()).not.toContain('claude-sonnet-4-6');
-    await pressControl(renderer, '执行机器与模型');
+    await pressControl(renderer, '执行机器与权限');
     expect(allTexts()).toContain('未单独配置，派活时使用执行端默认值。');
     await pressControl(renderer, '编辑默认派活设置');
     expect(allTexts()).toContain('此机器只允许使用固定默认值。');
@@ -1740,7 +1733,7 @@ it('edits, saves, cancels, restores and isolates per-Dot default dispatch settin
 
     // Switch back to Dot A, restore to inherit default, and save defaults: null
     await act(async () => renderer.update(React.createElement(DotSessionContent, propsA)));
-    await pressControl(renderer, '执行机器与模型');
+    await pressControl(renderer, '执行机器与权限');
     await pressControl(renderer, '编辑默认派活设置');
     await pressControl(renderer, '恢复派活默认值');
     expect(panelControl(renderer, '保存默认派活设置')!.props.disabled).toBe(false);
@@ -1786,7 +1779,7 @@ it('handles dispatch options read failure and retry plus concurrent editVersion 
     let renderer!: ReturnType<typeof create>;
     await act(async () => { renderer = create(React.createElement(DotSessionContent, props)); });
     await pressControl(renderer, '本 Dot');
-    await pressControl(renderer, '执行机器与模型');
+    await pressControl(renderer, '执行机器与权限');
     await pressControl(renderer, '编辑默认派活设置');
 
     const allTexts = () => renderer.root.findAllByType('Text').flatMap((n: any) => Array.isArray(n.props.children) ? n.props.children : [n.props.children]).join(' ');
@@ -1797,8 +1790,8 @@ it('handles dispatch options read failure and retry plus concurrent editVersion 
     const retryBtn = renderer.root.findAllByType('Pressable').find((n: any) =>
         n.findAllByType('Text').some((t: any) => t.props.children === '重试读取派活选项'))!;
     await act(async () => { retryBtn.props.onPress(); });
-    const effortPicker = renderer.root.findAllByType('NativeOptionsPicker' as any).find((n: any) => n.props.title === '派活推理强度')!;
-    await act(async () => { effortPicker.props.onSelect('high'); });
+    const agentPicker = renderer.root.findAllByType('NativeOptionsPicker' as any).find((n: any) => n.props.title === '派活执行器')!;
+    await act(async () => { agentPicker.props.onSelect('codex'); });
     expect(panelControl(renderer, '保存默认派活设置')!.props.disabled).toBe(false);
 
     // Remote editVersion changes while editing: disables save, keeps draft, offers rebase button

@@ -203,14 +203,13 @@ export function resolveMessageModeMeta(
         meta.permissionMode = supported(agentOverrides.permissionMode);
     }
 
-    // Saved model defaults seed new sessions. Without an explicit session pick,
-    // omit the override so the CLI keeps its current model on ordinary sends.
-    const modelMode = session.modelMode ?? (options?.isNewSession === true ? agentOverrides.modelMode : undefined);
+    // The launcher has already pinned the account or single-use choice.
+    const modelMode = session.modelMode ?? undefined;
     if (modelMode !== undefined) {
         meta.model = modelMode === 'default' ? null : modelMode;
     }
 
-    const effort = session.effortLevel ?? (!execution || options?.isNewSession ? agentOverrides.effortLevel : undefined);
+    const effort = session.effortLevel ?? undefined;
     if (effort !== undefined) {
         meta.effort = effort;
     }

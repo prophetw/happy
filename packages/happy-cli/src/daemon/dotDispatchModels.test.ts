@@ -110,10 +110,13 @@ describe('account Dot dispatch policy reader', () => {
             { key: 'dots:dispatch-machine:4090', version: 1, value: encode(desktop) },
         ] });
         fetchMock.mockResolvedValueOnce(record(account)).mockResolvedValueOnce(desktopResponse()).mockResolvedValueOnce(desktopResponse());
-        await expect(Promise.all([mini.get(), gpu.get()])).resolves.toEqual([account, desktop]);
+        const [miniPolicy, gpuPolicy] = await Promise.all([mini.get(), gpu.get()]);
+        expect(miniPolicy).toEqual(account);
+        expect(gpuPolicy?.agents.find(a => a.agent === 'codebuddy')?.defaultModel).toBeUndefined();
+        expect(gpuPolicy?.agents.find(a => a.agent === 'claude')?.hiddenModels).toEqual(['old']);
         await mini.refresh();
         await expect(mini.get()).resolves.toEqual(account);
-        await expect(gpu.get()).resolves.toEqual(desktop);
+        await expect(gpu.get()).resolves.toEqual(gpuPolicy);
         expect(fetchMock.mock.calls.map(([, request]) => JSON.parse(String(request?.body)).keys)).toEqual(
             ['mini', '4090', 'mini'].map(id => ['dots:dispatch-models', 'dots:dispatch-model-defaults', 'dots:dispatch-machine:' + id]));
     });

@@ -71,8 +71,8 @@ interface NewSessionDraftState {
     /** The person's own harness choice in the composer; see `pickedAgentType`. */
     pickAgentType: (agent: NewSessionAgentType) => void;
     setPermissionMode: (mode: PermissionModeKey) => void;
-    setModelMode: (mode: string) => void;
-    setEffortLevel: (level: string) => void;
+    setModelMode: (mode: string | null) => void;
+    setEffortLevel: (level: string | null) => void;
     setSessionType: (type: NewSessionSessionType) => void;
     setWorktreeKey: (key: string | null) => void;
     setCreatesBot: (createsBot: boolean) => void;
@@ -92,8 +92,8 @@ function persist(state: NewSessionDraftState) {
         agentType: state.agentType,
         pickedAgentType: state.pickedAgentType,
         permissionMode: state.permissionMode,
-        modelMode: state.modelMode,
-        effortLevel: state.effortLevel,
+        modelMode: state.input ? state.modelMode : null,
+        effortLevel: state.input ? state.effortLevel : null,
         sessionType: state.sessionType,
         worktreeKey: state.worktreeKey,
         updatedAt: Date.now(),
@@ -113,8 +113,8 @@ export const useNewSessionDraft = create<NewSessionDraftState>()((set, get) => (
     agentType: initial?.agentType ?? 'claude',
     pickedAgentType: initial?.pickedAgentType ?? null,
     permissionMode: initial?.permissionMode ?? null,
-    modelMode: initial?.modelMode ?? null,
-    effortLevel: initial?.effortLevel ?? null,
+    modelMode: initial?.input ? initial.modelMode ?? null : null,
+    effortLevel: initial?.input ? initial.effortLevel ?? null : null,
     sessionType: initial?.sessionType ?? 'simple',
     worktreeKey: initial?.worktreeKey ?? null,
     createsBot: false,
@@ -139,8 +139,8 @@ export const useNewSessionDraft = create<NewSessionDraftState>()((set, get) => (
     renameMachineId: (id) => { set({ selectedMachineId: id }); persist(get()); },
     setPath: (path) => { set({ selectedPath: path, selectedProjectId: null, worktreeKey: null }); persist(get()); },
     setProjectId: (id) => { set({ selectedProjectId: id, selectedPath: null, worktreeKey: null }); persist(get()); },
-    setAgentType: (agent) => { set({ agentType: agent }); persist(get()); },
-    pickAgentType: (agent) => { set({ agentType: agent, pickedAgentType: agent }); persist(get()); },
+    setAgentType: (agent) => { set({ agentType: agent, ...(agent !== get().agentType && { modelMode: null, effortLevel: null }) }); persist(get()); },
+    pickAgentType: (agent) => { set({ agentType: agent, pickedAgentType: agent, ...(agent !== get().agentType && { modelMode: null, effortLevel: null }) }); persist(get()); },
     setPermissionMode: (mode) => { set({ permissionMode: mode }); persist(get()); },
     setModelMode: (mode) => { set({ modelMode: mode }); persist(get()); },
     setEffortLevel: (level) => { set({ effortLevel: level }); persist(get()); },

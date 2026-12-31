@@ -83,12 +83,7 @@ export interface StartOptions {
 // The model works the same way: no default. This used to be 'opus', which
 // pinned every remote turn to the 200K model even when the user's own Claude
 // config (settings.json, ANTHROPIC_MODEL) said e.g. claude-opus-5[1m] (#1721).
-// Claude dispatch defaults to max when no level is selected. Unlike the model
-// and permission mode above, effort is a Happy-owned execution setting: the
-// app/worker catalogs publish max as the default, so the CLI must request the
-// same level instead of relying on the user's Claude settings, which can be
-// lower or higher and would desync the reported configuration.
-const DEFAULT_CLAUDE_EFFORT: 'low' | 'medium' | 'high' | 'xhigh' | 'max' = 'max';
+
 type ClaudeGoalCommand = NonNullable<ReturnType<typeof parseClaudeGoalActionParams>>;
 type PendingClaudeGoalAction = {
     command: ClaudeGoalCommand;
@@ -189,7 +184,7 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
         ...(isAutomationExecution() && {
             automationTask: true,
             currentModelCode: options.model,
-            currentThoughtLevelCode: options.effort ?? DEFAULT_CLAUDE_EFFORT,
+            currentThoughtLevelCode: options.effort,
         }),
         ...(forkedFromSessionId ? { parentSessionId: forkedFromSessionId } : {}),
         ...(forkedFromMessageId ? { forkedFromMessageId } : {}),
@@ -595,7 +590,7 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
     // stay unpinned so Claude's own /effort command keeps working; claudeRemote
     // pins (and refreshes) the file before every remote query.
     const hookSettingsPath = generateHookSettingsFile(hookServer.port,
-        options.startingMode === 'remote' ? options.effort ?? DEFAULT_CLAUDE_EFFORT : undefined);
+        options.startingMode === 'remote' ? options.effort : undefined);
     logger.debug(`[START] Generated hook settings file: ${hookSettingsPath}`);
 
     // Print log file path
@@ -632,7 +627,7 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
     let currentAppendSystemPrompt: string | undefined = undefined; // Track current append system prompt
     let currentAllowedTools: string[] | undefined = undefined; // Track current allowed tools
     let currentDisallowedTools: string[] | undefined = undefined; // Track current disallowed tools
-    let currentEffort: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | undefined = options.effort ?? DEFAULT_CLAUDE_EFFORT; // Track current Claude effort (thinking depth)
+    let currentEffort: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | undefined = options.effort; // Track current Claude effort (thinking depth)
 
     const resetCurrentModeDefaults = () => {
         // Model and effort are deliberately NOT reset here. The app sends them
@@ -657,9 +652,8 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
         appendSystemPrompt: currentAppendSystemPrompt,
         allowedTools: currentAllowedTools,
         disallowedTools: currentDisallowedTools,
-        // An unset effort is the default again; never leave the SDK to resolve
-        // it from user settings that may disagree with the picker/UI.
-        effort: currentEffort ?? DEFAULT_CLAUDE_EFFORT,
+        // Leave the native SDK default untouched until an explicit choice.
+        effort: currentEffort,
     });
 
     session.rpcHandlerManager.registerHandler('goal-action', async (params: unknown) => {
@@ -872,10 +866,10 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
         if (message.meta?.hasOwnProperty('effort')) {
             const incoming = (message.meta as Record<string, unknown>).effort;
             if (incoming === null || incoming === undefined) {
-                // "Reset" means the Claude default again, which is max here.
-                messageEffort = DEFAULT_CLAUDE_EFFORT;
-                currentEffort = DEFAULT_CLAUDE_EFFORT;
-                logger.debug(`[loop] Effort reset to default: ${DEFAULT_CLAUDE_EFFORT}`);
+                // "Reset" means let Claude choose its native effort.
+                messageEffort = undefined;
+                currentEffort = undefined;
+                logger.debug(`[loop] Effort reset to default: native`);
             } else if (typeof incoming === 'string' && VALID_EFFORTS.has(incoming)) {
                 messageEffort = incoming as 'low' | 'medium' | 'high' | 'xhigh' | 'max';
                 currentEffort = messageEffort;

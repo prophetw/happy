@@ -1080,8 +1080,7 @@ export class ApiMachineClient {
                     if (!options.length) return undefined;
                     return { codexModels: {
                         options,
-                        currentCode: bound.defaultModel ?? options[0].code,
-                        ...(this.codexDispatchDefault ? { dispatchDefaultModel: this.codexDispatchDefault } : {}),
+                        currentCode: bound.defaultModel ?? null,
                         detectedAt: Date.now(),
                     } };
                 }
@@ -1091,7 +1090,6 @@ export class ApiMachineClient {
                 return { codexModels: {
                     options: mergedOptions,
                     currentCode: catalog.currentCode,
-                    ...(this.codexDispatchDefault ? { dispatchDefaultModel: this.codexDispatchDefault } : {}),
                     detectedAt: Date.now(),
                 } };
             }),

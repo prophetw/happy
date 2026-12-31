@@ -279,7 +279,7 @@ describe('tool rendering on mobile and web', () => {
         const row = render(React.createElement(ToolView, { tool: call, metadata: null }));
         expect(JSON.stringify(row.toJSON())).toContain('首次交办未发送');
         const full = render(React.createElement(ToolFullView, { tool: call }));
-        expect(JSON.stringify(full.toJSON())).toMatch(/首次交办未发送.*claude.*执行机器与模型.*查看原始回执/);
+        expect(JSON.stringify(full.toJSON())).toMatch(/首次交办未发送.*claude.*执行机器与权限.*查看原始回执/);
         expect(JSON.stringify(full.toJSON())).not.toContain('retryable');
         act(() => full.root.findByType('Pressable').props.onPress());
         expect(JSON.stringify(full.toJSON())).toContain('retryable');
@@ -297,7 +297,7 @@ describe('tool rendering on mobile and web', () => {
         expect(JSON.stringify(row.toJSON())).toMatch(/本次续办未发送.*尚未确认送达/);
         const full = render(React.createElement(ToolFullView, { tool: call }));
         expect(JSON.stringify(full.toJSON())).toMatch(/本次续办未发送.*上一次请求的回执.*不要重复发送.*查看原始回执/);
-        expect(JSON.stringify(full.toJSON())).not.toMatch(/not_registered|fixture-follow|执行机器与模型/);
+        expect(JSON.stringify(full.toJSON())).not.toMatch(/not_registered|fixture-follow|执行机器与权限/);
         act(() => full.root.findByType('Pressable').props.onPress());
         expect(JSON.stringify(full.toJSON())).toContain('not_registered');
         const uncertain = render(React.createElement(ToolFullView, { tool: { ...call, result: result.replace('not_sent', 'unknown') } }));

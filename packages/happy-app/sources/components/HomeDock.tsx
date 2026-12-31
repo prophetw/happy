@@ -1,3 +1,5 @@
+import { useAgentModels } from '@/hooks/useAgentModels';
+import { sessionModelOptions } from '@/sync/sessionModelOptions';
 import * as React from 'react';
 import { ActivityIndicator, Keyboard, LayoutChangeEvent, Modal as RNModal, Platform, Pressable, Text, TextInput, View, useWindowDimensions } from 'react-native';
 import type { StyleProp, ViewStyle } from 'react-native';
@@ -57,11 +59,9 @@ import {
 } from '@/sync/machineChoices';
 import type { Session } from '@/sync/storageTypes';
 import {
-    getEffortLevelsForModel,
     getMachinePermissionModes,
     getSupportsWorktree,
     groupModelModesByProvider,
-    resolveAgentModelCatalog,
     truncateModelLabel,
     type ModeOption,
 } from './modelModeOptions';
@@ -959,16 +959,11 @@ export const HomeDock = React.memo(({
         () => rigCreation?.permissionModes ?? getMachinePermissionModes(agentType, selectedChoice?.happyMachine?.metadata, t),
         [agentType, selectedChoice?.happyMachine?.metadata, rigCreation],
     );
-    // Model options follow the computer that will spawn the session.
-    const modelOptions = React.useMemo(
-        () => rigCreation?.models ?? resolveAgentModelCatalog({
-            flavor: agentType,
-            translate: t,
-            machineMetadata: selectedChoice?.happyMachine?.metadata,
-            configuredModelKey: defaults.modelMode,
-        }).models,
-        [agentType, selectedChoice, defaults.modelMode, rigCreation],
-    );
+    const { value: account } = useAgentModels();
+    const selection = React.useMemo(() => sessionModelOptions(agentType, selectedChoice?.happyMachine?.metadata,
+        account?.policy.agents.find(row => row.agent === agentType), { modelMode, effortLevel }),
+        [agentType, selectedChoice, account, modelMode, effortLevel]);
+    const modelOptions = rigCreation?.models ?? selection.models;
     // The code default last: when the saved and configured modes were both
     // filtered out for an old CLI, land there rather than on whichever mode
     // happens to lead the list.
@@ -977,16 +972,16 @@ export const HomeDock = React.memo(({
         defaults.permissionMode,
         rigCreation ? null : getCodeAgentDefaults(agentType, happyCliVersion).permissionMode,
     ]);
-    const currentModel = resolveOption(modelOptions, [retireModelMode(agentType, modelMode), defaults.modelMode]);
+    const currentModel = resolveOption(modelOptions, rigCreation ? [modelMode, defaults.modelMode] : [selection.key]);
     const effortOptions = React.useMemo(
         () => rigCreation
             ? rigCreation.effortsForModel(currentModel?.key).map((key) => ({ key, name: key }))
-            : getEffortLevelsForModel(agentType, currentModel?.key ?? 'default', undefined, selectedChoice?.happyMachine?.metadata),
-        [agentType, currentModel?.key, rigCreation, selectedChoice?.happyMachine?.metadata],
+            : selection.efforts,
+        [currentModel?.key, rigCreation, selection],
     );
     const currentEffortDefault = rigCreation?.defaultEffortForModel(currentModel?.key)
         ?? defaults.effortLevel;
-    const currentEffort = resolveOption(effortOptions, [effortLevel, currentEffortDefault]);
+    const currentEffort = resolveOption(effortOptions, rigCreation ? [effortLevel, currentEffortDefault] : [selection.effortKey]);
     const currentAgent = availableAgents.find((agent) => agent.key === agentType)
         ?? availableAgents[0]
         ?? { key: agentType, name: getHarnessName(agentType) };
@@ -1275,8 +1270,8 @@ export const HomeDock = React.memo(({
         if (picked) pickAgentType(agent);
         else setAgentType(agent);
         setPermissionMode(nextDefaults.permissionMode);
-        setModelMode(nextDefaults.modelMode);
-        if (nextDefaults.effortLevel) setEffortLevel(nextDefaults.effortLevel);
+        setModelMode(nextRigCreation ? nextDefaults.modelMode : null);
+        setEffortLevel(nextRigCreation ? nextDefaults.effortLevel : null);
     }, [defaultOverrides, happyCliVersion, pickAgentType, rigSelectionCreation, setAgentType, setEffortLevel, setModelMode, setPermissionMode]);
 
     React.useEffect(() => {

@@ -1,22 +1,9 @@
 import { z } from 'zod';
 
-/**
- * Dot dispatch visibility and defaults, inherited from the account unless a
- * machine has its own policy.
- *
- * The owner edits this in Happy settings. It never grants anything: the daemon
- * still enforces the worker allowlist and the connection grant, and this policy
- * only removes models/efforts from what is offered to Dot and what a new
- * dispatch may select. Absent records mean "offer everything the connection
- * already authorizes", which keeps accounts without a saved policy unchanged.
- *
- * `hiddenModels`/`hiddenEfforts` are deny lists on purpose: a model or effort
- * level added by a later machine catalog stays visible until the owner hides
- * it, instead of disappearing because it was absent from an old snapshot.
- */
+/** Model picks and visibility belong to the account. Machines retain only
+ * their own permission restrictions and explicit executor approvals. */
 export const DOT_DISPATCH_MODELS_KEY = 'dots:dispatch-models';
 export const DOT_DISPATCH_DEFAULTS_KEY = 'dots:dispatch-model-defaults';
-export const DOT_CODEX_DEFAULT_MODEL = 'gpt-6.2-sol';
 export const DOT_DISPATCH_MODELS_MAX_BYTES = 64 * 1024;
 
 // Keep the two legacy account records readable by older workers. Each machine
@@ -205,6 +192,8 @@ export type DotDispatchModelsRecord = {
     defaultsVersion?: number;
     machineId?: string;
     inherited?: boolean;
+    /** Raw legacy row for explicit migration and permission edits only. */
+    machinePolicy?: DotDispatchModelsPolicy;
 };
 
 const modelDefaults = z.object({ version: z.literal(1), agents: z.array(dotDispatchModelsAgentSchema.pick({
@@ -311,11 +300,10 @@ export function dispatchDefaultPermissionMode(policy: DotDispatchModelsPolicy | 
     return ambientDispatchPermissionMode(policy, entry, allowed);
 }
 
-/** True when this policy removes at least one model, effort level or permission mode. */
+/** Only model and permission visibility still affect launches. */
 export function dotDispatchModelsHasHiding(policy: DotDispatchModelsPolicy | undefined): boolean {
     return !!policy?.agents.some(row => row.hiddenModels.length > 0
-        || (row.hiddenPermissionModes?.length ?? 0) > 0
-        || Object.values(row.hiddenEfforts).some(efforts => efforts.length > 0));
+        || (row.hiddenPermissionModes?.length ?? 0) > 0);
 }
 
 function decodeRecord(value: string): unknown {
@@ -360,10 +348,7 @@ export async function readDotDispatchModels(
         throw Error('dot_dispatch_models_read_failed');
     }
     const machine = machineKey ? values.find(row => row.key === machineKey) : undefined;
-    if (machine) {
-        const override = dotDispatchModelsPolicySchema.nullable().parse(decodeRecord(machine.value));
-        if (override) return { machineId, version: machine.version, inherited: false, policy: override };
-    }
+    const override = machine && dotDispatchModelsPolicySchema.nullable().parse(decodeRecord(machine.value));
     const visibility = values.find(row => row.key === DOT_DISPATCH_MODELS_KEY);
     const defaults = values.find(row => row.key === DOT_DISPATCH_DEFAULTS_KEY);
     const policy = visibility ? decodeDotDispatchModels(visibility.value) : { version: 1 as const, agents: [] as DotDispatchModelsAgent[] };
@@ -375,6 +360,20 @@ export async function readDotDispatchModels(
             if (existing) Object.assign(existing, row);
             else policy.agents.push({ ...row, hiddenModels: [], hiddenEfforts: {}, hiddenPermissionModes: [] });
         }
+    }
+    // Old per-model effort masks are migration evidence only.
+    if (override) {
+        const agents = [...new Set([...policy.agents, ...override.agents].map(row => row.agent))].map(agent => {
+            const account = dotDispatchModelsAgent(policy, agent);
+            const local = dotDispatchModelsAgent(override, agent);
+            return {
+                agent, hiddenModels: account?.hiddenModels ?? [], hiddenEfforts: {},
+                defaultModel: account?.defaultModel, defaultEffort: account?.defaultEffort,
+                hiddenPermissionModes: local?.hiddenPermissionModes ?? [], defaultPermissionMode: local?.defaultPermissionMode,
+                approvedModes: local?.approvedModes, disabled: local?.disabled,
+            };
+        });
+        return { machineId, version: machine!.version, inherited: false, machinePolicy: override, policy: { version: 1, agents } };
     }
     if (machineKey) return { machineId, version: machine?.version ?? -1, inherited: true, policy };
     return { policy, version: visibility?.version ?? -1, ...(defaults ? { defaultsVersion: defaults.version } : {}) };

@@ -6,7 +6,7 @@ import { Pressable, Text, View } from 'react-native';
 import { useUnistyles } from 'react-native-unistyles';
 import { randomUUID } from 'expo-crypto';
 import { DOT_WORKER_INSTRUCTIONS_MAX_LENGTH } from '@slopus/happy-wire';
-import { dispatchModelEfforts, dispatchModelLabel, dotWorkspaceInstruction, type DotDispatchChange, type DotDispatchValue, type DotMachineProject, type TestloopDot } from '@/sync/testloopDots';
+import { dotWorkspaceInstruction, type DotDispatchChange, type DotDispatchValue, type DotMachineProject, type TestloopDot } from '@/sync/testloopDots';
 import type { DotsWorkspaceCommandResult } from '@/sync/dotsWorkspaceCommand';
 import { stripMarkdown } from '@/utils/messageUtils';
 import { Ionicons } from '@expo/vector-icons';
@@ -52,14 +52,14 @@ function dispatchSaveError(code: string | null | undefined) {
         case 'hosted_task_launch_options_unavailable':
             return '暂时无法核验目标机器的派活选项。草稿已保留，请刷新派活选项后重试。';
         case 'hosted_task_agent_unavailable':
-            return '所选执行器在目标机器上不可用或已被锁定。请刷新派活选项后重新选择。';
+            return '所选执行器在目标机器上不可用或已被锁定。请在「执行机器与权限」核对。';
         case 'hosted_task_dispatch_model_unavailable':
-            return '所选模型在目标机器上不可用。请刷新派活选项后重新选择。';
+            return '所选模型在目标机器上不可用。请在「设置 → Agents」核对。';
         case 'dot_model_speed_unsupported':
         case 'SPEED_UNSUPPORTED':
         case 'hosted_task_dispatch_speed_unavailable': return '当前模型或执行端不支持所选速度，请核对目录或选择标准。';
         case 'hosted_task_dispatch_effort_unavailable':
-            return '所选推理强度在目标机器上不可用。请刷新派活选项后重新选择。';
+            return '所选推理强度在目标机器上不可用。请在「设置 → Agents」核对。';
         case 'hosted_task_dispatch_permission_unavailable':
             return '所选默认权限当前不在该机器与执行器的生效授权范围内（可能不支持或已撤销）。请重新选择或恢复跟随 Worker。';
         case 'assistant_dots_dispatch_target_required':
@@ -323,12 +323,7 @@ export function DotAboutPanel({ simple = false, machinesOpen, setMachinesOpen, c
                     <Text style={value ? valueText : muted}>{value ? executorLabel(value.agent) : '沿用执行端默认'}</Text>
                 </View>
                 <View style={{ flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', columnGap: 12, rowGap: 2 }}>
-                    <Text style={muted}>模型</Text>
-                    <Text style={value?.model ? valueText : muted}>{value?.model ?? '自动选择（推荐）'}</Text>
-                </View>
-                <View style={{ flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', columnGap: 12, rowGap: 2 }}>
-                    <Text style={muted}>推理强度</Text>
-                    <Text style={value?.effort ? valueText : muted}>{value?.effort ?? '自动选择（推荐）'}</Text>
+                    <Text style={muted}>模型与推理强度跟随「设置 → Agents」</Text>
                     {value?.speed && <Text style={valueText}>{value.speed === 'fast' ? '⚡ Fast' : '标准'}</Text>}
                 </View>
                 <View style={{ flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', columnGap: 12, rowGap: 2 }}>
@@ -359,7 +354,7 @@ export function DotAboutPanel({ simple = false, machinesOpen, setMachinesOpen, c
                     });
                 }, dispatchEditor.blocked, false, '编辑默认派活设置')}
             </View>
-            <Text style={muted}>仅在派活未明确指定执行器、模型或推理强度时使用（首行 /dispatch 可单次覆盖），不影响本 Dot 自身对话模型。</Text>
+            <Text style={muted}>仅在派活未明确指定执行器、速度或权限时使用（首行 /dispatch 可单次覆盖），不影响本 Dot 自身对话模型。</Text>
             {dispatchDraft ? <View testID="dot-about-dispatch-editor" style={{ gap: 12 }}>
                 <DotDispatchDefaultsFields
                     key={JSON.stringify([dot.id, dispatchTarget?.machineID, dispatchTarget?.connectionID])}
@@ -460,18 +455,19 @@ export function DotAboutPanel({ simple = false, machinesOpen, setMachinesOpen, c
     const defaults = machine?.defaultDispatch;
     const catalog = machine?.catalog;
     const agent = catalog?.agents.find(item => item.agent === (defaults?.agent ?? catalog.defaultAgent));
-    const model = dispatchModelLabel(agent, defaults?.model ?? agent?.defaultModel);
-    const reasoning = dispatchModelEfforts(catalog, agent, defaults?.model);
-    const effort = defaults?.effort ?? reasoning.defaultEffort;
-    const summary = machine ? [
-        machineSummary,
-        defaults?.model || catalog?.fixedAgent ? model : '模型自动选择',
-        defaults?.effort || catalog?.fixedAgent ? effort && '强度 ' + effort
-            : reasoning.known && !reasoning.values.length ? null : '强度自动选择',
-    ].filter(Boolean).join(' · ') : machineSummary;
+    const summary = machine ? [machineSummary, agent?.agent, '模型与强度跟随 Agents'].filter(Boolean).join(' · ') : machineSummary;
     const current = workerDraft || reading === 'worker' ? entries.worker : null;
 
     return <View testID="dot-about-panel" style={{ gap: 12, paddingBottom: 16 }}>
+        {[{ machineID: '本 Dot', defaults: dot.dispatchDefaults }, ...machineDefaults ?? []].map(({ machineID, defaults }) =>
+            defaults && (defaults.model || defaults.effort) ? <View key={machineID}>
+                <Text style={muted}>旧派活偏好（已停用）· {machineLabel(machineID)} · {[defaults.agent, defaults.model, defaults.effort].filter(Boolean).join(' / ')}</Text>
+                {machinesDispatchEditor?.onOpenDispatchModelsSettings
+                    ? editButton('在 Agents 核对', () => machinesDispatchEditor.onOpenDispatchModelsSettings?.({
+                        ...defaults, machineID: machineID === '本 Dot' ? undefined : machineID,
+                    }))
+                    : <Text style={muted}>如需沿用，请在「设置 → Agents」选择。</Text>}
+            </View> : null)}
         <View style={[row, { paddingVertical: 4, gap: 12 }]}>
             <DotAvatar name={dot.name} />
             <Text accessibilityRole="header" style={{ flex: 1, color: colors.text, fontSize: 21, lineHeight: 28, fontWeight: '600' }}>{dot.name}</Text>
@@ -503,11 +499,11 @@ export function DotAboutPanel({ simple = false, machinesOpen, setMachinesOpen, c
             <Text accessibilityRole="header" style={subheading}>当前 Dot 设置</Text>
             <View style={card}>
                 {(workerEditor || !!dotWorkerInstruction) && entry('worker', 'document-text-outline')}
-                <Pressable accessibilityRole="button" accessibilityLabel="执行机器与模型" onPress={() => setMachinesOpen(true)}
+                <Pressable accessibilityRole="button" accessibilityLabel="执行机器与权限" onPress={() => setMachinesOpen(true)}
                     style={[row, { paddingVertical: 14, borderTopWidth: workerEditor || dotWorkerInstruction ? 1 : 0, borderColor: colors.divider }]}>
                     <Ionicons name="desktop-outline" size={19} color={colors.textLink} />
                     <View style={{ flex: 1, gap: 3 }}>
-                        <Text style={subheading}>执行机器与模型</Text>
+                        <Text style={subheading}>执行机器与权限</Text>
                         <Text style={muted}>{summary}</Text>
                         {unified && !config && defaultMachineID && !configLoading && <Text style={errorText}>机器状态读取失败，点击重试</Text>}
                         {unified && (defaultIssue || issues.length > 0) && <Text style={{ ...muted, color: dotPanelColors(theme).attention }}>

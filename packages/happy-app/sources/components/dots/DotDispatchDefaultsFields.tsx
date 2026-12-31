@@ -55,8 +55,6 @@ export function DotDispatchDefaultsFields({ value, onChange, options, disabled, 
     hideHeader?: boolean; showWorkspaceHint?: boolean; restoreLabel?: string;
 }) {
     const { theme } = useUnistyles();
-    const [modelOpen, setModelOpen] = React.useState(false);
-    const [search, setSearch] = React.useState('');
     const { targets, connection, loading, failed, selectTarget, retry } = options;
     const catalog = projectsChanged ? undefined : options.catalog;
     const machines = useAllMachines({ includeOffline: true });
@@ -83,21 +81,8 @@ export function DotDispatchDefaultsFields({ value, onChange, options, disabled, 
     const defaultAgent = catalog?.agents.find(row => row.agent === catalog.defaultAgent);
     const agent = catalog?.agents.find(option => option.agent === (value?.agent ?? catalog.defaultAgent));
     const agentChoices = toChoices(catalog?.agents.map(option => option.agent) ?? []);
-    const models = toChoices(agent?.models ?? []);
-    const modelSummary = agent ? `${agent.agent} · ${models.length} 个模型 · 默认 ${agent.defaultModel}` : undefined;
-    const automatic = (fallback?: string) => catalog?.fixedAgent ? inherited(fallback ?? '固定')
-        : '自动选择（推荐）' + (fallback ? ' · 执行器默认 ' + fallback : '');
-    const modelDefault = agent ? automatic(agent.defaultModel) : '请先选择执行器';
-    const modelState = optionState(value?.model, models, modelDefault, !!agent);
-    const reasoning = dispatchModelEfforts(catalog, modelState.invalid ? undefined : agent, value?.model);
-    const efforts = toChoices(reasoning.values);
     const agentDefault = defaultAgent ? inherited(defaultAgent.agent) : '默认执行器未获授权，请选择';
     const agentState = optionState(value?.agent, catalog?.fixedAgent ? [] : agentChoices, agentDefault, !!catalog);
-    const effortDefault = !reasoning.known ? (reasoning.defaultEffort ? automatic(reasoning.defaultEffort) : '此模型的推理档位未确认')
-        : reasoning.defaultEffort ? automatic(reasoning.defaultEffort) : efforts.length ? automatic() : '无可选推理强度';
-    const effortState = value?.effort && !reasoning.known
-        ? { label: `未确认 · ${value.effort}`, invalid: true }
-        : optionState(value?.effort, efforts, effortDefault, !!agent);
     const permissionKeys = [...new Set([
         ...(agent?.permissionModes ?? []),
         ...(agent?.defaultPermissionMode ? [agent.defaultPermissionMode] : []),
@@ -120,8 +105,6 @@ export function DotDispatchDefaultsFields({ value, onChange, options, disabled, 
         const { permissionMode: _permissionMode, speed: _speed, ...rest } = value ?? {};
         onChange({ ...rest, agent: id });
     };
-    const chooseModel = (id?: string) => { if (agent && (value || id)) onChange({ ...value, agent: agent.agent, model: id }); };
-    const chooseEffort = (id?: string) => { if (agent && (value || id)) onChange({ ...value, agent: agent.agent, effort: id }); };
     const choosePermission = (id?: string) => {
         if (!agent) return;
         if (!id) {
@@ -132,15 +115,10 @@ export function DotDispatchDefaultsFields({ value, onChange, options, disabled, 
         }
         onChange({ ...(value ?? {}), agent: agent.agent, permissionMode: id });
     };
-    const changeModel = !!(agent && (models.length || value?.model)) && !locked;
     const source = legacy ? '继承旧设置' : '用户指定';
-    const nativeModel = agent?.agent === 'codebuddy' && (value?.model ?? agent.defaultModel) === 'default'
-        ? catalog?.codebuddy?.currentModel : undefined;
-    const filtered = models.filter(option => option.label.toLowerCase().includes(search.trim().toLowerCase()));
     const text = { color: theme.colors.textSecondary, fontSize: 13, lineHeight: 20 };
     const field = [styles.field, { borderColor: theme.colors.divider }];
-    const closeModel = () => { setModelOpen(false); setSearch(''); };
-    const reset = () => { closeModel(); onChange(null); };
+    const reset = () => onChange(null);
 
     return <View style={{ gap: 10 }}>
         {!hideHeader && <>
@@ -156,7 +134,7 @@ export function DotDispatchDefaultsFields({ value, onChange, options, disabled, 
                 const names = projects?.filter(project => project.machineID === item.machineID)
                     .map(project => project.directory?.split('/').filter(Boolean).at(-1) ?? project.projectID);
                 return <Pressable key={key} accessibilityRole="button" accessibilityLabel={`选择派活机器 ${label}`}
-                    accessibilityState={{ selected }} disabled={disabled || selected} onPress={() => { closeModel(); selectTarget(key); }}
+                    accessibilityState={{ selected }} disabled={disabled || selected} onPress={() => { selectTarget(key); }}
                     style={[styles.field, { paddingVertical: 9, minHeight: 44, justifyContent: 'center',
                         borderColor: selected ? theme.colors.textLink : theme.colors.divider }]}>
                     <Text style={{ color: selected ? theme.colors.textLink : theme.colors.text, fontWeight: '600' }}>
@@ -183,14 +161,14 @@ export function DotDispatchDefaultsFields({ value, onChange, options, disabled, 
             {catalog?.agents.length === 0 && <Text style={text}>此连接没有可用的授权执行器。</Text>}
             {legacyMulti && <Text style={text}>当前宿主仅支持同一 Dot 共用默认值，请升级宿主后分机器编辑。</Text>}
             {catalog?.fixedAgent && <Text style={text}>此机器只允许使用固定默认值。</Text>}
-            {(!catalog?.agents.length && !loading && value) && <Text style={text}>未核实的{legacy ? '旧设置' : '设置'} · {[value.agent, value.model, value.effort, value.permissionMode].filter(Boolean).join(' / ')}</Text>}
+            {(!catalog?.agents.length && !loading && value) && <Text style={text}>未核实的{legacy ? '旧设置' : '设置'} · {[value.agent, value.permissionMode].filter(Boolean).join(' / ')}</Text>}
             {!loading && <Pressable accessibilityRole="button" disabled={disabled} onPress={retry} style={styles.link}>
                 <Text style={{ color: theme.colors.textLink }}>{failed ? '重试读取派活选项' : '刷新派活选项'}</Text>
             </Pressable>}
         </>}
         {invalidChanges.map(({ machineID, connectionID }) => <Pressable key={machineID} accessibilityRole="button" disabled={disabled}
             accessibilityLabel={`撤销派活修改 ${machineName(machineID)}`}
-            onPress={() => { closeModel(); discardChange(machineID); }} style={styles.link}>
+            onPress={() => { discardChange(machineID); }} style={styles.link}>
             <Text style={{ color: theme.colors.textLink }}>
                 {choices.find(choice => choice.key === connectionID)?.label ?? machineName(machineID)} 的修改尚未通过核对。
                 {connectionID !== connection?.connectionID && choices.some(choice => choice.key === connectionID) ? '请切回该连接，或点此撤销' : '点此撤销'}
@@ -204,35 +182,9 @@ export function DotDispatchDefaultsFields({ value, onChange, options, disabled, 
                     disabled={locked || !agentChoices.length} onSelect={chooseAgent} />
             </View>
             {agent && !agentState.invalid && <>
-                <Text style={text}>{modelSummary}</Text>
-                <Text style={text}>模型{value?.model ? ' · ' + source : ''}</Text>
-                <Pressable style={field} accessibilityRole="button" accessibilityLabel="派活模型" accessibilityValue={{ text: modelState.label }}
-                    accessibilityState={{ expanded: modelOpen, disabled: !changeModel }} disabled={!changeModel}
-                    onPress={() => setModelOpen(true)}>
-                    <ChoiceValue {...modelState} disabled={!changeModel} />
-                </Pressable>
-                {modelOpen && changeModel && <PickerSheet title="选择派活模型" visible avoidKeyboard onClose={closeModel}>
-                    <Text style={[text, { marginHorizontal: 24 }]}>{catalogSource} · {modelSummary}</Text>
-                    <TextInput accessibilityLabel="搜索派活模型" placeholder="搜索模型" placeholderTextColor={theme.colors.textSecondary}
-                        value={search} onChangeText={setSearch} autoCorrect={false} autoCapitalize="none"
-                        style={[styles.search, { borderColor: theme.colors.divider, color: theme.colors.text }]} />
-                    <PickerSheetOption label={modelDefault} selected={value?.model === undefined}
-                        onPress={() => { chooseModel(); closeModel(); }} />
-                    {filtered.map(option => <PickerSheetOption key={option.key} label={option.label} selected={option.key === value?.model}
-                        onPress={() => { chooseModel(option.key); closeModel(); }} />)}
-                    {search.trim() && !filtered.length ? <Text style={[text, styles.empty]}>没有匹配的模型</Text> : null}
-                </PickerSheet>}
-                {nativeModel && <Text style={text}>当前默认模型 · {nativeModel}</Text>}
-                {!modelState.invalid && <>
-                    <Text style={text}>推理强度{value?.effort ? ' · ' + source : ''}</Text>
-                    <View style={field}>
-                        <DotChoicePicker title="派活推理强度" source={catalogSource} value={value?.effort ?? ''} {...effortState}
-                            choices={[{ key: '', label: effortDefault }, ...efforts]} onSelect={id => chooseEffort(id || undefined)}
-                            disabled={locked || (!efforts.length && !value?.effort)} />
-                    </View>
-                </>}
+                <Text style={text}>模型与强度使用「设置 → Agents」中的账号偏好。</Text>
                 <CodexSpeedPicker title="默认派活速度" value={value?.speed} disabled={locked}
-                    supported={dispatchSupportsFast(agent, value?.model)}
+                    supported={dispatchSupportsFast(agent)}
                     onChange={speed => onChange({ ...value, agent: agent.agent, speed })} />
                 <Text style={text}>默认权限{value?.permissionMode ? ' · ' + source : ''}</Text>
                 <View style={field}>
@@ -246,14 +198,11 @@ export function DotDispatchDefaultsFields({ value, onChange, options, disabled, 
                 </View>
                 <Text style={text}>“跟随 Worker”继承此机此执行器当前默认；选择具体权限（含显式 Default）只覆盖本 Dot 在此机该执行器的新任务默认，不改 Worker 或其他 Dot。生效值仍受机主授权限制。</Text>
             </>}
-            {!value && agent && !locked && <Text style={text}>指定模型、推理强度或权限时会同时保存当前执行器。</Text>}
+            {!value && agent && !locked && <Text style={text}>指定权限时会同时保存当前执行器。</Text>}
             {permissionInvalid && <Text accessibilityRole="alert" style={text}>
                 已保存的默认权限「{savedPermissionLabel}」当前不在该执行器的生效授权范围内（可能已不支持或已撤销）。派活会停止并提示修改，不会静默改用其他权限；请重新选择或恢复跟随 Worker。
             </Text>}
-            {(agentState.invalid || modelState.invalid || effortState.invalid || permissionInvalid) && <Text accessibilityRole="alert" style={text}>
-                {!agentState.invalid && !modelState.invalid && !effortState.invalid && !reasoning.known ? '尚未确认此模型支持的推理档位。'
-                    : agentState.invalid && legacy ? '旧设置与此机器不兼容。' : '此组合在当前机器上不可用。'}请重新选择或恢复继承。
-            </Text>}
+            {agentState.invalid && <Text accessibilityRole="alert" style={text}>此执行器不可用，请重新选择。</Text>}
             {value && defaultAgent && !legacyMulti && <Pressable accessibilityRole="button" accessibilityLabel="恢复派活默认值" disabled={disabled} onPress={reset} style={styles.link}>
                 <Text style={{ color: theme.colors.textLink }}>{restoreLabel}</Text>
             </Pressable>}

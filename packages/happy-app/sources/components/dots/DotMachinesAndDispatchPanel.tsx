@@ -53,7 +53,7 @@ export type DotMachinesDispatchEditor = {
     onSavedConfig?: (config: DotDispatchConfig) => void;
     onOpenConnections?: () => void;
     onOpenAutomationSettings?: () => void;
-    onOpenDispatchModelsSettings?: () => void;
+    onOpenDispatchModelsSettings?: (legacy?: { agent: string; model?: string; effort?: string; machineID?: string }) => void;
 };
 
 type DraftState = {
@@ -69,7 +69,10 @@ function initialDraftFromConfig(config: DotDispatchConfig): DraftState {
     const dispatchByMachine: Record<string, DotDispatchValue> = {};
     for (const machine of config.machines) {
         allowedAgentsByMachine[machine.machineID] = machine.allowedAgents ? [...machine.allowedAgents] : null;
-        dispatchByMachine[machine.machineID] = machine.defaultDispatch ? { ...machine.defaultDispatch } : null;
+        if (machine.defaultDispatch) {
+            const { model, effort, ...routing } = machine.defaultDispatch;
+            dispatchByMachine[machine.machineID] = routing;
+        } else dispatchByMachine[machine.machineID] = null;
     }
     return {
         allowedMachines: config.allowedMachines ? [...config.allowedMachines] : null,
@@ -104,10 +107,6 @@ function sameShortcuts(a: readonly DotShortcutInput[], b: readonly DotShortcutIn
         && row.directory === b[i]?.directory
         && (row.alias ?? '') === (b[i]?.alias ?? '')
     ));
-}
-
-function effortLabel(value: string) {
-    return value === 'xhigh' ? 'XHigh' : value.charAt(0).toUpperCase() + value.slice(1);
 }
 
 /** Effective permission modes for one machine/executor, narrowed by the Dot's existing scope. */
@@ -224,8 +223,7 @@ export function DotMachinesAndDispatchPanel({
     const [probingMachine, setProbingMachine] = React.useState<string | null>(null);
     const [expandedMachines, setExpandedMachines] = React.useState<Record<string, boolean>>({});
     const [shortcutInputs, setShortcutInputs] = React.useState<Record<string, { directory: string; alias: string; error?: string }>>({});
-    const [modelPickerMachine, setModelPickerMachine] = React.useState<string | null>(null);
-    const [modelSearch, setModelSearch] = React.useState('');
+
     const [accessBusyMachine, setAccessBusyMachine] = React.useState<string | null>(null);
     const [accessNotice, setAccessNotice] = React.useState<string | null>(null);
     const [saveRequestId, setSaveRequestId] = React.useState<string | null>(null);
@@ -278,7 +276,7 @@ export function DotMachinesAndDispatchPanel({
                 onUnsupported?.();
                 return;
             }
-            setLoadError(dotProjectError(message) ?? `暂时无法读取执行机器与模型配置（${message}）。`);
+            setLoadError(dotProjectError(message) ?? `暂时无法读取执行机器与权限配置（${message}）。`);
         } finally {
             if (mountedRef.current && epoch === epochRef.current) {
                 setLoading(false);
@@ -298,7 +296,7 @@ export function DotMachinesAndDispatchPanel({
             setSaveRequestId(null);
             setSaveError(null);
             if (onApplied) { onApplied(); return; }
-            setSaveNotice('已保存本 Dot 的执行机器与模型设置。');
+            setSaveNotice('已保存本 Dot 的执行机器与权限设置。');
             void load();
         } else if (saveResult.status === 'rejected') {
             setSaveRequestId(null);
@@ -524,31 +522,14 @@ export function DotMachinesAndDispatchPanel({
         return config.machines.filter(m => draft.allowedMachines === null || draft.allowedMachines.includes(m.machineID));
     }, [config, draft]);
 
-    const activeModelMachine = modelPickerMachine ? config?.machines.find(m => m.machineID === modelPickerMachine) : undefined;
-    const activeModelDraft = activeModelMachine && draft ? draft.dispatchByMachine[activeModelMachine.machineID] : null;
-    const activeModelCatalog = activeModelMachine?.rawCatalog;
-    const activeAllowedForModal = activeModelMachine && draft ? draft.allowedAgentsByMachine[activeModelMachine.machineID] : null;
-    const activeAgentsForModal = (activeModelCatalog?.agents ?? []).filter(a => !activeAllowedForModal || activeAllowedForModal.includes(a.agent));
-    const activeSelectedAgent = activeAgentsForModal.find(a => a.agent === (activeModelDraft?.agent ?? activeModelCatalog?.defaultAgent)) ?? activeAgentsForModal[0];
-    const resolvedActiveModel = activeSelectedAgent && activeModelDraft?.model
-        ? resolveDispatchCatalogModel(activeSelectedAgent, activeModelDraft.model)
-        : undefined;
-    const activeSelectedModelKey = resolvedActiveModel?.status === 'matched' ? resolvedActiveModel.model : activeModelDraft?.model;
-    const searchQuery = modelSearch.trim().toLowerCase();
-    const filteredModels = (activeSelectedAgent?.models ?? []).filter(m => {
-        if (!searchQuery) return true;
-        const label = dispatchModelLabel(activeSelectedAgent, m).toLowerCase();
-        return m.toLowerCase().includes(searchQuery) || label.includes(searchQuery);
-    });
-
     return (
         <View testID="dot-machines-dispatch-panel" style={{ gap: 12, paddingTop: 16, borderTopWidth: 1, borderTopColor: colors.divider }}>
             <View style={styles.rowBetween}>
-                <Text accessibilityRole="header" style={heading}>执行机器与模型</Text>
+                <Text accessibilityRole="header" style={heading}>执行机器与权限</Text>
                 <Pressable
                     testID="dot-machines-refresh"
                     accessibilityRole="button"
-                    accessibilityLabel="刷新执行机器与模型"
+                    accessibilityLabel="刷新执行机器与权限"
                     disabled={loading || Boolean(probingMachine)}
                     onPress={() => void load()}
                     style={styles.linkBtn}
@@ -640,7 +621,7 @@ export function DotMachinesAndDispatchPanel({
                         const usableAgents = rawAgents.filter(a => (allowedAgents === null || allowedAgents.includes(a.agent))
                             && agentHasEffectiveAccess(machine, a.agent));
                         const selectedAgentEntry = usableAgents.find(a => a.agent === (machineDefault?.agent ?? machine.rawCatalog?.defaultAgent)) ?? usableAgents[0];
-                        const reasoning = dispatchModelEfforts(machine.catalog ?? machine.rawCatalog, selectedAgentEntry, machineDefault?.model);
+                        const reasoning = dispatchModelEfforts(machine.catalog ?? machine.rawCatalog, selectedAgentEntry);
                         const permissionInfo = selectedAgentEntry ? effectiveAgentPermissions(machine, selectedAgentEntry.agent) : { modes: [], known: false };
                         const permissionKeys = [...new Set([
                             ...permissionInfo.modes,
@@ -655,10 +636,8 @@ export function DotMachinesAndDispatchPanel({
                         const fixed = machine.rawCatalog?.fixedAgent;
                         const summary = [
                             displayedAgent && executorLabel(displayedAgent),
-                            machineDefault?.model ? dispatchModelLabel(matchesAgent ? selectedAgentEntry : undefined, machineDefault.model)
-                                : fixed ? defaultModel : t('workspaces.useModel'),
-                            machineDefault?.effort ? '强度 ' + effortLabel(machineDefault.effort)
-                                : fixed ? defaultEffort : machineDefault?.model ? '强度自动选择' : undefined,
+                            fixed ? defaultModel : '跟随 Agents',
+                            fixed ? defaultEffort : undefined,
                         ].filter(Boolean).join(' · ') || t('workspaces.unavailableDefault');
                         const savedPermission = machineDefault?.permissionMode;
                         const savedPermissionLabel = savedPermission && selectedAgentEntry
@@ -842,7 +821,7 @@ export function DotMachinesAndDispatchPanel({
                                                             () => void load(machine.machineID),
                                                             { disabled: busy || probingMachine === machine.machineID },
                                                         )}
-                                                        {editor.onOpenDispatchModelsSettings && chipButton('账号模型可见性', editor.onOpenDispatchModelsSettings)}
+                                                        {editor.onOpenDispatchModelsSettings && chipButton('Agents 模型偏好', () => editor.onOpenDispatchModelsSettings?.())}
                                                     </View>
                                                 </View>
                                             )}
@@ -895,67 +874,8 @@ export function DotMachinesAndDispatchPanel({
 
                                                     {selectedAgentEntry && (
                                                         <>
-                                                            <Text style={muted}>{t('workspaces.defaultModel')}{machineDefault?.model ? ' · ' + t('workspaces.dispatchPicked') : ''}</Text>
-                                                            <Pressable
-                                                                testID={`dot-machine-model-btn-${machine.machineID}`}
-                                                                accessibilityRole="button"
-                                                                accessibilityLabel={`${displayName} ${t('workspaces.defaultModel')}`}
-                                                                disabled={busy || !enabled || selectedAgentEntry.models.length === 0}
-                                                                onPress={() => {
-                                                                    setModelSearch('');
-                                                                    setModelPickerMachine(machine.machineID);
-                                                                }}
-                                                                style={[styles.field, styles.pickerRow, { borderColor: colors.divider, opacity: busy || !enabled ? 0.5 : 1 }]}
-                                                            >
-                                                                <Text style={[body, { flex: 1 }]}>
-                                                                    {machineDefault?.model
-                                                                        ? dispatchModelLabel(selectedAgentEntry, machineDefault.model)
-                                                                        : t('workspaces.useModel')}
-                                                                </Text>
-                                                                <Text style={muted}>选择 ▾</Text>
-                                                            </Pressable>
-                                                            {!machineDefault?.model && defaultModel ? (
-                                                                <Text style={muted}>{t('workspaces.dispatchFallback')}{defaultModel}</Text>
-                                                            ) : null}
-                                                            {machineDefault?.model && resolveDispatchCatalogModel(selectedAgentEntry, machineDefault.model).status !== 'matched' && (
-                                                                <Text accessibilityRole="alert" style={{ color: colors.textDestructive, fontSize: 12, lineHeight: 18 }}>
-                                                                    已保存的默认模型「{machineDefault.model}」当前不在该机可用目录中（或无法唯一映射），派活会停止并提示修改；请重新选择可用模型或恢复机器默认设置。
-                                                                </Text>
-                                                            )}
-
-                                                            <Text style={muted}>{t('workspaces.defaultEffort')}{machineDefault?.effort ? ' · ' + t('workspaces.dispatchPicked') : ''}</Text>
-                                                            <View style={[styles.field, { borderColor: colors.divider }]}>
-                                                                <DotChoicePicker
-                                                                    title={t('workspaces.defaultEffort')}
-                                                                    source={displayName}
-                                                                    value={machineDefault?.effort ?? ''}
-                                                                    label={machineDefault?.effort ? effortLabel(machineDefault.effort) : t('workspaces.useEffort')}
-                                                                    choices={[
-                                                                        { key: '', label: t('workspaces.useEffort') },
-                                                                        ...reasoning.values.map(val => ({ key: val, label: effortLabel(val) })),
-                                                                    ]}
-                                                                    disabled={busy || !enabled || (!reasoning.values.length && !machineDefault?.effort)}
-                                                                    onSelect={effortKey => {
-                                                                        if (!effortKey && !machineDefault?.model && !machineDefault?.agent && !machineDefault?.permissionMode) {
-                                                                            updateMachineDispatch(machine.machineID, null);
-                                                                        } else {
-                                                                            updateMachineDispatch(machine.machineID, {
-                                                                                agent: machineDefault?.agent ?? selectedAgentEntry.agent,
-                                                                                ...(machineDefault?.model ? { model: machineDefault.model } : {}),
-                                                                                ...(effortKey ? { effort: effortKey } : {}),
-                                                                                ...(machineDefault?.speed ? { speed: machineDefault.speed } : {}),
-                                                                                ...(machineDefault?.permissionMode ? { permissionMode: machineDefault.permissionMode } : {}),
-                                                                            });
-                                                                        }
-                                                                    }}
-                                                                />
-                                                            </View>
-                                                            {!machineDefault?.effort && defaultEffort ? (
-                                                                <Text style={muted}>{t('workspaces.dispatchFallback')}{effortLabel(defaultEffort)}</Text>
-                                                            ) : null}
-
                                                             <CodexSpeedPicker title="默认派活速度" disabled={busy || !enabled}
-                                                                supported={dispatchSupportsFast(selectedAgentEntry, machineDefault?.model)}
+                                                                supported={dispatchSupportsFast(selectedAgentEntry)}
                                                                 value={machineDefault?.speed}
                                                                 onChange={speed => updateMachineDispatch(machine.machineID, {
                                                                     ...machineDefault, agent: selectedAgentEntry.agent, speed,
@@ -983,8 +903,6 @@ export function DotMachinesAndDispatchPanel({
                                                                         } else {
                                                                             updateMachineDispatch(machine.machineID, {
                                                                                 agent: machineDefault?.agent ?? selectedAgentEntry.agent,
-                                                                                ...(machineDefault?.model ? { model: machineDefault.model } : {}),
-                                                                                ...(machineDefault?.effort ? { effort: machineDefault.effort } : {}),
                                                                                 ...(machineDefault?.speed ? { speed: machineDefault.speed } : {}),
                                                                                 permissionMode: permissionKey,
                                                                             });
@@ -1110,13 +1028,13 @@ export function DotMachinesAndDispatchPanel({
                     {accessNotice && <Text accessibilityLiveRegion="polite" style={muted}>{accessNotice}</Text>}
                     {saveNotice && !isDirty && <Text accessibilityLiveRegion="polite" style={{ color: colors.textLink, fontSize: 13 }}>{saveNotice}</Text>}
                     {saveError && <Text accessibilityRole="alert" style={{ color: colors.textDestructive, fontSize: 13, lineHeight: 20 }}>{saveError}</Text>}
-                    {saveRequestId && <Text accessibilityLiveRegion="polite" style={muted}>正在保存本 Dot 的执行机器与模型设置…</Text>}
+                    {saveRequestId && <Text accessibilityLiveRegion="polite" style={muted}>正在保存本 Dot 的执行机器与权限设置…</Text>}
 
                     {(isDirty || saveRequestId) && (
                         <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, paddingTop: 4 }}>
                             {saveRequestId
                                 ? chipButton('核对保存结果', () => void editor.checkReceipt(saveRequestId))
-                                : chipButton('保存执行机器与模型设置', () => void handleSave(), { primary: true, disabled: busy, testID: 'dot-machines-save' })}
+                                : chipButton('保存执行机器与权限设置', () => void handleSave(), { primary: true, disabled: busy, testID: 'dot-machines-save' })}
                             {!saveRequestId && chipButton('放弃未保存修改', () => {
                                 if (baseline) setDraft(baseline);
                                 setSaveError(null);
@@ -1126,67 +1044,6 @@ export function DotMachinesAndDispatchPanel({
                 </>
             )}
 
-            {activeModelMachine && activeSelectedAgent && (
-                <PickerSheet
-                    title={t('workspaces.defaultModel')}
-                    visible
-                    avoidKeyboard
-                    onClose={() => setModelPickerMachine(null)}
-                >
-                    <TextInput
-                        accessibilityLabel="搜索默认模型"
-                        placeholder="搜索模型"
-                        placeholderTextColor={secondary}
-                        value={modelSearch}
-                        onChangeText={setModelSearch}
-                        autoCapitalize="none"
-                        autoCorrect={false}
-                        style={[styles.searchInput, { borderColor: colors.divider, color: colors.text }]}
-                    />
-                    <PickerSheetOption
-                        label={t('workspaces.useModel')}
-                        selected={activeModelDraft?.model === undefined}
-                        onPress={() => {
-                            if (activeModelDraft?.agent || activeModelDraft?.effort || activeModelDraft?.permissionMode) {
-                                updateMachineDispatch(activeModelMachine.machineID, {
-                                    agent: activeModelDraft?.agent ?? activeSelectedAgent.agent,
-                                    ...(activeModelDraft?.speed ? { speed: activeModelDraft.speed } : {}),
-                                    ...(activeModelDraft?.effort ? { effort: activeModelDraft.effort } : {}),
-                                    ...(activeModelDraft?.permissionMode ? { permissionMode: activeModelDraft.permissionMode } : {}),
-                                });
-                            } else {
-                                updateMachineDispatch(activeModelMachine.machineID, null);
-                            }
-                            setModelPickerMachine(null);
-                        }}
-                    />
-                    {filteredModels.map(modelId => {
-                        const label = dispatchModelLabel(activeSelectedAgent, modelId);
-                        return (
-                            <PickerSheetOption
-                                wrapLabel
-                                key={modelId}
-                                label={label}
-                                description={label !== modelId ? modelId : undefined}
-                                selected={activeSelectedModelKey === modelId}
-                                onPress={() => {
-                                    updateMachineDispatch(activeModelMachine.machineID, {
-                                        agent: activeModelDraft?.agent ?? activeSelectedAgent.agent,
-                                        model: modelId,
-                                        ...(activeModelDraft?.speed ? { speed: activeModelDraft.speed } : {}),
-                                        ...(activeModelDraft?.effort ? { effort: activeModelDraft.effort } : {}),
-                                        ...(activeModelDraft?.permissionMode ? { permissionMode: activeModelDraft.permissionMode } : {}),
-                                    });
-                                    setModelPickerMachine(null);
-                                }}
-                            />
-                        );
-                    })}
-                    {modelSearch.trim() && !filteredModels.length ? (
-                        <Text style={[muted, { paddingHorizontal: 24, paddingVertical: 12 }]}>没有匹配的模型</Text>
-                    ) : null}
-                </PickerSheet>
-            )}
         </View>
     );
 }

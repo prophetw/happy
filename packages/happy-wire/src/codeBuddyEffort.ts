@@ -8,8 +8,3 @@ export function codeBuddyModelEfforts(catalog: ModelEfforts | undefined, model: 
     const selected = model === 'default' ? catalog?.currentModel : model;
     return catalog?.models?.find(entry => entry.model === selected)?.effortOptions;
 }
-
-export function defaultCodeBuddyEffort(efforts: readonly string[] | undefined): string | undefined {
-    if (efforts?.includes('max')) return 'max';
-    return efforts?.length === 1 && efforts[0] === 'high' ? 'high' : undefined;
-}

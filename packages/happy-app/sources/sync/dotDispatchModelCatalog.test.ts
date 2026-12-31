@@ -319,7 +319,7 @@ describe('Dot dispatch settings catalog', () => {
             const readBack = await readDotDispatchModels('https://relay.example', 'tok', undefined, miniTarget.machineID);
             expect(readBack.inherited).toBe(false);
             expect(readBack.version).toBe(3);
-            const [afterAgy] = collectDotDispatchCatalog(parsed, agyMeta(), readBack.policy);
+            const [afterAgy] = collectDotDispatchCatalog(parsed, agyMeta(), readBack.machinePolicy);
             expect(afterAgy.models.find(m => m.model === 'gemini-helium-high')?.hidden).toBe(false);
             expect(afterAgy.models.find(m => m.model === 'gemini-helium-xhigh')?.hidden).toBe(false);
             expect(afterAgy.models.find(m => m.model === 'gemini-helium-low')?.hidden).toBe(true);
@@ -367,12 +367,12 @@ describe('Dot dispatch settings catalog', () => {
             const parsedSingle = readDispatchCatalog(miniTarget, agyCatalogPayload(true));
             const [singleAgy] = collectDotDispatchCatalog(parsedSingle, agyMeta(), aliasPolicy);
             expect(singleAgy.models.find(m => m.model === 'default')?.hiddenByAlias).toBe(true);
-            expect(singleAgy.systemModel?.model).toBe('gemini-helium-high');
+            expect(singleAgy.systemModel).toBeUndefined();
 
-            // Hiding via canonical ID clears a legacy defaultModel pointing to the same model.
+            // Hiding via canonical ID preserves a legacy defaultModel pointing to the same model.
             const withLegacyDefault = withDispatchModelDefaults(emptyDispatchPolicy(), 'agy', 'Gemini Helium (High)', 'high', singleAgy.modelIdentities);
             expect(withLegacyDefault.agents[0].defaultModel).toBe('gemini-helium-high');
-            expect(withDispatchModelVisible(withLegacyDefault, 'agy', 'gemini-helium-high', false, singleAgy.modelIdentities).agents[0].defaultModel).toBeUndefined();
+            expect(withDispatchModelVisible(withLegacyDefault, 'agy', 'gemini-helium-high', false, singleAgy.modelIdentities).agents[0].defaultModel).toBe('gemini-helium-high');
         });
     });
 });

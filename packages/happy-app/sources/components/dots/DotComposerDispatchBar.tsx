@@ -97,8 +97,8 @@ export function DotComposerDispatchBar({
     const matchingDefaults = defaults?.agent === agent ? defaults : undefined;
     const catalog = selectedMachine?.catalog ?? selectedMachine?.rawCatalog;
     const agentEntry = catalog?.agents.find(row => row.agent === (agent ?? catalog.defaultAgent));
-    const model = dispatchModelLabel(agentEntry, activeOverride?.model ?? matchingDefaults?.model);
-    const effort = activeOverride?.effort ?? matchingDefaults?.effort;
+    const model = dispatchModelLabel(agentEntry, activeOverride?.model ?? agentEntry?.defaultModel);
+    const effort = activeOverride?.effort ?? agentEntry?.defaultEffort;
     const speed = activeOverride?.speed ?? matchingDefaults?.speed;
     const permission = oncePermission ?? matchingDefaults?.permissionMode;
     const permissionText = permission && dotPermissionModeLabel(agent ?? agentEntry?.agent, permission);
@@ -132,7 +132,7 @@ export function DotComposerDispatchBar({
     const draftModels = draftAgentEntry?.models ?? [];
     const saved = draftMachine?.defaultDispatch;
     const inherited = saved?.agent === draftAgentEntry?.agent ? saved : undefined;
-    const draftModel = draft.model ?? inherited?.model;
+    const draftModel = draft.model;
     const canFast = dispatchSupportsFast(draftAgentEntry, draftModel);
     const draftReasoning = dispatchModelEfforts(draftCatalog, draftAgentEntry, draftModel);
     const rawDraftPermissionModes = draftAgentEntry?.permissionModes
@@ -149,13 +149,13 @@ export function DotComposerDispatchBar({
     const draftShortcuts = draftMachine ? draftMachine.shortcuts : [];
 
     const blocker = draftMachine && !draftCatalog ? '能力目录待刷新，请检查机器连接。'
-        : draftMachine && !draftAgents.length ? '此 Dot 没有可用执行器，请在「执行机器与模型」检查授权。'
+        : draftMachine && !draftAgents.length ? '此 Dot 没有可用执行器，请在「执行机器与权限」检查授权。'
         : draft.agent && !draftAgents.some(row => row.agent === draft.agent) ? '执行器不可用，请检查安装与 Dot 授权。'
-        : draft.model && !draftModels.includes(draft.model) ? '模型不可用，请在「Dot 派发模型」核对。'
+        : draft.model && !draftModels.includes(draft.model) ? '模型不可用，请在「设置 → Agents」核对。'
         : (draft.speed ?? inherited?.speed) === 'fast' && !canFast ? '当前模型或执行端未确认支持 Fast，请选择标准速度。'
-        : draft.effort && !draftReasoning.values.includes(draft.effort) ? '所选模型不支持该推理强度。'
-        : draftPermission && !allowedDraftPermissions.has(draftPermission) ? '权限模式未授权，请在「执行机器与模型」核对或恢复继承。'
-        : !draftPermission && savedDefaultPermissionInvalid ? '已保存的默认权限当前不可用或已撤销，请在「执行机器与模型」更新，或本轮显式选择可用权限（不会静默改用其他权限）。' : null;
+        : draft.effort && !draftReasoning.values.includes(draft.effort) ? '所选模型不支持该推理强度，请在「设置 → Agents」核对。'
+        : draftPermission && !allowedDraftPermissions.has(draftPermission) ? '权限模式未授权，请在「执行机器与权限」核对或恢复继承。'
+        : !draftPermission && savedDefaultPermissionInvalid ? '已保存的默认权限当前不可用或已撤销，请在「执行机器与权限」更新，或本轮显式选择可用权限（不会静默改用其他权限）。' : null;
 
     const applyDraft = () => {
         const dir = customDir.trim();
@@ -303,7 +303,7 @@ export function DotComposerDispatchBar({
                                 </View>
                                 {machines.some(m => unavailableMachineReason(m)) && (
                                     <Text style={{ color: secondary, fontSize: 12, lineHeight: 18 }}>
-                                        离线、受阻或已停用的机器不可单次点选（不会偷偷换机）；如需调整请前往「本 Dot → 执行机器与模型」。
+                                        离线、受阻或已停用的机器不可单次点选（不会偷偷换机）；如需调整请前往「本 Dot → 执行机器与权限」。
                                     </Text>
                                 )}
                             </View>
@@ -366,7 +366,7 @@ export function DotComposerDispatchBar({
                                             selected: !draft.model,
                                             testID: 'dot-override-model-default',
                                         })}
-                                        {draftModels.slice(0, 12).map(modelId => {
+                                        {draftModels.map(modelId => {
                                             const resolvedDraft = draft.model ? resolveDispatchCatalogModel(draftAgentEntry, draft.model) : undefined;
                                             const selectedKey = resolvedDraft?.status === 'matched' ? resolvedDraft.model : draft.model;
                                             return chip(dispatchModelLabel(draftAgentEntry, modelId), () => setDraft(prev => ({

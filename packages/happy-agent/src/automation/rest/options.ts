@@ -1,4 +1,4 @@
-import { agyDispatchVariant, alnumModelKey, codeBuddyModelEfforts, defaultCodeBuddyEffort, dotDispatchModelsAgent, ambientDispatchPermissionMode, dispatchDefaultPermissionMode, expandDispatchPolicyModelSet, hiddenDotDispatchEfforts, hiddenDotDispatchModels,
+import { agyDispatchVariant, alnumModelKey, codeBuddyModelEfforts, dotDispatchModelsAgent, ambientDispatchPermissionMode, dispatchDefaultPermissionMode, expandDispatchPolicyModelSet, hiddenDotDispatchModels,
     hiddenDotDispatchPermissionModes, resolveDispatchPolicyModelKey,
     type DotDispatchModelsPolicy } from '@slopus/happy-wire';
 /**
@@ -321,27 +321,6 @@ function dispatchableModels(policy: DotDispatchModelsPolicy | undefined, entry: 
     return exposableDispatchModels(policy, entry, currentModel).length > 0;
 }
 
-/** Hidden efforts for a model, matching unique aliases/slugs and treating `default` as an alias of its native current model. */
-function hiddenEffortsForModel(policy: DotDispatchModelsPolicy | undefined, entry: OptionCatalogEntry, model: string): ReadonlySet<string> {
-    const out = new Set<string>(hiddenDotDispatchEfforts(policy, entry.agent, model));
-    const row = dotDispatchModelsAgent(policy, entry.agent);
-    const native = model === 'default' ? entry.currentModel ?? entry.codebuddy?.currentModel : undefined;
-    if (row) {
-        for (const [rawKey, levels] of Object.entries(row.hiddenEfforts)) {
-            if (rawKey === model) continue;
-            if (native && native !== model && rawKey === native) {
-                for (const level of levels) out.add(level);
-                continue;
-            }
-            const resolved = canonicalizeCatalogModel(entry, rawKey);
-            if (resolved.status === 'matched' && (resolved.model === model || (native && native !== model && resolved.model === native))) {
-                for (const level of levels) out.add(level);
-            }
-        }
-    }
-    return out;
-}
-
 /** Permission modes the owner exposes for one executor. */
 export function exposableDispatchPermissionModes(policy: DotDispatchModelsPolicy | undefined, entry: OptionCatalogEntry,
     allowed?: ReadonlySet<string>): string[] {
@@ -351,40 +330,25 @@ export function exposableDispatchPermissionModes(policy: DotDispatchModelsPolicy
 
 /** Per-model effort exposure. CodeBuddy keeps returning undefined for an unprobed model. */
 export function exposedDispatchEfforts(policy: DotDispatchModelsPolicy | undefined, entry: OptionCatalogEntry, model: string): string[] | undefined {
-    const hidden = hiddenEffortsForModel(policy, entry, model);
-    if (entry.agent === 'codebuddy') return codeBuddyModelEfforts(entry.codebuddy, model)?.filter(effort => !hidden.has(effort));
+    if (entry.agent === 'codebuddy') return codeBuddyModelEfforts(entry.codebuddy, model);
     const actual = model === 'default' ? entry.currentModel ?? model : model;
-    const levels = entry.modelEfforts?.[model] ?? entry.modelEfforts?.[actual] ?? entry.efforts;
-    return levels.filter(effort => !hidden.has(effort));
+    return entry.modelEfforts ? entry.modelEfforts[model] ?? entry.modelEfforts[actual] : entry.efforts;
 }
 
-/** Ambient effort for a model: the same value as before unless the policy hides it. */
 function ambientDispatchEffort(policy: DotDispatchModelsPolicy | undefined, entry: OptionCatalogEntry, model: string, defaultModel?: string): string {
-    const row = dotDispatchModelsAgent(policy, entry.agent);
-    const native = entry.currentModel ?? entry.codebuddy?.currentModel;
-    const canonicalRowModel = row?.defaultModel
-        ? (() => {
-            const resolved = canonicalizeCatalogModel(entry, row.defaultModel);
-            return resolved.status === 'matched' ? resolved.model : row.defaultModel;
-        })()
-        : undefined;
-    const sameModel = (a: string, b: string) => a === b || a === 'default' && b === native || b === 'default' && a === native;
-    const visible = exposedDispatchEfforts(policy, entry, model);
-    if (defaultModel && row?.defaultEffort && sameModel(model, defaultModel) && (!canonicalRowModel || sameModel(canonicalRowModel, defaultModel))
-        && visible?.includes(row.defaultEffort)) return row.defaultEffort;
-    if (entry.agent === 'codebuddy') return defaultCodeBuddyEffort(visible) ?? '';
-    if (!hiddenEffortsForModel(policy, entry, model).has(entry.defaultEffort)) {
-        // Never pass the executor's default effort to a model that explicitly excludes it.
-        return entry.modelEfforts && !visible?.includes(entry.defaultEffort) ? '' : entry.defaultEffort;
-    }
-    return visible?.at(-1) ?? '';
+    const pick = dotDispatchModelsAgent(policy, entry.agent)?.defaultEffort;
+    if (defaultModel && pick && exposedDispatchEfforts(policy, entry, model)?.includes(pick)) return pick;
+    if (!entry.models.length) return entry.defaultEffort;
+    return entry.defaultEffort && exposedDispatchEfforts(policy, entry, model)?.includes(entry.defaultEffort) ? entry.defaultEffort : '';
 }
 
 function ambientDispatchModel(policy: DotDispatchModelsPolicy | undefined, entry: OptionCatalogEntry,
     currentModel: string | undefined = entry.currentModel ?? entry.codebuddy?.currentModel, allowed?: (model: string) => boolean): string | undefined {
-    if (!policy?.agents.length) return entry.defaultModel;
     const hidden = expandModelSet(entry, hiddenDotDispatchModels(policy, entry.agent));
-    if (!entry.models.length) return hidden.has(entry.defaultModel) ? undefined : entry.defaultModel;
+    if (!entry.models.length) {
+        if (entry.defaultModel === 'default' && (entry.agent === 'codex' || entry.agent === 'agy') && !currentModel) return undefined;
+        return hidden.has(entry.defaultModel) ? undefined : entry.defaultModel;
+    }
     const models = exposableDispatchModels(policy, entry, currentModel);
     const rawPreferred = dotDispatchModelsAgent(policy, entry.agent)?.defaultModel;
     const preferred = rawPreferred
@@ -395,11 +359,7 @@ function ambientDispatchModel(policy: DotDispatchModelsPolicy | undefined, entry
         : undefined;
     if (preferred && models.includes(preferred) && (!allowed || allowed(preferred))) return preferred;
     if (models.includes(entry.defaultModel)) return entry.defaultModel;
-    // Only the policy may replace the catalog's ambient model. A default that
-    // was already absent from the catalog list for another reason stays as-is.
-    const removedByPolicy = hidden.has(entry.defaultModel)
-        || (entry.defaultModel === 'default' && !!currentModel && hidden.has(currentModel));
-    return removedByPolicy ? models.find(model => !allowed || allowed(model)) : entry.defaultModel;
+    return undefined;
 }
 
 function dispatchDefaultAgent(policy: DotDispatchModelsPolicy | undefined, fallback: string, catalog: OptionCatalogEntry[]): string {
@@ -420,10 +380,7 @@ function filterCodeBuddyDetails(details: CodeBuddyOptionsDetails, policy: DotDis
         ...(details.currentPermissionMode && !hiddenPermissionModes.has(details.currentPermissionMode)
             ? { currentPermissionMode: details.currentPermissionMode } : {}),
         ...(details.permissionModes ? { permissionModes: details.permissionModes.filter(mode => !hiddenPermissionModes.has(mode)) } : {}),
-        models: details.models.filter(profile => visibleModels.has(profile.model)).map(profile => {
-            const hidden = hiddenDotDispatchEfforts(policy, agent, profile.model);
-            return { ...profile, ...(profile.effortOptions ? { effortOptions: profile.effortOptions.filter(effort => !hidden.has(effort)) } : {}) };
-        }),
+        models: details.models.filter(profile => visibleModels.has(profile.model)),
     };
 }
 
@@ -457,7 +414,8 @@ export function filterCatalogForDispatchPolicy(view: DispatchCatalogView, policy
         if (permissionMode === undefined || (entry.agent === 'agy' && !permissionModes.length)) return [];
         const models = exposableDispatchModels(policy, capabilities, currentModel);
         const efforts = entry.efforts.filter(effort => models.some(model => exposedDispatchEfforts(policy, capabilities, model)?.includes(effort)));
-        const model = ambientDispatchModel(policy, capabilities, currentModel)!;
+        // Keep explicit choices available when automatic selection is impossible.
+        const model = ambientDispatchModel(policy, capabilities, currentModel) ?? 'default';
         const codebuddy = entry.codebuddy ? filterCodeBuddyDetails(entry.codebuddy, policy, entry.agent,
             new Set([...models, ...(entry.codebuddy.currentModel && !hiddenDotDispatchModels(policy, entry.agent).has(entry.codebuddy.currentModel)
                 ? [entry.codebuddy.currentModel] : [])])) : undefined;
@@ -486,9 +444,7 @@ export function filterCatalogForDispatchPolicy(view: DispatchCatalogView, policy
  * Resolve requested options against the worker allowlist and the grant's own
  * approved subset. The allowlists constrain *overrides*; the ambient defaults
  * (what the owner's automation already launches with no options) stay valid,
- * except that the owner's account policy may hide them: a hidden default model
- * is replaced by a visible one and a hidden default effort by a visible level,
- * so an omitted option never resolves back to a hidden choice.
+ * except that an unavailable or hidden default must fail closed.
  */
 export function resolveTaskOptions(requested: TaskOptions, workerPolicy: LaunchOptionsPolicy | undefined,
     grantOptions: ConnectionOptions | undefined, defaultAgent: string, catalog: OptionCatalogEntry[],
@@ -553,13 +509,8 @@ export function resolveTaskOptions(requested: TaskOptions, workerPolicy: LaunchO
         permissionMode: requested.permissionMode ?? defaultPermission,
         effort: requested.effort ?? ambientDispatchEffort(dispatchPolicy, c, model, defaultModel) };
     if (!requested.effort && saved?.defaultEffort) {
-        // A higher-priority model may displace an incompatible level, but a
-        // stale saved pair must not silently resolve to an unrelated default.
-        if (exposedDispatchEfforts(dispatchPolicy, c, model)?.includes(saved.defaultEffort)) {
-            resolved.effort = saved.defaultEffort;
-        } else if (!requestedModel || requestedModel === defaultModel) {
-            throw new OptionsDenied('EFFORT_UNSUPPORTED');
-        }
+        if (!exposedDispatchEfforts(dispatchPolicy, c, model)?.includes(saved.defaultEffort)) throw new OptionsDenied('EFFORT_UNSUPPORTED');
+        resolved.effort = saved.defaultEffort;
     }
     // A stream-only AGY has no implicit approval mode. Only a permitted explicit
     // choice or an owner-selected default can use its advertised mode.
@@ -600,8 +551,7 @@ export function resolveTaskOptions(requested: TaskOptions, workerPolicy: LaunchO
             throw new OptionsDenied('EFFORT_UNSUPPORTED');
     } else if (agent === 'codebuddy') {
         if (requested.effort !== undefined && !efforts?.includes(requested.effort)) throw new OptionsDenied('EFFORT_UNSUPPORTED');
-    } else if (requested.effort !== undefined && (((c.modelEfforts || c.efforts.length) && !(efforts ?? []).includes(resolved.effort))
-        || hiddenEffortsForModel(dispatchPolicy, c, resolved.model).has(resolved.effort))) {
+    } else if (requested.effort !== undefined && !efforts?.includes(resolved.effort)) {
         throw new OptionsDenied('EFFORT_UNSUPPORTED');
     }
     return resolved;
@@ -636,7 +586,7 @@ export function dispatchOptionCatalog(catalog: OptionCatalog, worker: LaunchOpti
             // CodeBuddy already publishes native per-model choices.
             const native = entry.agent === 'codebuddy';
             const levels = native ? codeBuddyModelEfforts(view.codebuddy, model) : entry.efforts;
-            const fallback = native ? defaultCodeBuddyEffort(levels) ?? '' : entry.defaultEffort;
+            const fallback = native ? '' : entry.defaultEffort;
             const supportsFast = entry.agent === 'codex' && source.fastModels?.includes(actual);
             if (!supportsFast && !hasLabel && selectable && defaultEffort === fallback && efforts?.length === levels?.length
                 && (!efforts || efforts.every((level, i) => level === levels?.[i]))) return [];

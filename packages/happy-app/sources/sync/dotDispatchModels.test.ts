@@ -82,14 +82,14 @@ describe('save Dot dispatch models policy', () => {
         const read = (id: string) => readDotDispatchModels('https://relay.example', 'token', undefined, id);
         expect(await read('mini')).toMatchObject({ inherited: true, version: -1, policy });
         expect(await save('mini', -1, emptyDotDispatchModelsPolicy)).toMatchObject({
-            saved: true, current: { machineId: 'mini', inherited: false, version: 0, policy: emptyDotDispatchModelsPolicy },
+            saved: true, current: { machineId: 'mini', inherited: false, version: 0, machinePolicy: emptyDotDispatchModelsPolicy },
         });
         const buddy = { version: 1 as const, agents: [{ agent: 'codebuddy', hiddenModels: [], hiddenEfforts: {}, defaultEffort: 'max' }] };
-        expect(await save('other', -1, buddy)).toMatchObject({ saved: true, current: { policy: buddy } });
+        expect(await save('other', -1, buddy)).toMatchObject({ saved: true, current: { machinePolicy: buddy } });
         expect(await save('mini', -1, policy)).toMatchObject({ saved: false, current: { machineId: 'mini', version: 0 } });
         expect(await save('mini', 0, null)).toMatchObject({ saved: true, current: { inherited: true, version: 1, policy } });
         expect(decode(records.get(dotDispatchMachineKey('mini')).value)).toBeNull();
-        expect(await read('other')).toMatchObject({ policy: buddy, version: 0 });
+        expect(await read('other')).toMatchObject({ machinePolicy: buddy, version: 0 });
         expect(records.get(account.key)).toEqual(account);
     });
 

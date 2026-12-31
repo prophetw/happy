@@ -182,10 +182,7 @@ export function collectDotDispatchCatalog(
             const hiddenEfforts = hiddenEffortsForCatalogModel(agent, modelIdentities, row?.hiddenEfforts, model, model === 'default' ? (native ?? undefined) : undefined);
             return { model, label, hiddenByAlias, hidden, hiddenEfforts, efforts: levels.map(key => ({ key, label: effortDisplayName(key) })) };
         });
-        const visible = models.flatMap(item => {
-            if (item.hidden || item.hiddenByAlias) return [];
-            return [{ ...item, efforts: item.efforts.filter(e => !item.hiddenEfforts.includes(e.key)) }];
-        });
+        const visible = models.filter(item => !item.hidden && !item.hiddenByAlias);
         const availableModels = visible.filter(item =>
             !modelOptions?.some(option => option.model === item.model && option.selectable === false));
         const modes = getMachinePermissionModes(agent, metadata, translate);
@@ -193,9 +190,7 @@ export function collectDotDispatchCatalog(
             const mode = modes.find(item => item.key === key);
             return { key, name: mode?.name || key.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/^./, c => c.toUpperCase()), description: mode?.description };
         })).map(mode => ({ key: mode.key, label: mode.name, description: mode.description }));
-        const systemModel = visible.find(item => item.model === entry.defaultModel)
-            ?? (hiddenSet.has(entry.defaultModel) || (entry.defaultModel === 'default' && !!native && hiddenSet.has(native))
-                ? availableModels[0] : undefined);
+        const systemModel = visible.find(item => item.model === entry.defaultModel);
         const resolvedDefault = row?.defaultModel
             ? resolveDispatchPolicyModelKey(agent, row.defaultModel, modelIdentities)
             : undefined;
@@ -275,9 +270,7 @@ function normalizedPolicy(policy: DotDispatchModelsPolicy): DotDispatchModelsPol
             }
             const hiddenPermissionModes = [...new Set(row.hiddenPermissionModes ?? [])];
             const { defaultPermissionMode } = row;
-            const defaultModel = row.defaultModel && !hiddenModels.includes(row.defaultModel) ? row.defaultModel : undefined;
-            const defaultEffort = (!row.defaultModel || defaultModel) && !hiddenEfforts[defaultModel ?? 'default']?.includes(row.defaultEffort ?? '')
-                ? row.defaultEffort : undefined;
+            const { defaultModel, defaultEffort } = row;
             return row.disabled || row.approvedModes?.length || hiddenModels.length || Object.keys(hiddenEfforts).length || hiddenPermissionModes.length || defaultPermissionMode || defaultModel || defaultEffort
                 ? [{ agent: row.agent, hiddenModels, hiddenEfforts, hiddenPermissionModes,
                     ...(row.disabled ? { disabled: true as const } : {}),
@@ -307,10 +300,7 @@ export function withDispatchModelVisible(
             if (isSameCatalogModel(agent, rawKey, model, identities)) delete hiddenEfforts[rawKey];
         }
     }
-    const defaultModel = row?.defaultModel && !visible && isSameCatalogModel(agent, row.defaultModel, model, identities)
-        ? undefined : row?.defaultModel;
-    const defaultEffort = !visible && defaultModel === undefined && row?.defaultModel ? undefined : row?.defaultEffort;
-    return replaceAgent(policy, agent, { hiddenModels: [...hiddenModels], hiddenEfforts, defaultModel, defaultEffort });
+    return replaceAgent(policy, agent, { hiddenModels: [...hiddenModels], hiddenEfforts });
 }
 
 /** One per-model effort level's visibility, folding uniquely matched legacy keys into the canonical model ID. */

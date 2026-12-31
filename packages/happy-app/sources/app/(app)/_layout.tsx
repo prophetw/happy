@@ -200,7 +200,7 @@ export default function RootLayout() {
             />
             <Stack.Screen
                 name="settings/dispatch-models"
-                options={{ headerTitle: 'Dot 派发模型' }}
+                options={{ headerTitle: 'Dot 执行权限' }}
             />
             <Stack.Screen
                 name="settings/providers"

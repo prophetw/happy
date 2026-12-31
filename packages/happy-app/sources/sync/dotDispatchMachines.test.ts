@@ -117,10 +117,10 @@ describe('dispatch settings by machine', () => {
         expect(collect([{ ...limited, agents: [] }, full]).agents).toEqual([]);
     });
 
-    it('keeps hidden efforts out of the inherited system model across multiple grants', () => {
+    it('ignores legacy effort masks while intersecting machine grants', () => {
         const policy = withDispatchEffortVisible(emptyDispatchPolicy(), 'codex', 'ambient', 'high', false);
         const view = collect([full, { ...full, connectionID: 'another' }], true, policy);
-        expect(view.agents[0].systemModel?.efforts.map(e => e.key)).toEqual(['low']);
+        expect(view.agents[0].systemModel?.efforts.map(e => e.key)).toEqual(['low', 'high']);
     });
 
     it('keeps automatic approval machine-only and respects narrower grants and legacy workers', () => {

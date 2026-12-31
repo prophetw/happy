@@ -161,7 +161,7 @@ it('opens the existing edit form only for a Dot in the authorized directory', as
 
 it.each(['create', 'update'] as const)('keeps the first %s request and receipt when the form is pressed twice before rerender', async action => {
     const projection = { snapshot: { schemaVersion: 1, workspaceId: 'workspace-id', revision: 1, requestId: 'list', ok: true,
-        dots: [dot], modelOptions: [{ code: 'gpt-6.1-sol', value: 'GPT 6.1 Sol', thinkingLevels: ['xhigh'], defaultThinkingLevel: 'xhigh' }] },
+        dots: [dot], modelOptions: [{ isDefault: true, code: 'gpt-6.1-sol', value: 'GPT 6.1 Sol', thinkingLevels: ['xhigh'], defaultThinkingLevel: 'xhigh' }] },
         receipts: {}, deletions: {}, details: {}, pendingRequests: [] };
     mocks.data = { projection };
     mocks.uuid.mockReturnValueOnce(deleteRequest.requestId).mockReturnValue('44444444-4444-4444-8444-444444444444');
@@ -432,27 +432,23 @@ it('edits and resets per-Dot dispatch defaults without requiring the chat model 
         session: { id: 'workspace-session' } as any, workspaceId: 'workspace-id', active: true,
     })); });
     await press(button(renderer, '管理 写作助理'));
-    expect(button(renderer, '派活模型').props.accessibilityValue.text).toBe('dispatch-model');
+    expect(button(renderer, '派活模型')).toBeUndefined();
     expect(renderer.root.findAllByType('NativeOptionsPicker').some((node: any) => node.props.title === '选项来源')).toBe(false);
     expect(texts(renderer)).toContain('开发机 · machine-a');
     expect(texts(renderer).join('')).toContain('读取连接 · Fixture · connection-a');
     expect(texts(renderer).join('')).toContain('当前只有一台电脑提供了派活默认值');
-    await pick(renderer, '派活推理强度', 'foreign');
+    await pick(renderer, '派活执行器', 'foreign');
     await press(button(renderer, '保存 Dot'));
     expect(mocks.submit).not.toHaveBeenCalled();
     await pick(renderer, '派活执行器', 'claude');
-    expect(button(renderer, '派活模型').props.accessibilityValue.text).toBe('已失效 · dispatch-model');
-    await press(button(renderer, '保存 Dot'));
-    expect(mocks.submit).not.toHaveBeenCalled();
-    await pick(renderer, '派活执行器', 'codex');
-    await pick(renderer, '派活推理强度', 'max');
+    expect(button(renderer, '派活模型')).toBeUndefined();
     expect(button(renderer, '保存 Dot').props.disabled).toBe(false);
     await press(button(renderer, '保存 Dot'));
     expect(mocks.submit).toHaveBeenLastCalledWith({ schemaVersion: 1, requestId: deleteRequest.requestId,
         action: 'update', dotId: dot.id, name: dot.name, instruction: dot.instruction,
-        dispatchDefaults: { agent: 'codex', model: 'dispatch-model', effort: 'max' }, dispatchTarget: target });
+        dispatchDefaults: { agent: 'claude' }, dispatchTarget: target });
     await press(button(renderer, '恢复派活默认值'));
-    expect(button(renderer, '派活模型').props.accessibilityValue.text).toBe('继承 · dispatch-model');
+    expect(button(renderer, '派活模型')).toBeUndefined();
     await press(button(renderer, '保存 Dot'));
     expect(mocks.submit).toHaveBeenLastCalledWith({ schemaVersion: 1, requestId: deleteRequest.requestId,
         action: 'update', dotId: dot.id, name: dot.name, instruction: dot.instruction, dispatchDefaults: null });
@@ -485,9 +481,9 @@ it('keeps legacy settings and separate drafts when switching between two alias-l
     const picker = (title: string) => renderer.root.findAllByType('NativeOptionsPicker').find((node: any) => node.props.title === title)!;
     expect(picker('派活执行器').props.sections[0].options.map((row: any) => row.label)).toEqual(['不可用，请重选', '继承 · claude', 'claude']);
     await press(button(renderer, '恢复派活默认值'));
-    expect(button(renderer, '派活模型').props.accessibilityValue.text).toBe('继承 · claude-model');
+    expect(button(renderer, '派活模型')).toBeUndefined();
     await press(worker('MiniNeo · daeef0e8'));
-    expect(picker('派活推理强度').props.selectedKey).toBe('xhigh');
+    expect(picker('派活执行器').props.selectedKey).toBe('codex');
     await press(button(renderer, '保存 Dot'));
     expect(mocks.submit).toHaveBeenLastCalledWith({ schemaVersion: 1, requestId: deleteRequest.requestId,
         action: 'update', dotId: dot.id, name: dot.name, instruction: dot.instruction, dispatchChanges: [{ ...b, defaults: null }] });
@@ -504,7 +500,7 @@ const readCatalog = async (_dotId: string, target?: typeof wsl) => {
     const local = target.connectionID === wsl.connectionID;
     const models = local ? ['gpt-6.3-astra', 'gpt-6.2-sol'] : ['gpt-6.2-sol', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.5'];
     const common = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
-    const codex = { agent: 'codex', models, defaultModel: models[0], efforts: local ? [...common, 'persistent'] : common,
+    const codex = { agent: 'codex', models, permissionModes: local ? ['default', 'read-only', 'yolo'] : ['default', 'read-only'], defaultModel: models[0], efforts: local ? [...common, 'persistent'] : common,
         defaultEffort: local ? 'xhigh' : 'max', modelOptions: local
             ? [{ model: 'gpt-6.2-sol', efforts: common, defaultEffort: 'max' }]
             : [{ model: 'gpt-5.5', efforts: common.slice(0, 4), defaultEffort: '' }] };
@@ -526,28 +522,28 @@ async function openSameAgentMachines() {
 
 it('ignores native events from the previous worker even when both offer the same executors', async () => {
     const { renderer, select, menu } = await openSameAgentMachines();
-    const oldMenu = menu('派活推理强度');
-    expect(oldMenu.sections[0].options.at(-1).key).toBe('persistent');
-    await pick(renderer, '派活推理强度', 'persistent');
+    const oldMenu = menu('默认权限');
+    expect(oldMenu.sections[0].options.at(-1).key).toBe('yolo');
+    await pick(renderer, '默认权限', 'yolo');
     await select(miniLabel);
-    expect(button(renderer, '派活模型').props.accessibilityValue.text).toBe('继承 · gpt-6.2-sol');
-    expect(menu('派活推理强度').sections[0].options.map((row: any) => row.key)).not.toContain('persistent');
-    await pick(renderer, '派活推理强度', 'high');
-    await act(async () => oldMenu.onSelect('low'));
+    expect(button(renderer, '派活模型')).toBeUndefined();
+    expect(menu('默认权限').sections[0].options.map((row: any) => row.key)).not.toContain('yolo');
+    await pick(renderer, '默认权限', 'read-only');
+    await act(async () => oldMenu.onSelect('default'));
     await press(button(renderer, '保存 Dot'));
     expect(mocks.submit).toHaveBeenCalledWith(expect.objectContaining({ dispatchChanges: [
-        { ...wsl, defaults: { agent: 'codex', effort: 'persistent' } },
-        { ...mini, defaults: { agent: 'codex', effort: 'high' } },
+        { ...wsl, defaults: { agent: 'codex', permissionMode: 'yolo' } },
+        { ...mini, defaults: { agent: 'codex', permissionMode: 'read-only' } },
     ] }));
     expect(oldMenu.sections[0].title).toBe(wslLabel);
     expect(menu('派活执行器').sections[0].title).toBe(miniLabel);
-    expect(texts(renderer)).toContain('codex · 4 个模型 · 默认 gpt-6.2-sol');
+    expect(texts(renderer).join('')).toContain('模型与强度使用「设置 → Agents」中的账号偏好');
     await act(async () => renderer.unmount());
 });
 
 it('blocks an unverified draft after switching away from a pending re-read and ignores its late response', async () => {
     const { renderer, select, menu } = await openSameAgentMachines();
-    await pick(renderer, '派活推理强度', 'persistent');
+    await pick(renderer, '默认权限', 'yolo');
     await select(miniLabel);
     let finish!: (value: unknown) => void;
     mocks.loadDispatchOptions.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
@@ -557,16 +553,16 @@ it('blocks an unverified draft after switching away from a pending re-read and i
     await select(miniLabel);
     await act(async () => finish(await readCatalog(dot.id, wsl)));
     expect(button(renderer, '保存 Dot').props.disabled).toBe(true);
-    expect(button(renderer, '派活模型').props.accessibilityValue.text).toBe('继承 · gpt-6.2-sol');
+    expect(button(renderer, '派活模型')).toBeUndefined();
     await select(wslLabel);
-    expect(menu('派活推理强度').selectedKey).toBe('persistent');
+    expect(menu('默认权限').selectedKey).toBe('yolo');
     expect(button(renderer, '保存 Dot').props.disabled).toBe(false);
     await select(miniLabel);
     await refreshDispatch(renderer);
     expect(button(renderer, '保存 Dot').props.disabled).toBe(true);
     mocks.loadDispatchOptions.mockResolvedValueOnce(await readCatalog(dot.id, mini));
     await select(wslLabel);
-    expect(texts(renderer)).toContain('已失效 · persistent');
+    expect(texts(renderer).join('')).toMatch(/已失效|当前不在该执行器/);
     expect(button(renderer, '保存 Dot').props.disabled).toBe(true);
     await act(async () => renderer.unmount());
 });
@@ -576,9 +572,9 @@ it('does not use a draft from another grant as confirmation for the current conn
     const other = { ...wsl, connectionID: 'limited' };
     mocks.loadDispatchOptions.mockResolvedValueOnce({ targets: [{ ...wsl, name: 'A' }, { ...other, name: 'B' }] });
     await refreshDispatch(renderer);
-    await pick(renderer, '派活推理强度', 'persistent');
+    await pick(renderer, '默认权限', 'yolo');
     await select(wslLabel + ' · B');
-    expect(texts(renderer)).toContain('已失效 · persistent');
+    expect(texts(renderer).join('')).toMatch(/已失效|当前不在该执行器/);
     expect(button(renderer, '保存 Dot').props.disabled).toBe(true);
     await select(wslLabel + ' · A');
     expect(button(renderer, '保存 Dot').props.disabled).toBe(false);
@@ -608,10 +604,10 @@ it('switches independent option sources and refreshes to one or zero sources wit
     const source = (label: string) => button(renderer, '选择派活机器 ' + label);
     expect(source('开发机 · machine-a · 项目授权').props.accessibilityState.selected).toBe(true);
     await press(source('开发机 · machine-a · 外部连接'));
-    expect(button(renderer, '派活模型').props.accessibilityValue.text).toBe('saved-model');
-    expect(button(renderer, '派活模型').props.disabled).toBe(true); // No per-machine writes on a legacy multi-target host.
+    expect(button(renderer, '派活模型')).toBeUndefined();
+    expect(texts(renderer).join('')).toContain('仅支持同一 Dot 共用默认值');
     await press(source('machine-b · 远程连接'));
-    expect(button(renderer, '派活模型').props.accessibilityValue.text).toBe('已失效 · saved-model');
+    expect(button(renderer, '派活模型')).toBeUndefined();
     const refresh = async () => {
         const control = renderer.root.findAllByType('Pressable').find((node: any) =>
             node.findAllByType('Text').some((child: any) => child.props.children === '刷新派活选项'))!;
@@ -620,12 +616,12 @@ it('switches independent option sources and refreshes to one or zero sources wit
     directory = [targets[1]];
     await refresh();
     expect(source('开发机 · machine-a').props.accessibilityState.selected).toBe(true);
-    expect(button(renderer, '派活模型').props.accessibilityValue.text).toBe('saved-model');
+    expect(button(renderer, '派活模型')).toBeUndefined();
     directory = [];
     await refresh();
     expect(source('开发机 · machine-a')).toBeUndefined();
     expect(button(renderer, '派活模型')).toBeUndefined();
-    expect(texts(renderer)).toContain('codex / saved-model');
+    expect(texts(renderer).join('')).not.toContain('saved-model');
     expect(mocks.submit).not.toHaveBeenCalled();
     await act(async () => renderer.unmount());
 });
@@ -645,7 +641,7 @@ it('separates Dot duty from workerInstruction on create/edit/clear when host adv
     const snapshot = { schemaVersion: 1, workspaceId: 'workspace-id', revision: 1, requestId: 'list', ok: true,
         workerInstructionEditor: true,
         dots: [{ ...dot, workerInstruction: '原管理补充', workerInstructionVersion: 1 }],
-        modelOptions: [{ code: 'gpt-6.1-sol', value: 'GPT 6.1 Sol', thinkingLevels: ['xhigh'], defaultThinkingLevel: 'xhigh' }] };
+        modelOptions: [{ isDefault: true, code: 'gpt-6.1-sol', value: 'GPT 6.1 Sol', thinkingLevels: ['xhigh'], defaultThinkingLevel: 'xhigh' }] };
     mocks.data = { projection: { snapshot, receipts: {}, deletions: {}, details: {}, pendingRequests: [] } };
     await act(async () => renderer.update(React.createElement(DotsWorkspacePanel, props)));
 
@@ -691,9 +687,9 @@ it('selects claude on new Dot creation when agentModelOptions.claude is availabl
         schemaVersion: 1, workspaceId: 'workspace-id', revision: 2, requestId: 'list-claude', ok: true,
         dots: [dot, claudeDot],
         hostedAgentBlocks: { agy: 'agy_hosted_acp_unverified' },
-        modelOptions: [{ code: 'gpt-6.1-sol', value: 'Sol', thinkingLevels: ['xhigh'], defaultThinkingLevel: 'xhigh' }],
+        modelOptions: [{ isDefault: true, code: 'gpt-6.1-sol', value: 'Sol', thinkingLevels: ['xhigh'], defaultThinkingLevel: 'xhigh' }],
         agentModelOptions: {
-            codex: [{ code: 'gpt-6.1-sol', value: 'Sol', thinkingLevels: ['xhigh'], defaultThinkingLevel: 'xhigh' }],
+            codex: [{ isDefault: true, code: 'gpt-6.1-sol', value: 'Sol', thinkingLevels: ['xhigh'], defaultThinkingLevel: 'xhigh' }],
             claude: [
                 { code: 'sonnet', value: 'Claude Sonnet', thinkingLevels: ['low', 'high'], defaultThinkingLevel: 'high' },
                 { code: 'opus', value: 'Claude Opus', thinkingLevels: ['high', 'max'], defaultThinkingLevel: 'high' },
@@ -766,7 +762,7 @@ it('selects claude on new Dot creation when agentModelOptions.claude is availabl
     mocks.data = { projection: { snapshot: {
         ...snapshot, hostedAgentBlocks: undefined, agentModelOptions: {
             ...snapshot.agentModelOptions,
-            agy: [{ code: 'claude-sonnet-5-5', value: 'Sonnet', thinkingLevels: ['low'], defaultThinkingLevel: 'low' }],
+            agy: [{ isDefault: true, code: 'claude-sonnet-5-5', value: 'Sonnet', thinkingLevels: ['low'], defaultThinkingLevel: 'low' }],
         },
     }, receipts: {}, deletions: {}, details: {}, pendingRequests: [] } };
     await act(async () => renderer.update(React.createElement(DotsWorkspacePanel, props)));
@@ -1058,10 +1054,10 @@ it('gates clone entries behind cloneDotEditor=1, supports dual entries, switches
         schemaVersion: 1, workspaceId: 'workspace-id', revision: 1, requestId: 'list-1', ok: true,
         dots: [sourceDot],
         hostedAgentBlocks: { agy: 'agy_hosted_acp_unverified' },
-        modelOptions: [{ code: 'gpt-6.1-sol', value: 'GPT 6.1 Sol', thinkingLevels: ['high', 'xhigh'], defaultThinkingLevel: 'xhigh' }],
+        modelOptions: [{ isDefault: true, code: 'gpt-6.1-sol', value: 'GPT 6.1 Sol', thinkingLevels: ['high', 'xhigh'], defaultThinkingLevel: 'xhigh' }],
         agentModelOptions: {
-            codex: [{ code: 'gpt-6.1-sol', value: 'GPT 6.1 Sol', thinkingLevels: ['high', 'xhigh'], defaultThinkingLevel: 'xhigh' }],
-            claude: [{ code: 'sonnet', value: 'Claude Sonnet', thinkingLevels: ['low', 'high'], defaultThinkingLevel: 'high' }],
+            codex: [{ isDefault: true, code: 'gpt-6.1-sol', value: 'GPT 6.1 Sol', thinkingLevels: ['high', 'xhigh'], defaultThinkingLevel: 'xhigh' }],
+            claude: [{ isDefault: true, code: 'sonnet', value: 'Claude Sonnet', thinkingLevels: ['low', 'high'], defaultThinkingLevel: 'high' }],
         },
     };
 

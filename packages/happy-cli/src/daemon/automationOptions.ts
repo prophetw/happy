@@ -1,15 +1,12 @@
 import type { MachineMetadata } from '@/api/types';
 import { taskOptionsSchema, type CodeBuddyOptionsDetails } from 'happy-agent/automation';
-import { AGY_EFFORTS } from '../agyStream/constants';
-import { agyDispatchModelEfforts, DOT_CODEX_DEFAULT_MODEL } from '@slopus/happy-wire';
+import { agyDispatchModelEfforts } from '@slopus/happy-wire';
 import type { ProviderCatalogOverrides } from './providerRuntimeEnv';
 
 /**
  * Launch option catalog for delegated (automation REST) sessions.
  *
- * The catalog is derived from the same machine metadata the app pickers use
- * (`codexModels` / `claudeModels`, refreshed by ApiMachineClient). The Codex
- * defaults also apply when the caller cannot discover launch options.
+ * Use only the current machine catalog and active provider binding.
  */
 export type AutomationOption = { key: string; name: string; description?: string | null };
 export type AutomationAgentCatalog = {
@@ -32,24 +29,16 @@ export type AutomationAgentCatalog = {
 export const AUTOMATION_DEFAULT_AGENT = 'codex' as const;
 export const CODEX_AUTOMATION_DEFAULTS = {
     agent: AUTOMATION_DEFAULT_AGENT,
-    model: DOT_CODEX_DEFAULT_MODEL,
+    model: 'default',
     permissionMode: 'default',
-    effort: 'max',
+    effort: '',
 } as const;
-/**
- * Ordinary Claude dispatch defaults to max. The executor's own settings can
- * otherwise raise the requested level silently (for example a personal
- * `CLAUDE_CODE_EFFORT_LEVEL=max`), so an empty "no override" default made the
- * receipt and UI disagree with the request. Explicit task options and saved
- * session picks still override this value. The catalog publishes the union of
- * Claude effort levels, not per-model capability; Claude Code clamps a level a
- * model does not offer, so keep the catalog and the executor's report aligned.
- */
+
 export const CLAUDE_AUTOMATION_DEFAULTS = {
     agent: 'claude',
     model: 'default',
     permissionMode: 'default',
-    effort: 'max',
+    effort: '',
 } as const;
 
 const CODEX_PERMISSION_MODES: AutomationOption[] = [
@@ -70,13 +59,13 @@ const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
 export function buildAutomationCatalog(
     metadata: MachineMetadata | null | undefined,
-    codexDefaultModel?: string,
+    _legacyCodexDefault?: string,
     providerOverrides?: ProviderCatalogOverrides,
 ): AutomationAgentCatalog[] {
     // Stored Relay metadata may predate discovery, or belong to a previous
     // daemon. Only a positive local availability result can enable dispatch.
     if (!metadata?.cliAvailability) return [];
-    const effectiveCodexDefault = providerOverrides?.codex?.defaultModel ?? codexDefaultModel;
+    const effectiveCodexDefault = providerOverrides?.codex?.defaultModel;
     const hasCodexByok = Boolean(providerOverrides?.codex?.models?.length || providerOverrides?.codex?.defaultModel);
     const codexModels: AutomationOption[] = hasCodexByok
         ? [...new Set([...(providerOverrides?.codex?.defaultModel ? [providerOverrides.codex.defaultModel] : []), ...(providerOverrides?.codex?.models ?? [])])]
@@ -89,12 +78,7 @@ export function buildAutomationCatalog(
     if (effectiveCodexDefault && !codexModels.some(m => m.key === effectiveCodexDefault))
         codexModels.unshift({ key: effectiveCodexDefault, name: effectiveCodexDefault });
     const defaultCodexModel = effectiveCodexDefault
-        ?? codexModels.find(m => m.key === CODEX_AUTOMATION_DEFAULTS.model)?.key
-        ?? codexModels.find(m => m.key === metadata.codexModels?.currentCode)?.key
-        ?? codexModels[0]?.key;
-    const reportedDefault = metadata.codexModels?.options.find(m => m.code === defaultCodexModel);
-    const defaultCodexEffort = effectiveCodexDefault ? '' : reportedDefault?.thinkingLevels.includes(CODEX_AUTOMATION_DEFAULTS.effort)
-        ? CODEX_AUTOMATION_DEFAULTS.effort : reportedDefault?.defaultThinkingLevel ?? '';
+        ?? codexModels.find(m => m.key === metadata.codexModels?.currentCode)?.key;
     // A configured provider may reuse the exact slug of a built-in OpenAI model.
     const fastModels = hasCodexByok || providerOverrides?.codex ? [] : (metadata?.codexModels?.options ?? [])
         .filter(model => model.serviceTiers?.includes('priority')).map(model => model.code);
@@ -120,7 +104,7 @@ export function buildAutomationCatalog(
             ...(fastModels.length ? { fastModels } : {}),
             modelEfforts: Object.fromEntries((metadata?.codexModels?.options ?? []).map(model => [model.code, model.thinkingLevels])),
             defaultModel: defaultCodexModel ?? CODEX_AUTOMATION_DEFAULTS.model, defaultPermissionMode: CODEX_AUTOMATION_DEFAULTS.permissionMode,
-            defaultEffort: defaultCodexEffort },
+            defaultEffort: '', ...(defaultCodexModel ? { currentModel: defaultCodexModel } : {}) },
         { agent: 'claude', models: claudeModels, permissionModes: CLAUDE_PERMISSION_MODES, efforts: CLAUDE_EFFORTS,
             ...(effectiveClaudeCurrent ? { currentModel: effectiveClaudeCurrent } : {}),
             defaultModel: effectiveClaudeDefault, defaultPermissionMode: CLAUDE_AUTOMATION_DEFAULTS.permissionMode,
@@ -128,7 +112,7 @@ export function buildAutomationCatalog(
     ];
     if (metadata?.agyModels) {
         const keys = metadata.agyModels.options.map(option => option.code);
-        const current = metadata.agyModels.currentCode;
+        const current = keys.find(key => key === metadata.agyModels?.currentCode);
         const currentLabel = current
             ? metadata.agyModels.options.find(m => m.code === current)?.value ?? current
             : undefined;
@@ -138,12 +122,12 @@ export function buildAutomationCatalog(
             .map(m => [m.code, m.value]));
         agents.push({ agent: 'agy', modelEfforts, ...(Object.keys(modelLabels).length ? { modelLabels } : {}),
         ...(current ? { currentModel: current } : {}),
-        models: [{ key: 'default', name: currentLabel ?? 'Default model' },
+        models: [...(current ? [{ key: 'default', name: currentLabel! }] : []),
             ...metadata.agyModels.options.filter(m => m.code !== 'default')
                 .map(m => ({ key: m.code, name: m.value, description: m.description ?? null }))],
         permissionModes: [{ key: 'default', name: 'Default' },
             { key: 'bypassPermissions', name: 'Yolo' }],
-        efforts: [...new Set([...AGY_EFFORTS, ...Object.values(modelEfforts).flat()])], defaultModel: 'default', defaultPermissionMode: 'default', defaultEffort: '',
+        efforts: [...new Set(Object.values(modelEfforts).flat())], defaultModel: 'default', defaultPermissionMode: 'default', defaultEffort: '',
         });
     }
     if (metadata?.cliAvailability?.codebuddy === true) {

@@ -1,7 +1,7 @@
 import { clipSource } from './dotClip';
 import { z } from 'zod';
 import { dispatchGuidance, dispatchRefusals } from '../utils/dotDispatchTool';
-import { dispatchModelOptionSchema, codeBuddyModelEfforts, defaultCodeBuddyEffort, resolveUniqueModelKey, workspaceCreationScopeSchema, workspaceCardTargetSchema, workspaceCloseoutChoice, workspaceDeliveryReceiptSchema, workspaceReleaseKindSchema } from '@slopus/happy-wire';
+import { dispatchModelOptionSchema, codeBuddyModelEfforts, resolveUniqueModelKey, workspaceCreationScopeSchema, workspaceCardTargetSchema, workspaceCloseoutChoice, workspaceDeliveryReceiptSchema, workspaceReleaseKindSchema } from '@slopus/happy-wire';
 
 export const TESTLOOP_DOTS_PREFIX = 'TESTLOOP_DOTS_V1\n';
 const uuid = z.string().uuid();
@@ -103,7 +103,7 @@ export function dispatchModelEfforts(catalog: DispatchCatalog | null | undefined
     if (row) return { values: row.efforts ?? [], defaultEffort: row.defaultEffort, known: row.efforts !== undefined };
     if (agent.agent !== 'codebuddy') return { values: agent.efforts, defaultEffort: agent.defaultEffort, known: true };
     const values = codeBuddyModelEfforts(catalog?.codebuddy, lookup);
-    return { values: values ?? [], defaultEffort: defaultCodeBuddyEffort(values), known: values !== undefined };
+    return { values: values ?? [], defaultEffort: undefined, known: values !== undefined };
 }
 
 const selectionFields = z.object({ agent: launchID.optional(), model: launchModel.optional(), effort: launchID.optional() });
@@ -180,8 +180,8 @@ const projectErrors: Record<string, string> = {
     dot_project_setup_required: '此机器尚未启用项目授权。请检查该机器的项目执行器配置，再刷新项目。',
     dot_shortcut_invalid_path: '快捷目录必须是有效的绝对路径（不能含相对跳转或控制字符）。',
     DOT_MACHINE_NOT_ALLOWED: '该机器未在此 Dot 启用，无法设为默认机器或派活。',
-    DOT_PERMISSION_NOT_ALLOWED: '此 Dot 未授权该权限，请在「执行机器与模型」检查权限范围。',
-    DOT_AGENT_NOT_ALLOWED: '所选默认 Agent 不在此 Dot 为该机器勾选的可用范围内。',
+    DOT_PERMISSION_NOT_ALLOWED: '此 Dot 未授权该权限，请在「执行机器与权限」检查权限范围。',
+    DOT_AGENT_NOT_ALLOWED: '该执行器未获授权，请在「执行机器与权限」核对范围。',
     DOT_EXECUTOR_NOT_ISOLATED: '该机器当前启用了目录限制或保留了目录撤销，但执行器无法隔离目录，已被拦截。',
     DOT_DIRECTORY_DENIED: '该目录不在此 Dot 在该机器的允许范围内，或已被撤销访问。',
     WORKER_UNAVAILABLE: '目标机器离线或未响应，暂时无法核对默认派活设置。',

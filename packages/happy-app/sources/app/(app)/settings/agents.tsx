@@ -1,3 +1,4 @@
+import { AgentModelPreferences } from '@/components/AgentModelPreferences';
 import * as React from 'react';
 import { Ionicons } from '@expo/vector-icons';
 import { useUnistyles } from 'react-native-unistyles';
@@ -5,13 +6,10 @@ import { Item } from '@/components/Item';
 import { ItemGroup } from '@/components/ItemGroup';
 import { ItemList } from '@/components/ItemList';
 import {
-    getEffortLevelsForModel,
     getMachinePermissionModes,
     getHardcodedPermissionModes,
-    resolveAgentModelCatalog,
     type ModeOption,
 } from '@/components/modelModeOptions';
-import { collectDshModelCatalog, getDshModelCatalogDefaultName } from '@/sync/dshModelCatalog';
 import { useAllMachines, useSessions, useLocalSetting, useSettingMutable } from '@/sync/storage';
 import {
     agentKeys,
@@ -99,11 +97,6 @@ export default function AgentsSettingsScreen() {
         }
         return preferred;
     }, [sessions]);
-    // The catalog behind dsh's Model rows: whichever connected machine probed
-    // one, preferring online (its daemon is the one that can spawn sessions).
-    const dshModelCatalog = React.useMemo(() => (
-        collectDshModelCatalog(machines)
-    ), [machines]);
     // Permission defaults depend on the CLI that will parse them. Prefer
     // online machines, then the one most recently active.
     const defaultsCliVersion = machineChoices.find((choice) => choice.happyMachine)
@@ -134,22 +127,6 @@ export default function AgentsSettingsScreen() {
             setSessionIdleSleepMinutes(parsed);
         }
     }, [sessionIdleSleepMinutes, setSessionIdleSleepMinutes, zh]);
-
-    const editCustomCodexModel = React.useCallback(async (currentValue?: string) => {
-        const value = await Modal.prompt(
-            'Custom Codex model',
-            'Enter an exact model ID. Availability depends on your Codex account or API configuration.',
-            {
-                defaultValue: currentValue ?? '',
-                placeholder: 'model-id',
-                confirmText: 'Save',
-            },
-        );
-        const model = value?.trim();
-        if (model) {
-            updateOverride('codex', 'modelMode', model);
-        }
-    }, [updateOverride]);
 
     const renderOption = (
         agent: AgentKey,
@@ -182,11 +159,6 @@ export default function AgentsSettingsScreen() {
             ? labelFor(overrideValue)
             : `Default (${labelFor(effectiveValue)})`;
         const codeDefaultLabel = labelFor(config.codeDefaultKey);
-        const isCustomCodexModel = agent === 'codex'
-            && config.field === 'modelMode'
-            && Boolean(overrideValue)
-            && !config.options.some((option) => option.key === overrideValue);
-
         return (
             <React.Fragment key={`${agent}-${config.field}`}>
                 <Item
@@ -200,7 +172,7 @@ export default function AgentsSettingsScreen() {
                         {renderOption(
                             agent,
                             config.field,
-                            'Use code default',
+                            '跟随默认权限',
                             codeDefaultLabel ? codeDefaultLabel : undefined,
                             !hasOverride,
                             null,
@@ -213,17 +185,6 @@ export default function AgentsSettingsScreen() {
                             hasOverride && overrideValue === option.key,
                             option.key,
                         ))}
-                        {agent === 'codex' && config.field === 'modelMode' && (
-                            <Item
-                                title="Custom model…"
-                                subtitle={isCustomCodexModel ? overrideValue : 'Enter an exact model ID'}
-                                onPress={() => editCustomCodexModel(isCustomCodexModel ? overrideValue : undefined)}
-                                showChevron={false}
-                                rightElement={isCustomCodexModel ? (
-                                    <Ionicons name="checkmark" size={20} color={theme.colors.header.tint} />
-                                ) : undefined}
-                            />
-                        )}
                     </>
                 )}
             </React.Fragment>
@@ -245,6 +206,7 @@ export default function AgentsSettingsScreen() {
 
     return (
         <ItemList style={{ paddingTop: 0 }}>
+            <AgentModelPreferences machines={machineChoices} />
             <ItemGroup title={zh ? '空闲自动休眠' : 'Idle Auto-Sleep'}>
                 <Item
                     testID="settings-idle-sleep-toggle"
@@ -353,26 +315,8 @@ export default function AgentsSettingsScreen() {
                 )}
             </ItemGroup>
 
-            {!simple && <ItemGroup
-                title="Defaults"
-            >
-                <Item
-                    title="Clear Overrides"
-                    subtitle="Return every agent to code defaults"
-                    icon={<Ionicons name="refresh-outline" size={29} color="#FF9500" />}
-                    onPress={() => setAgentDefaultOverrides({})}
-                    disabled={Object.keys(agentDefaultOverrides).length === 0}
-                    showChevron={false}
-                />
-            </ItemGroup>}
-
             {!simple && configurableAgentKeys.map((agent) => {
                 const codeDefaults = getCodeAgentDefaults(agent, defaultsCliVersion);
-                const effectiveDefaults = resolveAgentDefaultConfig(agentDefaultOverrides, agent, defaultsCliVersion);
-                // dsh's models come from the machine catalog the daemon probes
-                // (dshModelCatalog.ts), not from a hardcoded table; the field
-                // stays hidden until some machine publishes a catalog.
-                const dshCatalog = agent === 'dsh' ? dshModelCatalog : null;
                 const catalogMachine = selectAgentCatalogMetadata(
                     machineChoices,
                     agent,
@@ -382,46 +326,14 @@ export default function AgentsSettingsScreen() {
                 const permissionOptions = agent === 'codebuddy'
                     ? getMachinePermissionModes(agent, catalogMachine, t)
                     : getHardcodedPermissionModes(agent, t);
-                const modelOptions = agent === 'dsh'
-                    ? (dshCatalog?.options ?? []).map((option) => ({
-                        key: option.code,
-                        name: option.value,
-                        description: option.description ?? null,
-                    }))
-                    : resolveAgentModelCatalog({
-                        flavor: agent,
-                        translate: t,
-                        machineMetadata: catalogMachine,
-                        configuredModelKey: effectiveDefaults.modelMode,
-                    }).models.filter((option) => agent === 'claude' || option.key !== 'default');
-                const effortOptions = getEffortLevelsForModel(agent, effectiveDefaults.modelMode, undefined, catalogMachine);
                 const fields: FieldConfig[] = [
                     {
                         field: 'permissionMode',
-                        title: 'Permission',
+                        title: '普通会话权限',
                         icon: 'shield-checkmark-outline',
                         options: permissionOptions,
                         codeDefaultKey: codeDefaults.permissionMode,
                     },
-                    ...(modelOptions.length > 0 ? [{
-                        field: 'modelMode' as const,
-                        title: 'Model',
-                        icon: 'hardware-chip-outline' as const,
-                        options: modelOptions,
-                        codeDefaultKey: codeDefaults.modelMode,
-                        // dsh's ambient default is whatever dsh runs without
-                        // an override — name it instead of showing the raw key.
-                        unknownKeyLabel: agent === 'dsh'
-                            ? getDshModelCatalogDefaultName(dshCatalog)
-                            : undefined,
-                    }] : []),
-                    ...(effortOptions.length > 0 ? [{
-                        field: 'effortLevel' as const,
-                        title: 'Effort',
-                        icon: 'speedometer-outline' as const,
-                        options: effortOptions,
-                        codeDefaultKey: codeDefaults.effortLevel,
-                    }] : []),
                 ];
 
                 return (

@@ -1,4 +1,4 @@
-import { agyDispatchVariant, DOT_CODEX_DEFAULT_MODEL, type DotDispatchModelsAgent } from '@slopus/happy-wire';
+import { agyDispatchVariant, type DotDispatchModelsAgent } from '@slopus/happy-wire';
 import type { MachineMetadata } from './storageTypes';
 import type { DotConversationAgent, TestloopDotsSnapshot } from './testloopDots';
 
@@ -33,23 +33,20 @@ export function dotConversationModels(agent: DotConversationAgent, native: ChatM
     }
     const options = native.flatMap(model => {
         const thinkingLevels = model.thinkingLevels.filter(effort => !policy?.hiddenModels.some(key => matches(key, model, effort))
-            && !Object.entries(policy?.hiddenEfforts ?? {}).some(([key, hidden]) => matches(key, model, effort) && hidden.includes(effort)));
+        );
         if (!thinkingLevels.length) return [];
         const defaultThinkingLevel = thinkingLevels.includes(model.defaultThinkingLevel) ? model.defaultThinkingLevel : thinkingLevels[0];
         return [{ ...model, thinkingLevels, defaultThinkingLevel }];
     });
-    const alias = agent === 'codex' ? machine?.codexModels?.dispatchDefaultModel ?? DOT_CODEX_DEFAULT_MODEL
+    const alias = agent === 'codex' ? machine?.codexModels?.currentCode
         : agent === 'agy' ? machine?.agyModels?.currentCode : machine?.claudeModels?.currentCode;
     const requested = policy?.defaultModel ?? (policy?.defaultEffort ? 'default' : undefined);
     const saved = requested === 'default' ? alias ?? 'default' : requested;
-    const preferred = saved && options.find(model => model.thinkingLevels.some(effort => matches(saved, model, effort))
-        || saved === 'default' && model.isDefault);
-    const legacyCodex = agent === 'codex' && options.find(model => model.code === 'gpt-6.1-sol');
-    const selected = preferred || legacyCodex || options.find(model => model.isDefault) || options.find(model => model.code === 'default') || options[0];
+    const preferred = saved ? options.find(model => model.thinkingLevels.some(effort => matches(saved, model, effort))
+        || saved === 'default' && model.isDefault) : undefined;
+    const selected = saved && saved !== 'default' ? preferred
+        : options.find(model => model.isDefault) ?? options.find(model => model.code === 'default');
     const nativeEffort = preferred && saved && agent === 'agy' ? agyDispatchVariant(saved).effort : undefined;
-    const userEffort = (!saved || preferred) && (nativeEffort ?? policy?.defaultEffort);
-    const effort = selected && userEffort && selected.thinkingLevels.includes(userEffort) ? userEffort
-        : selected && selected === legacyCodex && selected.thinkingLevels.includes('xhigh') ? 'xhigh'
-        : selected?.defaultThinkingLevel ?? '';
+    const effort = policy?.defaultEffort ?? nativeEffort ?? selected?.defaultThinkingLevel ?? '';
     return { options, model: selected?.code ?? '', effort };
 }

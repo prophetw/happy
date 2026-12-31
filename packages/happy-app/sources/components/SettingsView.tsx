@@ -426,9 +426,6 @@ export const SettingsView = React.memo(function SettingsView({
                 {!simple && auth.isAuthenticated && <Item title="通用执行要求" subtitle="所有 Dot 派出的任务都遵循"
                     icon={<Ionicons name="send-outline" size={29} color="#6650b7" />}
                     onPress={() => setInstructions('account')} />}
-                {!simple && auth.isAuthenticated && <Item title="Dot 派发模型" subtitle="按机器设置模型、推理档位和权限，或继承账号默认值"
-                    icon={<Ionicons name="hardware-chip-outline" size={29} color="#6650b7" />}
-                    onPress={() => router.push('/settings/dispatch-models' as Href)} />}
                 {!simple && <Item title="大模型供应商" subtitle="配置 DeepSeek / OpenAI / Anthropic / 自定义 API Key、协议与连接测试"
                     icon={<Ionicons name="cloud-outline" size={29} color="#007AFF" />}
                     onPress={() => router.push('/settings/providers' as Href)} />}
@@ -458,8 +455,8 @@ export const SettingsView = React.memo(function SettingsView({
                     onPress={() => router.push('/settings/voice')}
                 />
                 <Item
-                    title={simple ? '已连接设备' : 'Agents'}
-                    subtitle={simple ? undefined : 'Connected machines and agent defaults'}
+                    title="Agents"
+                    subtitle="模型、推理强度、权限与已连接设备"
                     icon={<Ionicons name="options-outline" size={29} color="#5AC8FA" />}
                     onPress={() => router.push('/settings/agents' as any)}
                 />
