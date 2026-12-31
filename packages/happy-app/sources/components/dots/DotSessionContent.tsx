@@ -46,6 +46,7 @@ import { DotPlanPanel } from './DotPlanPanel';
 import { DotCredentials } from './DotCredentials';
 import { credentialIntent, executeCredential, instruction, listCredentials, type Credential } from '@/sync/dotCredentials';
 import { DotFilesPanel } from './DotFilesPanel';
+import { NoteTags } from './NoteTags';
 import { DotNoteSaveContext } from './DotNoteSaveContext';
 import { DotObservationPanel } from './DotObservationPanel';
 import { dotPanelColors } from './dotPanelColors';
@@ -177,6 +178,9 @@ export function DotSessionContent({ session, metadata, active, children, search,
     const [clearConfirming, setClearConfirming] = React.useState(false);
     const [composeRequest, setComposeRequest] = React.useState<{ id: string; text: string } | null>(null);
     const [attachFileRequest, setAttachFileRequest] = React.useState<{ id: string; file: { ref: string; name: string; size: number; mimeType: string } } | null>(null);
+    const [noteClip, setNoteClip] = React.useState<{
+        binding: object; id: string; title: string; text: string; source?: ClipSource; tags?: string[]; failed?: boolean;
+    }>();
     const [noteRefreshKey, setNoteRefreshKey] = React.useState(0);
     const [filesRefreshKey, setFilesRefreshKey] = React.useState(0);
     const [credentialMode, setCredentialMode] = React.useState<'manage' | 'pick' | 'history'>();
@@ -620,15 +624,26 @@ export function DotSessionContent({ session, metadata, active, children, search,
         if (!dotRecordScope || !own || retired) return;
         const body = text.trim().slice(0, 40000);
         if (!body) return;
-        void writeDotPlan(dotRecordScope, randomUUID(), { operation: 'create', title: '', body })
-            .then(() => {
+        setNoteClip({ binding: memoryBinding, id: randomUUID(), title: '', text: body });
+    }, [dotRecordScope, own, retired, memoryBinding]);
+    const saveNoteClip = () => {
+        if (!dotRecordScope || !noteClip || noteClip.binding !== memoryBinding) return;
+        const { id, title, text, source, tags } = noteClip;
+        void runClipWrite(async () => {
+            try {
+                const saved = await writeDotPlan(dotRecordScope, id, { operation: 'create', title, body: text, source, tags });
+                if (!memoryIsCurrent()) return;
+                setNoteClip(undefined);
                 setNoteRefreshKey(v => v + 1);
-                setNotice('已保存到随记（不自动派活）。');
-            })
-            .catch(() => {
-                setNotice('保存到随记失败，请稍后重试。');
-            });
-    }, [dotRecordScope, own, retired]);
+                const notice = source ? '选文已存入随记' : '已保存到随记（不自动派活）。';
+                setNotice(notice);
+                setUndo({ notice, run: () => writeDotPlan(dotRecordScope, randomUUID(), {
+                    operation: 'delete', id: saved.id, revision: saved.revision }) });
+            } catch {
+                if (memoryIsCurrent()) setNoteClip({ ...noteClip, failed: true });
+            }
+        });
+    };
     const onDotFileUploaded = React.useCallback((file: { ref: string; name: string; size: number; mimeType: string }) => {
         if (!dotRecordScope || !own || retired) return;
         void registerDotFile(dotRecordScope, {
@@ -989,27 +1004,21 @@ export function DotSessionContent({ session, metadata, active, children, search,
             return;
         }
         if (text.length > 40000) { setNotice('选文超过 40000 字符，请缩短后再保存。'); return; }
+        const id = randomUUID();
+        if (label === '存随记') {
+            setNoteClip({ binding: memoryBinding, id, title, text, source });
+            return;
+        }
         void runClipWrite(async () => {
-            const id = randomUUID();
-            if (label === '存随记') {
-                const saved = await writeDotPlan(dotRecordScope, id, { operation: 'create', title, body: text, source });
-                if (!memoryIsCurrent()) return;
-                setNoteRefreshKey(v => v + 1);
-                const notice = '选文已存入随记';
-                setNotice(notice);
-                setUndo({ notice, run: () => writeDotPlan(dotRecordScope, randomUUID(), {
-                    operation: 'delete', id: saved.id, revision: saved.revision }) });
-            } else {
-                const target = { operation: 'inbox' as const, taskId: id, dotId: metadata.dotId, dotSessionId: session.id };
-                await data.actOnWork({ ...target, change: { operation: 'clip', source, text } });
-                if (!memoryIsCurrent()) return;
-                selectTab('work');
-                if (wide) setExpanded(true);
-                if (workView?.history || workView?.filter) setWorkView({});
-                const notice = '选文已加入待继续';
-                setNotice(notice);
-                setUndo({ notice, run: () => data.actOnWork({ ...target, change: { operation: 'undo-clip' } }) });
-            }
+            const target = { operation: 'inbox' as const, taskId: id, dotId: metadata.dotId, dotSessionId: session.id };
+            await data.actOnWork({ ...target, change: { operation: 'clip', source, text } });
+            if (!memoryIsCurrent()) return;
+            selectTab('work');
+            if (wide) setExpanded(true);
+            if (workView?.history || workView?.filter) setWorkView({});
+            const notice = '选文已加入待继续';
+            setNotice(notice);
+            setUndo({ notice, run: () => data.actOnWork({ ...target, change: { operation: 'undo-clip' } }) });
         });
     };
     const continueClip = async (task: InboxWork, source: ClipSource) => {
@@ -1459,6 +1468,13 @@ export function DotSessionContent({ session, metadata, active, children, search,
                     setCredentialMode(undefined);
                     toConversation(instruction(item));
                 }} />)}
+        {noteClip?.binding === memoryBinding && dotRecordScope && active && own && !retired &&
+            sheet('存入本 Dot 随记', () => { if (!clipBusy.current) setNoteClip(undefined); }, <>
+                <Text style={body} numberOfLines={3}>{noteClip.text}</Text>
+                {noteClip.failed ? <Text accessibilityRole="alert" style={body}>保存未确认，请核对或重试原操作。</Text> :
+                    <NoteTags scope={dotRecordScope} tags={noteClip.tags} onChange={tags => setNoteClip({ ...noteClip, tags })} />}
+                {action(noteClip.failed ? '重试保存' : '保存随记', saveNoteClip)}
+            </>, undefined, true)}
         {filePickerOpen && active && own && sheet('选择本 Dot 已有文件', () => setFilePickerOpen(false), <View testID="dot-existing-file-picker" style={{ gap: 10 }}>
             <Text style={muted}>点击文件直接引用到对话输入框，派活时执行器自动取回原件，无需重新上传。</Text>
             {filePickerLoading && <ActivityIndicator />}

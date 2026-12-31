@@ -37,7 +37,7 @@ beforeEach(async () => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     rpc.mockReset().mockImplementation(async (_, __, input) => {
         const item = { id, revision: 2, body: '旧正文', title: '记录', updatedAt: '2026-12-28T12:00:00Z' };
-        const result = input.operation === 'list' ? { items: [item], nextOffset: null }
+        const result = input.operation === 'tags' ? { tags: ['TODO'] } : input.operation === 'list' ? { items: [item], nextOffset: null }
             : input.operation === 'read' ? { item } : { id, revision: (input.command.revision ?? 0) + 1 };
         return { ok: true, data: { ...input, ...result } };
     });
@@ -84,4 +84,22 @@ it('defaults to private and lets the global filter create directly without an in
     await type('大家可见');
     await press('保存随记');
     expect(writes().map(w => w.command.scope ?? 'dot')).toEqual(['dot', 'global']);
+});
+
+it('saves tag-only changes, normalizes prefixes and clears the last tag', async () => {
+    await press('查看随记：记录');
+    await press('编辑随记');
+    const add = async (value: string) => {
+        act(() => button('随记标签').props.onChangeText(value));
+        await press('添加标签');
+    };
+    await add(' #todo ');
+    await add('TODO');
+    await add('＃中文');
+    await press('保存随记');
+    expect(writes()[0].command.changes).toEqual({ title: '记录', body: '旧正文', tags: ['TODO', '中文'] });
+    await press('移除标签 TODO');
+    await press('移除标签 中文');
+    await press('完成编辑随记');
+    expect(writes()[1].command.changes.tags).toEqual([]);
 });

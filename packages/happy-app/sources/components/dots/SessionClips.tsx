@@ -11,6 +11,7 @@ import { observationError, ObservationOverviewSchema, requestDotObservation } fr
 import { noteDisplayTitle } from '@/sync/dotPlans';
 import { sendNoteSave } from '@/sync/dotPlanSave';
 import { DOT_MEMORY_VALUE_MAX_BYTES, dotMemoryEditError, dotMemoryEditRejected, dotMemoryValueBytes, requestDotMemoryEdit } from '@/sync/dotMemoryEdit';
+import { NoteTags } from './NoteTags';
 import { DotClipContext } from './DotClipBody';
 import { DotClipMenu } from './DotClipMenu';
 import { dotKey, type FileDirectory, type FileDot } from './dotFileBrowser';
@@ -47,6 +48,7 @@ export function SessionClips({ sessionId, active, children }: {
 function SaveClip({ clip, close }: { clip: Clip; close: () => void }) {
     const { theme: { colors } } = useUnistyles();
     const [directory, setDirectory] = React.useState<FileDirectory>();
+    const [tags, setTags] = React.useState<string[]>();
     const [query, setQuery] = React.useState('');
     const [target, setTarget] = React.useState<Target>();
     const [name, setName] = React.useState(() => noteDisplayTitle('', clip.text));
@@ -86,7 +88,7 @@ function SaveClip({ clip, close }: { clip: Clip; close: () => void }) {
                     operation: { action: 'remember', key: name.trim().normalize('NFC'), value: text, revision: 0, kind: 'fact', expiresAt: null },
                 });
             } else {
-                await sendNoteSave(dot, { requestId: id, title: name, body: text, target: global ? 'global' : 'dot' });
+                await sendNoteSave(dot, { requestId: id, title: name, body: text, tags, target: global ? 'global' : 'dot' });
             }
             setSaved(true);
         } catch (failure) {
@@ -109,7 +111,6 @@ function SaveClip({ clip, close }: { clip: Clip; close: () => void }) {
         setError('');
         if (!memory || !destination.global) {
             setTarget(destination);
-            if (!memory) await save(destination);
             return;
         }
         // A user-level write still needs a workspace binding with memory permission.
@@ -179,6 +180,7 @@ function SaveClip({ clip, close }: { clip: Clip; close: () => void }) {
                     </ScrollView>
                 </> : <>
                     <Text style={{ color: colors.textSecondary }}>保存位置 · {destinationName}</Text>
+                    {!memory && !saved && !request.current && <NoteTags scope={target.dot} tags={tags} onChange={setTags} />}
                     {!saved && memory && <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ gap: 10 }}>
                         <TextInput accessibilityLabel="记忆名称" placeholder="记忆名称" style={input} value={name} onChangeText={setName}
                             editable={!request.current} maxLength={200} />
@@ -186,7 +188,7 @@ function SaveClip({ clip, close }: { clip: Clip; close: () => void }) {
                             editable={!request.current} style={{ ...input, minHeight: 130, textAlignVertical: 'top' }} />
                         {tooLong && <Text style={{ color: colors.textSecondary }}>选文超过记忆容量，请精简至 4096 字节内再保存。</Text>}
                     </ScrollView>}
-                    {!saved && !busy && button(!memory || request.current ? '重试保存' : '保存记忆', () => void save(target), tooLong)}
+                    {!saved && !busy && button(request.current ? '重试保存' : memory ? '保存记忆' : '保存随记', () => void save(target), tooLong)}
                 </>}
             </View>
         </KeyboardAvoidingView>

@@ -5,7 +5,7 @@ import { writeDotPlan } from './dotPlans';
 
 const id = z.string().uuid();
 const save = z.object({
-    requestId: id, title: z.string(), body: z.string(), target: z.enum(['dot', 'global']),
+    requestId: id, tags: z.array(z.string()).optional(), title: z.string(), body: z.string(), target: z.enum(['dot', 'global']),
     source: z.object({ id, revision: z.number().int().positive(), scope: z.enum(['dot', 'global']) }).optional(),
 });
 export type NoteSave = z.infer<typeof save>;
@@ -31,12 +31,13 @@ export async function sendNoteSave(scope: DotTodoScope, write: NoteSave) {
     const clear = () => {
         if (pending.getString(binding) === encrypted) pending.delete(binding);
     };
-    const { title, body, target, source } = write;
+    const { title, body, tags, target, source } = write;
+    const content = { title, body, ...(tags && { tags }) };
     const change = source?.scope === target || (!source && target === 'dot') ? {} : { scope: target };
     try {
         const result = await writeDotPlan(scope, write.requestId, source
-            ? { operation: 'update', id: source.id, revision: source.revision, ...change, changes: { title, body } }
-            : { operation: 'create', title, body, ...change });
+            ? { operation: 'update', id: source.id, revision: source.revision, ...change, changes: content }
+            : { operation: 'create', ...content, ...change });
         clear();
         return result;
     } catch (error) {

@@ -10,15 +10,17 @@ const revision = z.number().int().positive();
 const identity = z.object({ workspaceId: id, dotId: id, requestId: id });
 const noteScope = z.enum(['dot', 'global']);
 export type NoteScope = z.infer<typeof noteScope>;
-const row = z.object({ id, source: clipSource.optional(), scope: noteScope.optional(), title: z.string(), preview: z.string().optional(), updatedAt: z.string() });
-const list = identity.extend({ items: z.array(row), nextOffset: z.number().int().positive().nullable() });
+const row = z.object({ id, tags: z.array(z.string()).optional(), source: clipSource.optional(), scope: noteScope.optional(), title: z.string(), preview: z.string().optional(), updatedAt: z.string() });
+const list = identity.extend({
+    tagCounts: z.array(z.object({ name: z.string(), count: z.number() })).optional(),
+    items: z.array(row), nextOffset: z.number().int().positive().nullable() });
 const plan = row.extend({ body: z.string(), revision });
 const detail = identity.extend({ item: plan });
 const receipt = identity.extend({ id, revision, deleted: z.literal(true).optional() });
 export type DotPlanRow = z.infer<typeof row>;
 export type DotPlan = z.infer<typeof plan>;
 export type PlanList = z.infer<typeof list>;
-type Content = Pick<DotPlan, 'title' | 'body'>;
+type Content = Pick<DotPlan, 'title' | 'body' | 'tags'>;
 export type PlanCommand = ({ operation: 'create'; source?: ClipSource; scope?: NoteScope } & Content)
     | { operation: 'update'; scope?: NoteScope; id: string; revision: number; changes: Partial<Content> }
     | { operation: 'delete'; id: string; revision: number };
@@ -46,9 +48,13 @@ async function request<T extends z.infer<typeof identity>>(scope: DotTodoScope, 
         throw new Error('dot_plan_invalid_response');
     return result.data;
 }
-export function listDotPlans(scope: DotTodoScope, offset = 0, query = '', filter: NoteScope | 'all' = 'all') {
+export async function noteTags(scope: DotTodoScope) {
+    const result = await request(scope, randomUUID(), { operation: 'tags' }, identity.extend({ tags: z.array(z.string()) }));
+    return result.tags;
+}
+export function listDotPlans(scope: DotTodoScope, offset = 0, query = '', filter: NoteScope | 'all' = 'all', tag = '') {
     const trimmed = query.trim();
-    const payload = { operation: 'list', offset, ...(trimmed ? { query: trimmed } : {}) };
+    const payload = { operation: 'list', offset, ...(tag ? { tag } : {}), ...(trimmed ? { query: trimmed } : {}) };
     if (filter === 'dot') return request(scope, randomUUID(), payload, list);
     return request(scope, randomUUID(), { ...payload, scope: filter }, list).catch(error => {
         // Older local hosts support only the private list.

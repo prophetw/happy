@@ -9,6 +9,7 @@ import { MarkdownView } from '@/components/markdown/MarkdownView';
 import { listDotPlans, noteDisplayTitle, readDotPlan, writeDotPlan, type DotPlan, type DotPlanRow, type PlanList, type NoteScope } from '@/sync/dotPlans';
 import { pendingNoteSave, sendNoteSave, type NoteSave } from '@/sync/dotPlanSave';
 import type { DotTodoScope } from '@/sync/dotTodos';
+import { NoteTags, TagChip } from './NoteTags';
 import { DotDocumentInput } from './DotDocumentInput';
 import { clipLabels, quoteClip, type ClipSource } from '@/sync/dotClip';
 import { dotPanelColors } from './dotPanelColors';
@@ -17,9 +18,15 @@ type Draft = {
     title: string;
     body: string;
     requestId: string;
+    tags?: string[];
+    savedTags?: string[];
     savedTitle: string;
     savedBody: string;
 };
+
+const sameTags = (a?: string[], b?: string[]) => JSON.stringify(a ?? []) === JSON.stringify(b ?? []);
+const isDirty = (draft: Draft) => draft.title.trim() !== draft.savedTitle || draft.body !== draft.savedBody
+    || !sameTags(draft.tags, draft.savedTags);
 
 type SaveState = 'idle' | 'dirty' | 'saving' | 'saved' | 'error';
 
@@ -71,6 +78,8 @@ export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onSource
     const [createScope, setCreateScope] = React.useState<NoteScope>('dot');
     const [confirmMove, setConfirmMove] = React.useState(false);
     const [query, setQuery] = React.useState('');
+    const [tag, setTag] = React.useState('');
+    const [more, setMore] = React.useState(false);
     const [activeQuery, setActiveQuery] = React.useState('');
     const [item, setItem] = React.useState<DotPlan>();
     const [draft, setDraft] = React.useState<Draft>();
@@ -98,8 +107,8 @@ export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onSource
             if (cancelled || !write || draftRef.current || itemRef.current) return;
             pending.current = write;
             setCreateScope(write.target);
-            if (write.source) setItem({ ...write.source, title: write.title, body: write.body, updatedAt: '' });
-            setDraft({ title: write.title, body: write.body, savedTitle: '', savedBody: '', requestId: write.requestId });
+            if (write.source) setItem({ ...write.source, title: write.title, body: write.body, tags: write.tags, updatedAt: '' });
+            setDraft({ title: write.title, body: write.body, tags: write.tags, savedTitle: '', savedBody: '', requestId: write.requestId });
             setSaveState('error');
             setError('上次保存结果未确认，请重试原操作。');
         }).catch(() => { if (!cancelled) setError('暂时无法恢复上次未确认的保存。'); });
@@ -114,7 +123,7 @@ export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onSource
     const refresh = React.useCallback(async (offset = 0, search = activeQuery) => {
         const current = ++generation.current;
         try {
-            const page = await listDotPlans(scope, offset, search, filter);
+            const page = await listDotPlans(scope, offset, search, filter, tag);
             if (current !== generation.current) return;
             setList(old => offset && old ? {
                 ...page,
@@ -124,7 +133,7 @@ export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onSource
         } catch {
             if (current === generation.current) setError('暂时无法读取随记，请刷新重试。');
         }
-    }, [scope, activeQuery, filter]);
+    }, [scope, activeQuery, filter, tag]);
 
     React.useEffect(() => {
         const timer = setTimeout(() => {
@@ -173,13 +182,13 @@ export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onSource
             return false;
         }
         const target = options?.moveTo ?? (currentItem ? currentItem.scope ?? 'dot' : createScope);
-        if (!pending.current && currentItem && !options?.moveTo && title === currentItem.title && body === currentItem.body) {
+        if (!pending.current && currentItem && !options?.moveTo && title === currentItem.title && body === currentItem.body && sameTags(content.tags, currentItem.tags)) {
             setSaveState('saved');
             return true;
         }
         // A timeout can follow a committed write. Resolve that exact request before saving later edits.
         const write = pending.current ?? {
-            requestId: currentDraft?.requestId ?? randomUUID(), title, body, target,
+            requestId: currentDraft?.requestId ?? randomUUID(), title, body, tags: content.tags, target,
             source: currentItem && { id: currentItem.id, revision: currentItem.revision, scope: currentItem.scope ?? 'dot' },
         };
         savingRef.current = true;
@@ -191,7 +200,7 @@ export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onSource
             if (!mountedRef.current) return true;
             const updatedItem: DotPlan = {
                 id: saved.id, revision: saved.revision, scope: write.target, source: currentItem?.source,
-                title: write.title, body: write.body, updatedAt: new Date().toISOString(),
+                title: write.title, body: write.body, tags: write.tags, updatedAt: new Date().toISOString(),
             };
             itemRef.current = updatedItem;
             setItem(updatedItem);
@@ -203,10 +212,10 @@ export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onSource
             conflictRef.current = false;
             setSavedAt(stamp(updatedItem.updatedAt));
             const latest = draftRef.current;
-            const clean = !latest || (latest.title.trim() === write.title && latest.body === write.body);
+            const clean = !latest || (latest.title.trim() === write.title && latest.body === write.body && sameTags(latest.tags, write.tags));
             setSaveState(clean ? 'saved' : 'dirty');
             if (latest) setDraft(prev => prev && {
-                ...prev, savedTitle: write.title, savedBody: write.body, requestId: randomUUID(),
+                ...prev, savedTags: write.tags, savedTitle: write.title, savedBody: write.body, requestId: randomUUID(),
             });
             return clean;
         } catch (e) {
@@ -229,7 +238,7 @@ export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onSource
     // Debounced auto-save whenever the draft changes and isn't in conflict.
     React.useEffect(() => {
         if (!draft || conflictRef.current || pending.current || confirmMove) return;
-        const dirty = draft.title.trim() !== draft.savedTitle || draft.body !== draft.savedBody;
+        const dirty = isDirty(draft);
         const hasContent = draft.title.trim().length > 0 || draft.body.trim().length > 0;
         if (!dirty || !hasContent) return;
         setSaveState(prev => prev === 'saving' ? prev : 'dirty');
@@ -278,6 +287,7 @@ export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onSource
             body: item.body,
             savedTitle: item.title.trim(),
             savedBody: item.body,
+            tags: item.tags, savedTags: item.tags,
             requestId: randomUUID(),
         });
     };
@@ -287,7 +297,7 @@ export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onSource
         if (pending.current) return;
         setConfirmMove(false);
         if (draft) {
-            const dirty = draft.title.trim() !== draft.savedTitle || draft.body !== draft.savedBody;
+            const dirty = isDirty(draft);
             const hasContent = draft.title.trim().length > 0 || draft.body.trim().length > 0;
             if (dirty && conflictRef.current && !await GlobalModal.confirm(
                 '放弃未保存的修改？', '请先复制要保留的内容。', { confirmText: '放弃修改', destructive: true },
@@ -340,6 +350,13 @@ export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onSource
         }
     };
 
+    const selectTag = (next: string) => {
+        generation.current++;
+        setList(undefined);
+        setTag(tag.toLowerCase() === next.toLowerCase() ? '' : next);
+    };
+    const counts = list?.tagCounts ?? [];
+    const selectedCount = counts.find(t => t.name.toLowerCase() === tag.toLowerCase())?.count ?? 0;
     const selectFilter = (next: typeof filter) => {
         if (next === filter) return;
         generation.current++;
@@ -394,7 +411,7 @@ export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onSource
             <TextInput
                 testID="dot-note-search"
                 accessibilityLabel="搜索随记"
-                placeholder="搜索随记（标题、正文或链接）"
+                placeholder="搜索标题、正文、链接或标签"
                 placeholderTextColor={ink.secondary}
                 value={query}
                 onChangeText={setQuery}
@@ -415,11 +432,19 @@ export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onSource
             />
             {query.length > 0 && button('清除', () => { setQuery(''); setActiveQuery(''); }, '清除随记搜索', false, true)}
         </View>
+        {(!!counts.length || !!tag) && <View style={[row, { flexWrap: 'wrap', gap: 6 }]}>
+            {!!tag && <TagChip name={tag} suffix={' · ' + selectedCount + ' ×'} label="清除标签筛选"
+                active onPress={() => selectTag('')} />}
+            {counts.slice(0, more ? counts.length : 5).map(({ name, count }) => name.toLowerCase() !== tag.toLowerCase() &&
+                <TagChip key={name} name={name} suffix={' · ' + count}
+                    label={'筛选标签 ' + name + ' ' + count} onPress={() => selectTag(name)} />)}
+            {counts.length > 5 && button(more ? '收起标签' : '更多标签', () => setMore(!more), undefined, false, true)}
+        </View>}
         {!showing && feedback}
         {!list && !error && <Text style={muted}>正在读取随记…</Text>}
         {list?.items.length === 0 && (
             <Text style={muted}>
-                {activeQuery
+                {activeQuery || tag
                     ? '没有匹配的随记。'
                     : '这里可以自由记想法、草稿和链接，无需填标题或分类。也可以在对话消息下点击「存随记」或让 Dot 帮忙记下。'}
             </Text>
@@ -434,6 +459,10 @@ export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onSource
                     <Text numberOfLines={2} style={[title, { fontSize: 15, lineHeight: 22 }]}>{headline}</Text>
                     {!!snippet && <Text numberOfLines={2} style={muted}>{snippet}</Text>}
                 </Pressable>
+                {!!note.tags?.length && <View style={[row, { flexWrap: 'wrap', gap: 6 }]}>
+                    {note.tags.map(name => <TagChip key={name} name={name} label={'按标签筛选 ' + name}
+                        onPress={() => selectTag(name)} />)}
+                </View>}
                 <View style={[row, { justifyContent: 'space-between', marginTop: 2 }]}>
                     <Text style={[muted, { fontSize: 12 }]}>
                         <Text style={{ color: note.scope === 'global' ? colors.textLink : colors.text, fontWeight: '600' }}>
@@ -509,6 +538,8 @@ export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onSource
                                     value={draft.title}
                                     onChangeText={v => setDraft(prev => prev && { ...prev, title: v, requestId: randomUUID() })}
                                 />
+                                <NoteTags scope={scope} tags={draft.tags}
+                                    onChange={tags => setDraft(prev => prev && { ...prev, tags, requestId: randomUUID() })} />
                                 <DotDocumentInput
                                     testID="dot-note-body-input"
                                     accessibilityLabel="随记正文"
@@ -523,6 +554,9 @@ export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onSource
                                     <Text selectable accessibilityRole="header" style={title}>{item.title}</Text>
                                 )}
                                 <Text style={[muted, { fontSize: 12 }]}>{stamp(item.updatedAt)} 更新 · 仅记录，不自动派活</Text>
+                                {!!item.tags?.length && <View style={[row, { flexWrap: 'wrap' }]}>
+                                    {item.tags.map(name => <TagChip key={name} name={name} />)}
+                                </View>}
                                 {item.source && onSource && button(clipLabels[item.source.kind] + ' · ' + stamp(item.source.at) + ' · 查看原文',
                                     () => { setItem(undefined); onSource(item.source!); }, '查看原文')}
                                 <MarkdownView markdown={item.body || item.title} />

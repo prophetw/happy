@@ -24,7 +24,7 @@ vi.mock('@/sync/sync', () => ({ sync: { encryption: mock.encryption } }));
 vi.mock('@/sync/serverConfig', () => ({ getServerUrl: () => 'relay' }));
 vi.mock('./useDotFilePages', () => ({ readDotDirectory: mock.directory }));
 vi.mock('@/sync/dotPlanSave', () => ({ sendNoteSave: mock.note }));
-vi.mock('@/sync/dotPlans', () => ({ noteDisplayTitle: () => '拓扑' }));
+vi.mock('@/sync/dotPlans', () => ({ noteTags: async () => ['TODO'], noteDisplayTitle: () => '拓扑' }));
 vi.mock('@/sync/dotObservation', () => ({ requestDotObservation: mock.grant, ObservationOverviewSchema: {} }));
 vi.mock('@/sync/dotMemoryEdit', () => ({
     requestDotMemoryEdit: mock.memory, dotMemoryValueBytes: () => 42, DOT_MEMORY_VALUE_MAX_BYTES: 4096,
@@ -63,7 +63,11 @@ it('cancels before writing and asks for a destination on each selection', async 
     await act(async () => renderer.root.findByType('Modal').props.onDismiss());
     expect(mock.directory).toHaveBeenCalledTimes(2);
     await press('B');
-    expect(mock.note).toHaveBeenCalledWith(mock.dots[1], expect.objectContaining({ body: text, target: 'dot' }));
+    expect(mock.note).not.toHaveBeenCalled();
+    act(() => renderer.root.findByProps({ accessibilityLabel: '随记标签' }).props.onChangeText('to'));
+    act(() => renderer.root.findByProps({ accessibilityLabel: '使用标签 TODO' }).props.onPress());
+    await press('保存随记');
+    expect(mock.note).toHaveBeenCalledWith(mock.dots[1], expect.objectContaining({ body: text, tags: ['TODO'], target: 'dot' }));
 });
 
 it('checks global access before the first write and keeps scope, value and request ID on retry', async () => {
