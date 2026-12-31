@@ -5,7 +5,8 @@ import { join, resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { startSessionMcp } from '@/claude/utils/startHappyServer';
+import type { ApiSessionClient } from '@/api/apiSession';
+import { registerNoteTools, startSessionMcp } from '@/claude/utils/startHappyServer';
 import { CodexAppServerClient } from './codexAppServerClient';
 import { disabledTaskFeatures } from './restrictedTaskFeatures';
 
@@ -30,7 +31,7 @@ export function createRestrictedTaskClient(taskSleep = false) {
 }
 
 const sourceInput = z.string().max(1024);
-export function startInspectionServer() {
+export function startInspectionServer(session?: ApiSessionClient) {
     const root = join(process.cwd(), 'source');
     const validate = async (path: string) => {
         if (path.startsWith('/') || path.includes('\\') || path.includes('\0') || path.split('/').includes('..'))
@@ -70,6 +71,7 @@ export function startInspectionServer() {
                 }));
             } finally { await file.close(); }
         });
+        if (session) registerNoteTools(server, session, true);
         return server;
     }, '/' + randomUUID());
 }

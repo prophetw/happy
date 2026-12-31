@@ -644,8 +644,8 @@ export class AcpBackend implements AgentBackend {
           
           const options = extendedParams.options || [];
           
-          // Log permission request for debugging (include full params to understand structure)
-          logger.debug(`[AcpBackend] Permission request: tool=${toolName}, toolCallId=${toolCallId}, input=`, JSON.stringify(input));
+          // Permission inputs may include a complete global note.
+          logger.debug(`[AcpBackend] Permission request: tool=${toolName}, toolCallId=${toolCallId}`);
           logger.debug(`[AcpBackend] Permission request params structure:`, JSON.stringify({
             hasToolCall: !!toolCall,
             toolCallKind: toolCall?.kind,
@@ -1045,8 +1045,9 @@ export class AcpBackend implements AgentBackend {
       return;
     }
 
-    logger.debug(`[AcpBackend] sessionUpdate: ${sessionUpdateType}`, JSON.stringify(update));
-    if (this.options.verbose) {
+    const toolUpdate = updateType === 'tool_call' || updateType === 'tool_call_update';
+    logger.debug(`[AcpBackend] sessionUpdate: ${sessionUpdateType}`, toolUpdate ? '[redacted]' : JSON.stringify(update));
+    if (this.options.verbose && !toolUpdate) {
       logAcpBackendMuted(
         `Incoming raw session update from ${this.options.agentName}: ${JSON.stringify(update)}`,
       );

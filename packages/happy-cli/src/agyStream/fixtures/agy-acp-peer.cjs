@@ -59,11 +59,11 @@ frames.on('line', line => {
         agentCapabilities: { loadSession: !process.env.AGY_TEST_NO_LOAD, promptCapabilities: { image: true } } });
       break;
     case 'session/new':
-      record({ method });
+      record({ method, ...(params.mcpServers?.length && { servers: params.mcpServers }) });
       reply(id, { sessionId, ...config() });
       break;
     case 'session/load':
-      record({ method, id: params.sessionId });
+      record({ method, id: params.sessionId, ...(params.mcpServers?.length && { servers: params.mcpServers }) });
       if (params.sessionId !== sessionId) {
         send({ id, error: { code: -32602, message: 'missing conversation' } });
         break;

@@ -36,3 +36,26 @@ describe('Happy MCP tools', () => {
         }
     });
 });
+
+it('forwards note reads and versioned updates over the real stdio bridge only for task sessions', async () => {
+    const globalNote = vi.fn(async (input: object) => ({ ok: true, ...input }));
+    const server = await startHappyServer({ sessionId: 'task', getMetadata: () => ({ automationTask: true }), globalNote } as unknown as ApiSessionClient);
+    const mcp = new Client({ name: 'worker', version: '1' });
+    const id = '11111111-1111-4111-8111-111111111111';
+    try {
+        await mcp.connect(new StdioClientTransport({ command: process.execPath, args: [
+            '--import', 'tsx', fileURLToPath(new URL('../../codex/happyMcpStdioBridge.ts', import.meta.url)), '--url', server.url,
+        ], stderr: 'pipe' }));
+        expect((await mcp.listTools()).tools.map(t => t.name)).toEqual(['change_title', 'happy_global_note_read', 'happy_global_note_update']);
+        expect((await mcp.callTool({ name: 'happy_global_note_read', arguments: { id } })).isError).not.toBe(true);
+        expect(globalNote).toHaveBeenCalledWith({ operation: 'read', id });
+        const args = { id, requestId: id, changes: { body: '最新' } };
+        expect((await mcp.callTool({ name: 'happy_global_note_update', arguments: args })).isError).toBe(true);
+        expect((await mcp.callTool({ name: 'happy_global_note_update', arguments: { ...args, revision: 2 } })).isError).not.toBe(true);
+        expect(globalNote).toHaveBeenLastCalledWith({ operation: 'update', ...args, revision: 2 });
+        expect(server.toolNames).not.toContain('happy_global_note_update');
+    } finally {
+        await mcp.close();
+        server.stop();
+    }
+});

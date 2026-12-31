@@ -30,7 +30,8 @@ import { MessageQueue2, type PendingAttachment } from '@/utils/MessageQueue2';
 import { projectPath } from '@/projectPath';
 import { dirname, join } from 'node:path';
 import { createSessionMetadata, isAutomationExecution } from '@/utils/createSessionMetadata';
-import { startHappyServer } from '@/claude/utils/startHappyServer';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { startSessionMcp, registerNoteTools, startHappyServer } from '@/claude/utils/startHappyServer';
 import { MessageBuffer } from "@/ui/ink/messageBuffer";
 import { CodexDisplay } from "@/ui/ink/CodexDisplay";
 import { trimIdent } from "@/utils/trimIdent";
@@ -1129,14 +1130,19 @@ export async function runCodex(opts: {
     });
 
     // Start Happy MCP server (HTTP) and prepare STDIO bridge config for Codex
-    const happyServer = restriction === 'inspect' ? await startInspectionServer() : restriction ? undefined : await startHappyServer(session);
+    const happyServer = restriction === 'inspect' ? await startInspectionServer(session)
+        : restriction ? await startSessionMcp(() => {
+            const server = new McpServer({ name: 'happy', version: '1.0.0' });
+            registerNoteTools(server, session, true);
+            return server;
+        }, '/' + randomUUID()) : await startHappyServer(session);
     // Launch the bridge via `node <path>` (rather than relying on the .mjs shebang)
     // so it works on Windows, where Windows can't execute shebang scripts directly.
     // codex would otherwise fail to start the MCP server, the change_title tool would
     // not be visible to the model, and the model would improvise with shell echoes.
     const bridgeEntrypoint = join(projectPath(), 'bin', 'happy-mcp.mjs');
     const mcpServers: Record<string, unknown> = restriction
-        ? (happyServer ? { task_source: { url: happyServer.url } } : {})
+        ? { [restriction === 'inspect' ? 'task_source' : 'happy']: { url: happyServer.url } }
         : { happy: {
             command: process.execPath,
             args: ['--no-warnings', '--no-deprecation', bridgeEntrypoint, '--url', happyServer!.url]

@@ -31,6 +31,18 @@ describe('existing encrypted relay transport contract', () => {
         expect(decrypted.meta).not.toHaveProperty('effort');
         expect(mocks.create.mock.calls[0][0]).toMatchObject({ timeout: 15000, headers: { Authorization: 'Bearer fixture-bearer' } });
     });
+    it('keeps note routing in encrypted metadata on initial and resumed inputs', async () => {
+        const id = '11111111-1111-4111-8111-111111111111';
+        const publicKey = encodeBase64(key);
+        const transport = relayTransport('https://relay.invalid', creds);
+        mocks.post.mockResolvedValue({ data: { messages: [{ id: 'msg', seq: 2, localId: 'automation:req' }] } });
+        await transport.send(session, 'req', `[happy-note-v1 workspace ${id} ${id} ${publicKey}]\n资料 ${id}`);
+        const body = mocks.post.mock.calls[0][1];
+        expect(JSON.stringify(body)).not.toContain(publicKey);
+        expect(decrypt(key, 'dataKey', decodeBase64(body.messages[0].content))).toMatchObject({
+            content: { text: '资料 ' + id }, meta: { noteRoute: { workspaceSession: 'workspace', taskId: id, sendId: id, publicKey } },
+        });
+    });
     it('preserves forward pagination and decrypts a page locally', async () => {
         mocks.get.mockResolvedValue({ data: { hasMore: true, messages: [{ id: 'msg1', seq: 8, localId: null, content: { t: 'encrypted', c: encodeBase64(encrypt(key, 'dataKey', { fixture: true })) } }] } });
         expect(await relayTransport('https://relay.invalid', creds).messages(session, 7, 1)).toMatchObject({ hasMore: true, messages: [{ seq: 8, content: { fixture: true } }] });

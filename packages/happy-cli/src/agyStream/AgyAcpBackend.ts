@@ -59,6 +59,7 @@ type Options = {
   model?: string;
   effort?: string | null;
   deliverSocket?: string;
+  happyMcp?: { command: string; args: string[] };
 };
 
 export class AgyAcpBackend {
@@ -223,6 +224,7 @@ export class AgyAcpBackend {
         cwd: this.options.cwd,
         spawnEnv,
         resumeSessionId: this.id,
+        mcpServers: this.options.happyMcp ? { happy: this.options.happyMcp } : undefined,
         startupAttempts: 1,
         strictPermissions: true,
         validateAgent: requireAgyAcp,

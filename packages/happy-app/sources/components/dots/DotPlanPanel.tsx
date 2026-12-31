@@ -1,3 +1,4 @@
+import * as Clipboard from 'expo-clipboard';
 import * as React from 'react';
 import { AppState, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
@@ -21,6 +22,23 @@ type Draft = {
 };
 
 type SaveState = 'idle' | 'dirty' | 'saving' | 'saved' | 'error';
+
+function CopyNoteId({ id }: { id: string }) {
+    const [label, setLabel] = React.useState('复制 ID');
+    const { theme } = useUnistyles();
+    React.useEffect(() => {
+        if (label === '复制 ID') return;
+        const timer = setTimeout(() => setLabel('复制 ID'), 2500);
+        return () => clearTimeout(timer);
+    }, [label]);
+    const copy = async () => {
+        try { setLabel(await Clipboard.setStringAsync(id) ? 'ID 已复制' : '复制失败'); }
+        catch { setLabel('复制失败'); }
+    };
+    return <Pressable accessibilityRole="button" accessibilityLabel="复制随记 ID" hitSlop={6} onPress={copy}>
+        <Text accessibilityLiveRegion="polite" style={{ color: theme.colors.textLink, paddingVertical: 8 }}>{label}</Text>
+    </Pressable>;
+}
 
 const AUTO_SAVE_MS = 900;
 
@@ -468,6 +486,7 @@ export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onSource
                                 <Text style={[muted, { flex: 1 }]}>
                                     {scopeLabel}
                                 </Text>
+                                {item && <CopyNoteId key={item.id} id={item.id} />}
                                 {!pending.current && (confirmMove ? <>
                                     {button('取消', () => setConfirmMove(false), '取消移动', false, true)}
                                     {button('确认移动', () => void persistDraft({ moveTo: destination, requireContent: true }), '确认移动', true, true)}

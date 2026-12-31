@@ -1,3 +1,4 @@
+import { globalNoteRpc } from './globalNote';
 import { relayTransportUrl } from '@/relay/localTransport';
 import { readSessionFilePreview } from '@/modules/common/readSessionFilePreview';
 import { logger } from '@/ui/logger'
@@ -740,7 +741,15 @@ export class ApiSessionClient extends EventEmitter {
 
     // The scheduler serializes ordinary automation prompts per session. Only
     // their actual Relay identities can authorize an active-turn supplement.
-    private automationInput?: { seq: number; id: string };
+    private automationInput?: { seq: number; id: string; noteRoute?: unknown };
+
+    async globalNote(command: object) {
+        const input = this.automationInput;
+        if (!input || !this.metadata?.automationTask) return { ok: false, error: 'note_route_unavailable' };
+        if (!this.socket.connected) return { ok: false, error: 'note_host_unavailable' };
+        return globalNoteRpc(input.noteRoute, this.sessionId, input.seq, input.id, command,
+            request => this.socket.timeout(12000).emitWithAck('rpc-call', request));
+    }
     // Dot sends can resume a new client without replaying the automation
     // prompt. These markers affect ordering only.
     private receivedDotInput = false;
@@ -754,7 +763,12 @@ export class ApiSessionClient extends EventEmitter {
         if (userResult.success) {
             if (seq !== undefined && messageID) {
                 const meta = userResult.data.meta;
-                if (meta?.sentFrom === 'happy-automation') this.automationInput = { seq, id: messageID };
+                if (meta?.sentFrom === 'happy-automation') {
+                    const noteRoute = isRecord(message) && isRecord(message.meta) ? message.meta.noteRoute : undefined;
+                    this.automationInput = { seq, id: messageID, noteRoute };
+                } else if (this.automationInput) {
+                    this.automationInput.noteRoute = undefined;
+                }
                 if (meta?.dotSendRequestId || meta?.dotTaskId) this.receivedDotInput = true;
             }
             const userMessage = seq === undefined ? userResult.data : { ...userResult.data, seq };

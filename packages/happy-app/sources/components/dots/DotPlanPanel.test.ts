@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { DotPlanPanel } from './DotPlanPanel';
 import type { DotTodoScope } from '@/sync/dotTodos';
 
+vi.mock('expo-clipboard', () => ({ setStringAsync: vi.fn() }));
 const rpc = vi.hoisted(() => vi.fn());
 vi.mock('react-native-mmkv', () => ({ MMKV: class extends Map {
     constructor() { super(); }
@@ -49,6 +50,11 @@ afterEach(() => {
 
 it('moves the original and unsaved edit together, replays a lost response, then moves back', async () => {
     await press('查看随记：记录');
+    const copy = vi.mocked((await import('expo-clipboard')).setStringAsync);
+    copy.mockResolvedValueOnce(true);
+    await press('复制随记 ID');
+    expect(copy).toHaveBeenCalledWith(id);
+    expect(button('复制随记 ID').findByType('Text').props.children).toBe('ID 已复制');
     await press('编辑随记');
     await type('编辑中');
     await press('转为全局');

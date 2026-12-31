@@ -12,9 +12,9 @@ import { AgyTurnCancelledError, AgyTurnUnconfirmedError } from './types';
 describe.runIf(process.platform !== 'win32')('AGY ACP over stdio', () => {
   let cwd: string;
   const backends: AgyAcpBackend[] = [];
-  const create = (conversationId?: string) => {
+  const create = (conversationId?: string, happyMcp?: { command: string; args: string[] }) => {
     const permission = vi.fn(async () => ({ decision: 'denied' as const }));
-    const backend = new AgyAcpBackend({ cwd, conversationId, permissionMode: 'default',
+    const backend = new AgyAcpBackend({ cwd, conversationId, happyMcp, permissionMode: 'default',
       permissionHandler: { handleToolCall: permission } });
     backends.push(backend);
     const messages: AgentMessage[] = [];
@@ -36,6 +36,17 @@ describe.runIf(process.platform !== 'win32')('AGY ACP over stdio', () => {
     await Promise.all(backends.splice(0).map(backend => backend.dispose()));
     vi.unstubAllEnvs();
     rmSync(cwd, { recursive: true, force: true });
+  });
+
+  it('mounts the current Happy bridge on both new and loaded sessions', async () => {
+    const command = process.execPath;
+    const first = create(undefined, { command, args: ['bridge', 'first'] }).backend;
+    await first.startSession();
+    const id = first.getConversationId()!;
+    await first.dispose(true);
+    await create(id, { command, args: ['bridge', 'wake'] }).backend.startSession();
+    expect(journal().filter(e => e.servers).map(e => e.servers)).toEqual(['first', 'wake'].map(label =>
+      [{ name: 'happy', command, args: ['bridge', label], env: [] }]));
   });
 
   it.each([['1.5.27', false], ['1.6.4', true], ['1.6.5', true], ['9.8.7', false]] as const)('uses ACP on %s and checks prompt handoff separately', async (version, handoff) => {

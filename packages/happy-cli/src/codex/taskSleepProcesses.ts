@@ -133,16 +133,21 @@ export async function taskRunnerProcessesIdle(
  * AGY additionally requires no other work matching its task or generation.
  */
 export async function taskBackendIdle(
-    scope: RunnerScope, backend: number | string | null, bridge?: { entrypoint: string; url: string },
+    scope: RunnerScope, backend: number | string | null, bridge?: { entrypoint: string; url: string; agy?: boolean },
 ): Promise<ProcessProbe> {
     const runnerPID = process.pid;
     // AGY can be idle with or without its native child. A job may already
     // have been reparented but still belong to the runner's process group.
-    if (process.platform === 'linux' && !isWin32HostOrTest() && !bridge && typeof backend !== 'string') {
+    if (process.platform === 'linux' && !isWin32HostOrTest() && (!bridge || bridge.agy) && typeof backend !== 'string') {
         try {
             const owned = await snapshotOwnedDescendants(runnerPID, scope);
-            const work = owned.find(entry => entry.pid !== backend);
-            if (work) return blocked('detached-task-process', work.pid);
+            for (const entry of owned) {
+                if (entry.pid === backend) continue;
+                if (bridge && backend !== null && (await readLiveProcess(entry.pid))?.parent === backend
+                    && await readFile(procPath(entry.pid) + '/cmdline', 'utf8') ===
+                        [process.execPath, '--no-warnings', '--no-deprecation', bridge.entrypoint, '--url', bridge.url, ''].join('\0')) continue;
+                return blocked('detached-task-process', entry.pid);
+            }
         } catch { return blocked('process-read', runnerPID); }
     }
     if (backend === null) return { idle: true };

@@ -1,3 +1,5 @@
+import { startHappyServer } from '@/claude/utils/startHappyServer';
+import { projectPath } from '@/projectPath';
 import { startImageDelivery } from '@/commands/deliver';
 import { redact } from 'happy-agent/automation';
 import { ensureSessionDeliveryCursor, readSessionDeliveryCursor } from '@/claude/sessionDeliveryCursor';
@@ -285,7 +287,10 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
   let selectedModel = opts.model;
   let selectedEffort: string | null | undefined = opts.effort;
 
+  const happyServer = metadata.automationTask ? await startHappyServer(session) : undefined;
+  const bridge = happyServer && { agy: true, entrypoint: path.join(projectPath(), 'dist', 'codex', 'happyMcpStdioBridge.mjs'), url: happyServer.url };
   const backend = new AgyAcpBackend({
+    happyMcp: bridge && { command: process.execPath, args: ['--no-warnings', '--no-deprecation', bridge.entrypoint, '--url', bridge.url] },
     cwd: process.cwd(), conversationId: initialConversationId, permissionMode: initialPermissionMode,
     permissionHandler, model: opts.model, effort: opts.effort, deliverSocket: imageDelivery.socketPath,
   });
@@ -694,7 +699,7 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
       };
     }
     return await taskSleep.requestManualSleep(() => {
-      if (thinking || backend.isBusy() || (params?.unused && backend.hasPendingTools())) return 'native-work';
+      if (thinking || happyServer?.busy() || backend.isBusy() || (params?.unused && backend.hasPendingTools())) return 'native-work';
       if (messageQueue.size() > 0 || session.hasPendingAttachments()) return 'pending-input';
       return undefined;
     }, params);
@@ -724,13 +729,13 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
       const signal = abortController.signal;
       if (taskSleep && sleepScope && await taskSleep.trySleep(
         () => !shouldExit && !signal.aborted && !thinking && messageQueue.size() === 0
-          && !backend.isBusy(),
+          && !happyServer?.busy() && !backend.isBusy(),
         async id => {
           const pid = backend.idleProcessPID();
           const noChildIdle = pid === undefined && backend.isIdleWithoutChild();
           if (pid === undefined && !noChildIdle) return false;
           if (!await backend.hasSavedConversation(id)) return false;
-          const processes = await taskBackendIdle(sleepScope, pid ?? null);
+          const processes = await taskBackendIdle(sleepScope, pid ?? null, bridge);
           if (!processes.idle) {
             logger.debug('[Task sleep] Process check declined', { reason: processes.reason, pid: processes.pid });
             return processes;
@@ -1046,6 +1051,7 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
     }
     unsubscribeQuota();
 
+    happyServer?.stop();
     taskSleep?.dispose();
     taskSleep?.cancelManual();
     backend.offMessage(onBackendMessage);

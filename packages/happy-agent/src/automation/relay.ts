@@ -114,12 +114,16 @@ export function recordMessageTransport(serverUrl: string, token: string): Requir
         communication: (session, input, beforeSend) => encryptedRpc(serverUrl, token, session.encryption, session.id + ':communication', input, beforeSend),
         steer: (session, input, beforeSend) => encryptedRpc(serverUrl, token, session.encryption, session.id + ':dot-steer', input, beforeSend),
         async send(session, requestID, text, model?: string, speed?: 'standard' | 'fast') {
+            // Keep the dispatch recipient out of model input and chat text.
+            const header = /^\[happy-note-v1 ([\w-]{1,128}) ([\da-f-]{36}) ([\da-f-]{36}) ([A-Za-z0-9+/]{43}=)\]\n/.exec(text);
+            const noteRoute = header && { workspaceSession: header[1], taskId: header[2], sendId: header[3], publicKey: header[4] };
+            if (header) text = text.slice(header[0].length);
             const content = encodeBase64(encrypt(session.encryption.key, session.encryption.variant, {
                 // The daemon has already verified and applied the launch selection.
                 // Only an explicitly validated continuation model may be carried here;
                 // permission mode and effort are never overridden by message metadata.
                 role: 'user', content: { type: 'text', text },
-                meta: { sentFrom: 'happy-automation', ...(speed ? { speed } : {}), ...(model ? { model, modelOneShot: true } : {}) },
+                meta: { sentFrom: 'happy-automation', ...(noteRoute ? { noteRoute } : {}), ...(speed ? { speed } : {}), ...(model ? { model, modelOneShot: true } : {}) },
             }));
             const { data } = await relayRequest(() => http.post<{ messages: { id: string; seq: number; localId: string }[] }>(`/v3/sessions/${encodeURIComponent(session.id)}/messages`, {
                 messages: [{ content, localId: `automation:${requestID}` }],

@@ -1,7 +1,7 @@
 /**
  * Happy MCP STDIO Bridge
  *
- * STDIO MCP server exposing title management.
+ * STDIO MCP server exposing the tools of the current session.
  * On invocation it forwards the tool call to an existing Happy HTTP MCP server
  * using the StreamableHTTPClientTransport.
  *
@@ -11,11 +11,11 @@
  * Note: This process must not print to stdout as it would break MCP STDIO.
  */
 
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { z } from 'zod';
+import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 
 function parseArgs(argv: string[]): { url: string | null } {
   let url: string | null = null;
@@ -57,38 +57,16 @@ async function main() {
     return client;
   }
 
-  // Create STDIO MCP server
-  const server = new McpServer({
-    name: 'Happy MCP Bridge',
-    version: '1.0.0',
-  });
-
-  // Forward Happy tools to the session's HTTP MCP server.
-  server.registerTool(
-    'change_title',
-    {
-      description: 'Change the title of the current chat session',
-      title: 'Change Chat Title',
-      inputSchema: {
-        title: z.string().describe('The new title for the chat session'),
-      },
-    },
-    async (args) => {
-      try {
-        const client = await ensureHttpClient();
-        const response = await client.callTool({ name: 'change_title', arguments: args });
-        // Pass-through response from HTTP server
-        return response as any;
-      } catch (error) {
-        return {
-          content: [
-            { type: 'text', text: `Failed to change chat title: ${error instanceof Error ? error.message : String(error)}` },
-          ],
-          isError: true,
-        };
-      }
+  // Mirror the session-specific tools, including read-only restrictions.
+  const server = new Server({ name: 'Happy MCP Bridge', version: '1.0.0' }, { capabilities: { tools: {} } });
+  server.setRequestHandler(ListToolsRequestSchema, async () => (await ensureHttpClient()).listTools());
+  server.setRequestHandler(CallToolRequestSchema, async request => {
+    try {
+      return await (await ensureHttpClient()).callTool(request.params);
+    } catch {
+      return { isError: true, content: [{ type: 'text', text: 'happy_mcp_unavailable' }] };
     }
-  );
+  });
 
   // Start STDIO transport
   const stdio = new StdioServerTransport();
