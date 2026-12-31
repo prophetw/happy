@@ -420,7 +420,7 @@ export function DotAboutPanel({ simple = false, machinesOpen, setMachinesOpen, c
     } : undefined;
     const dutyScope = '仅用于本 Dot 的对话与派单判断，不会自动附给派出的任务。';
     const workerVersion = dot.workerInstructionVersion ?? (dotWorkerInstruction ? 1 : -1);
-    const workerScope = '当前 Dot 派出的新任务会同时收到通用执行要求和这里的补充。首次派发时确定版本，不改变权限。留空保存即可清空。';
+    const workerScope = '仅补充本 Dot 新任务的通用执行要求，不改变权限。';
     const entries = {
         global: { title: '全局偏好', scope: '所有 Dot 都遵循的要求', source: globalInstructions },
         account: { title: '通用执行要求', scope: '所有 Dot 派出的任务都遵循', source: workerAccountInstructions },
@@ -533,8 +533,7 @@ export function DotAboutPanel({ simple = false, machinesOpen, setMachinesOpen, c
                 rebase: changed && !draft.requestId ? () => setEdit({ ...draft, original: instruction, error: undefined }) : undefined,
             } : undefined} />}
         {current && <DotInstructionDocument noteScope={noteScope} title={current.title}
-            scope={workerScope + (workerDraft ? '\n例如，修改 Dot 功能后，同步更新 Web 和 iOS' : '')
-                    + (workerVersion >= 0 ? '\n当前版本 · v' + workerVersion : '')}
+            scope={workerScope} version={workerVersion}
             saved={current.source.value?.text ?? ''} onClose={close}
             onEdit={current.edit && (() => { setReading(null); current.edit?.(); })}
             editLabel={'编辑' + current.title}

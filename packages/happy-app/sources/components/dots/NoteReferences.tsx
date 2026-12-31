@@ -57,6 +57,8 @@ export function NotePicker({ scope, privateAllowed, pick, close }: {
             {page?.items.map(note => <Pressable key={note.id} accessibilityRole="button" accessibilityLabel={'选择随记：' + title(note)}
                 onPress={() => pick(noteReference(note))} style={{ paddingVertical: 13, borderBottomWidth: 1, borderColor: colors.divider }}>
                 <NoteSuggestion note={note} />
+                {!!note.preview && note.preview !== title(note) && <Text numberOfLines={1}
+                    style={{ color: colors.textSecondary, paddingHorizontal: 12, marginTop: 4, fontSize: 13 }}>{note.preview}</Text>}
             </Pressable>)}
             {page?.nextOffset != null && <Pressable accessibilityRole="button" onPress={() => setOffset(page.nextOffset!)}>
                 <Text style={{ color: colors.textLink, padding: 12 }}>更多随记</Text></Pressable>}

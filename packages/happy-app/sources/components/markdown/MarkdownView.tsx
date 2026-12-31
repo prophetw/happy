@@ -26,6 +26,8 @@ import { parseMarkdownFileReference } from '@/utils/sessionFileLinks';
 import { storeSessionFilePreview } from '@/sync/sessionFilePreview';
 import type { DotWorkReportRequest } from '@/sync/dotsWorkspaceRead';
 
+type InlineRenderer = (text: string) => { text: string; children: React.ReactNode } | undefined;
+const InlineText = React.createContext<InlineRenderer | undefined>(undefined);
 const FileLinksEnabled = React.createContext(false);
 
 // Option type for callback
@@ -35,6 +37,7 @@ export type Option = {
 
 export const MarkdownView = React.memo((props: { 
     markdown: string;
+    renderInline?: InlineRenderer;
     preserveWhitespace?: boolean;
     onOptionPress?: (option: Option) => void;
     /** Exact command from the current host preview; never a new authorization. */
@@ -81,13 +84,13 @@ export const MarkdownView = React.memo((props: {
 
     const handleLongPress = React.useCallback(() => {
         try {
-            const textId = storeTempText(props.markdown);
+            const textId = storeTempText(props.renderInline?.(props.markdown)?.text ?? props.markdown);
             router.push(`/text-selection?textId=${textId}`);
         } catch (error) {
             console.error('Error storing text for selection:', error);
             Modal.alert('Error', 'Failed to open text selection. Please try again.');
         }
-    }, [props.markdown, router]);
+    }, [props.markdown, props.renderInline, router]);
     const renderBlocks = () => {
         const gallery: PreviewItem[] = [];
         const targets = blocks.map(block => {
@@ -113,7 +116,8 @@ export const MarkdownView = React.memo((props: {
                     } else if (block.type === 'numbered-list') {
                         return <RenderNumberedListBlock items={block.items} key={index} first={index === 0} last={index === blocks.length - 1} selectable={selectable} onLinkPress={handleLinkPress} />;
                     } else if (block.type === 'code-block') {
-                        return <RenderCodeBlock content={block.content} language={block.language} key={index} first={index === 0} last={index === blocks.length - 1} selectable={selectable} />;
+                        const inline = props.renderInline?.(block.content);
+                        return <RenderCodeBlock content={inline?.text ?? block.content} inline={inline?.children} language={block.language} key={index} first={index === 0} last={index === blocks.length - 1} selectable={selectable} />;
                     } else if (block.type === 'mermaid') {
                         return <View key={index} {...(Platform.OS === 'web' ? ({ dataSet: { mdBlock: 'code', mdLang: 'mermaid', mdSource: block.content } } as any) : {})}><MermaidRenderer content={block.content} /></View>;
                     } else if (block.type === 'options') {
@@ -131,7 +135,9 @@ export const MarkdownView = React.memo((props: {
     }
 
     const renderContent = () => (
-        <FileLinksEnabled.Provider value={Boolean(props.sessionId)}>{renderBlocks()}</FileLinksEnabled.Provider>
+        <FileLinksEnabled.Provider value={Boolean(props.sessionId)}>
+            {props.renderInline ? <InlineText.Provider value={props.renderInline}>{renderBlocks()}</InlineText.Provider> : renderBlocks()}
+        </FileLinksEnabled.Provider>
     );
 
     if (props.externalCopyHandler || !markdownCopyV2) {
@@ -208,7 +214,7 @@ function RenderNumberedListBlock(props: { items: { number: number, depth: number
     );
 }
 
-function RenderCodeBlock(props: { content: string, language: string | null, first: boolean, last: boolean, selectable: boolean }) {
+function RenderCodeBlock(props: { content: string, inline?: React.ReactNode, language: string | null, first: boolean, last: boolean, selectable: boolean }) {
     const [isHovered, setIsHovered] = React.useState(false);
 
     const copyCode = React.useCallback(async () => {
@@ -235,11 +241,8 @@ function RenderCodeBlock(props: { content: string, language: string | null, firs
                 contentContainerStyle={{ paddingHorizontal: 16, paddingVertical: 16 }}
             >
                 <View {...(Platform.OS === 'web' ? ({ dataSet: { mdCodeBody: '1' } } as any) : {})}>
-                    <SimpleSyntaxHighlighter
-                        code={props.content}
-                        language={props.language}
-                        selectable={props.selectable}
-                    />
+                    {props.inline ? <Text selectable={props.selectable} style={style.code}>{props.inline}</Text>
+                        : <SimpleSyntaxHighlighter code={props.content} language={props.language} selectable={props.selectable} />}
                 </View>
             </HorizontalScrollView>
             <View
@@ -350,11 +353,13 @@ function RenderOptionsBlock(props: {
 
 function RenderSpans(props: RenderSpanProps) {
     const fileLinks = React.useContext(FileLinksEnabled);
+    const inline = React.useContext(InlineText);
     return (<>
         {props.spans.map((span, index) => {
             const dataSet = Platform.OS === 'web' ? markdownSpanDataSet(span) : undefined;
             const webData = dataSet ? ({ dataSet } as any) : {};
-            if (span.url) {
+            const rendered = inline?.(span.text);
+            if (span.url && !rendered) {
                 const isLink = isHttpMarkdownLink(span.url) || markdownSessionId(span.url) !== null
                     || (fileLinks && parseMarkdownFileReference(span.url) !== null);
                 return (
@@ -376,7 +381,7 @@ function RenderSpans(props: RenderSpanProps) {
                     </Text>
                 );
             } else {
-                return <Text key={index} selectable={props.selectable} {...webData} style={[props.baseStyle, span.styles.map(s => style[s])]}>{span.text}</Text>
+                return <Text key={index} selectable={props.selectable} {...webData} style={[props.baseStyle, span.styles.map(s => style[s])]}>{rendered?.children ?? span.text}</Text>
             }
         })}
     </>)

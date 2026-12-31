@@ -13,8 +13,8 @@ export function AccountInstructionDocument({ account, kind, source, noteScope, i
     const global = kind === 'global';
     const limit = global ? DOT_GLOBAL_INSTRUCTIONS_MAX_LENGTH : DOT_WORKER_INSTRUCTIONS_MAX_LENGTH;
     const label = global ? '全局偏好' : '通用执行要求';
-    const description = global ? '所有 Dot 从下一轮起遵循，用于回复和安排任务，不会自动附给派出的任务。'
-        : '所有 Dot 派出的新任务都遵循。首次派发时确定版本，不改变权限。';
+    const description = global ? '所有 Dot 从下一轮起遵循，不自动附给派出的任务。'
+        : '适用于所有 Dot 首次派发的新任务，不改变权限。';
     const [draft, setDraft] = React.useState<Draft>();
     const [message, setMessage] = React.useState('');
     const [saving, setSaving] = React.useState(false);
@@ -49,7 +49,7 @@ export function AccountInstructionDocument({ account, kind, source, noteScope, i
     };
     const notice = value === null ? '读取失败，请重试。' : !value ? '正在读取…' : message;
     return <DotInstructionDocument title={label} noteScope={noteScope} saved={value?.text ?? draft?.base.text ?? ''}
-        notice={notice} scope={description + '留空保存即可清空。' + (value && value.version >= 0 ? ' · v' + value.version : '')}
+        notice={notice} scope={description} version={value?.version}
         onClose={close} onCancel={() => { setDraft(undefined); setMessage(''); }}
         editLabel={value === null ? '重新读取' : '编辑' + label} blocked={value === undefined}
         onEdit={() => { if (!value) reload(); else { setMessage(''); setDraft({ base: value, text: value.text }); } }}
