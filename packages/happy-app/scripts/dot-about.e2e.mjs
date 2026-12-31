@@ -118,7 +118,7 @@ try {
         if (live?.startsWith('https:')) {
             const cdp = await context.newCDPSession(page);
             await cdp.send('Browser.grantPermissions', {
-                permissions: ['localNetworkAccess'], origin: new URL(live).origin,
+                permissions: ['localNetworkAccess', 'loopbackNetwork'], origin: new URL(live).origin,
                 browserContextId: (await cdp.send('Target.getTargetInfo')).targetInfo.browserContextId,
             });
         }
