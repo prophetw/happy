@@ -1,3 +1,4 @@
+import { DotDispatchDetail } from './DotDispatchDetail';
 import { DotDispatchContext, type DispatchInput } from './DotDispatchContext';
 import { ChatNoteScope } from './NoteReferences';
 import type { ReferenceDraft } from './noteReference';
@@ -311,7 +312,10 @@ export function DotSessionContent({ session, metadata, active, children, search,
     // present a second modal while the first is still being dismissed.
     const [searchTask, setSearchTask] = React.useState<{ id: string; title: string }>();
     const workSheetRow = selectedTask ?? (workView ? selectedRow : undefined) ?? (searchTask?.id === taskId ? searchTask : undefined);
+    const [dispatch, setDispatch] = React.useState<{ scope: object; task: string }>();
+    const showingDispatch = dispatch?.scope === memoryBinding && dispatch.task === selectedTask?.id && own && !retired;
     const closeWorkTask = () => {
+        setDispatch(undefined);
         setTaskId(null);
         setSearchTask(undefined);
         if (workView) void data.selectWorkTask();
@@ -1323,6 +1327,18 @@ export function DotSessionContent({ session, metadata, active, children, search,
             {!workView.followTotal && !workView.currentTotal && !workView.attentionTotal && <Text style={muted}>暂无当前工作</Text>}
         </>}
     </>;
+    const instructionsPanel = selectedTask?.workerInstructions && <View testID="dot-work-worker-instructions" style={{ gap: 8, padding: 12, borderRadius: 10, backgroundColor: colors.surfaceHigh }}>
+        <Text accessibilityRole="header" style={heading}>本次任务的执行要求</Text>
+        <Text style={muted}>以下内容在任务首次派发时确定，不改变权限或执行范围。</Text>
+        {selectedTask.workerInstructions.account && <View style={{ gap: 4 }}>
+            <Text style={muted}>通用执行要求 · v{selectedTask.workerInstructions.account.version}</Text>
+            <Text testID="dot-work-worker-instructions-account" selectable style={body}>{selectedTask.workerInstructions.account.text}</Text>
+        </View>}
+        {selectedTask.workerInstructions.dot && <View style={{ gap: 4 }}>
+            <Text style={muted}>本 Dot 执行要求 · v{selectedTask.workerInstructions.dot.version}</Text>
+            <Text testID="dot-work-worker-instructions-dot" selectable style={body}>{selectedTask.workerInstructions.dot.text}</Text>
+        </View>}
+    </View>;
     const config = selectedTask?.dispatchOptions;
     const selectionText = selectedTask && (selectedTask.dispatchSelection || !simple && (config || selectedTask.dispatchSource || selectedTask.createRequestID))
         ? [dispatchReceiptText(selectedTask), [
@@ -1602,10 +1618,17 @@ export function DotSessionContent({ session, metadata, active, children, search,
             {action('管理所有工作区', () => { setShowDeliveries(false); router.push('/settings/project-workspaces'); })}
             {deliveries}
         </>, undefined, true)}
-        {workMenu || workSheetRow && (selectedTask ? active || taskRouteAfterDismiss : active) && sheet(workLabel(selectedTask?.title ?? workSheetRow.title) || '工作项', () => { closeWorkTask(); setTaskRouteAfterDismiss(null); }, selectedTask ? <>
+        {workMenu || workSheetRow && (selectedTask ? active || taskRouteAfterDismiss : active) && sheet(workLabel(selectedTask?.title ?? workSheetRow.title) || '工作项', () => { closeWorkTask(); setTaskRouteAfterDismiss(null); }, selectedTask && showingDispatch ?
+            <DotDispatchDetail key={selectedTask.id} workspace={metadata.workspaceSessionId}
+                binding={{ workspaceId: metadata.workspaceId, dotId: metadata.dotId, dotSessionId: session.id, taskId: selectedTask.id }}
+                execution={selectedTask.executionSessionId} selection={selectionText ?? dispatchReceiptText(selectedTask)}
+                instructions={instructionsPanel} body={body} muted={muted} heading={heading} surface={colors.surfaceHigh}
+                current={() => !!memoryIsCurrent() && selectedWorkId.current === selectedTask.id}
+                action={action} back={() => setDispatch(undefined)} /> : selectedTask ? <>
             <Text accessibilityLiveRegion="polite" style={body}>{selectedTask.workspaceCreation && !selectedTask.review ? '执行结果 · ' : ''}{selectedTask.inbox?.message ? '聊天摘录' : selectedTask.inbox ? '已回报' : cancelInFlight(selectedTask) ? '取消中' : testloopWorkStatus(selectedTask)}</Text>
             {staleWorkNotice}
             <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+                {own && !retired && !selectedTask.inbox?.message && action('派发详情', () => setDispatch({ scope: memoryBinding, task: selectedTask.id }))}
                 {inboxActions(selectedTask)}
                 {canLocate && action('查看派发上下文', () => setLookup({ task: selectedTask.id }), !available || looking || !data.ready)}
                 {selectedTask.inbox?.message && action('查看原文', () => openTaskRoute({
@@ -1695,18 +1718,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
                     {item.resultExcerpt ? `\n${item.resultExcerpt.slice(0, 240)}` : ''}
                 </Text>)}
             </View>}
-            {selectedTask.workerInstructions && <View testID="dot-work-worker-instructions" style={{ gap: 8, padding: 12, borderRadius: 10, backgroundColor: colors.surfaceHigh }}>
-                <Text accessibilityRole="header" style={heading}>本次任务的执行要求</Text>
-                <Text style={muted}>以下内容在任务首次派发时确定，不改变权限或执行范围。</Text>
-                {selectedTask.workerInstructions.account && <View style={{ gap: 4 }}>
-                    <Text style={muted}>通用执行要求 · v{selectedTask.workerInstructions.account.version}</Text>
-                    <Text testID="dot-work-worker-instructions-account" selectable style={body}>{selectedTask.workerInstructions.account.text}</Text>
-                </View>}
-                {selectedTask.workerInstructions.dot && <View style={{ gap: 4 }}>
-                    <Text style={muted}>本 Dot 执行要求 · v{selectedTask.workerInstructions.dot.version}</Text>
-                    <Text testID="dot-work-worker-instructions-dot" selectable style={body}>{selectedTask.workerInstructions.dot.text}</Text>
-                </View>}
-            </View>}
+            {instructionsPanel}
             {!selectedTask.review && selectedTask.queueReason && <Text style={muted}>排队原因：{testloopWorkQueueReason(selectedTask.queueReason)}</Text>}
             {!compactPanel && taskDetails}
             {(selectedTask.waitingSince != null || selectedTask.timing?.admittedAt != null || selectedTask.timing?.startedAt != null)
@@ -1757,7 +1769,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
         </> : <>
             <Text accessibilityLiveRegion="polite" style={muted}>{data.refreshing ? '正在读取工作详情…' : workError || (searchTask ? '工作详情暂不可用，请重新读取。' : '正在读取工作详情…')}</Text>
             {(workError || searchTask && !data.refreshing) && action('重试读取详情', () => void data.selectWorkTask(workSheetRow.id), data.refreshing)}
-        </>, selectedTask ? { visible: active && !taskRouteAfterDismiss, footer: narrowIos && <>{selectedWorkActions}{selectedWorkFeedback}</>, onDismiss: () => {
+        </>, selectedTask ? { visible: active && !taskRouteAfterDismiss, footer: narrowIos && !showingDispatch && <>{selectedWorkActions}{selectedWorkFeedback}</>, onDismiss: () => {
             if (!taskRouteAfterDismiss) return;
             setTaskRouteAfterDismiss(null);
             closeWorkTask();

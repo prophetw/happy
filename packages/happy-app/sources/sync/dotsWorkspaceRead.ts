@@ -420,3 +420,39 @@ export async function readDotWorkDiscardTarget(sessionId:string,requestId:string
         throw Error('WORKSPACE_TASK_DISCARD_BINDING');
     return parsed.data;
 }
+
+const dispatchRound = z.object({
+    id: z.string().uuid(), kind: z.enum(['initial', 'supplement', 'continue']), primary: z.boolean(),
+    at: z.string(), state: z.string(), total: z.number().int().nonnegative(), instructionChars: z.number().optional(),
+    preview: z.string().max(120), preference: z.boolean(), criteriaRevision: z.number().optional(),
+    model: z.string().optional(), speed: z.string().optional(),
+    index: z.number().int().nonnegative(), count: z.number().int().positive(),
+    previous: z.string().uuid().optional(), next: z.string().uuid().optional(),
+    notes: z.array(z.object({ id: z.string().uuid(), revision: z.number().int().positive().optional(), failed: z.literal(true).optional() })),
+    sessionId: z.string().regex(/^[\w-]{1,128}$/).optional(), turn: z.string().optional(),
+    position: z.object({ seq: z.number().int().positive(), messageId: z.string().optional() }).optional(),
+    after: z.number().int().positive().optional(),
+});
+export type DispatchRound = z.infer<typeof dispatchRound>;
+const dispatchReply = workBinding.extend({ action: z.literal('work-dispatch'), sendId: z.string().uuid().optional(),
+    offset: z.number().optional(), round: z.unknown() });
+
+async function dispatchRead(session: string, binding: DotWorkReportRequest, requestId: string, sendId?: string, offset?: number) {
+    const data = dispatchReply.parse(await requestWorkspaceRead(session,
+        { schemaVersion: 1, action: 'work-dispatch', ...binding, requestId, sendId, offset }));
+    if (data.workspaceId !== binding.workspaceId || data.dotId !== binding.dotId || data.dotSessionId !== binding.dotSessionId
+        || data.taskId !== binding.taskId || data.requestId !== requestId || data.sendId !== sendId || data.offset !== offset)
+        throw new Error('dots_dispatch_unconfirmed');
+    return data.round;
+}
+export async function readDispatch(session: string, binding: DotWorkReportRequest, requestId: string, sendId?: string) {
+    const round = dispatchRound.nullable().parse(await dispatchRead(session, binding, requestId, sendId));
+    if (sendId && round?.id !== sendId) throw new Error('dots_dispatch_unconfirmed');
+    return round;
+}
+export async function readDispatchPage(session: string, binding: DotWorkReportRequest, requestId: string, round: DispatchRound, offset: number) {
+    const page = z.object({ id: z.literal(round.id), offset: z.literal(offset), total: z.literal(round.total),
+        text: z.string().min(1).max(16000) }).parse(await dispatchRead(session, binding, requestId, round.id, offset));
+    if (offset + page.text.length > page.total) throw new Error('dots_dispatch_unconfirmed');
+    return page.text;
+}
