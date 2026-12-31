@@ -4,6 +4,7 @@ import {
     buildObservablePromptSegments,
     collectAttentionItems,
     evaluateNoteAudit,
+    restrictionExcerpts,
     segmentWorkerSuffix,
 } from './dispatchPromptSegments';
 
@@ -99,6 +100,16 @@ describe('dispatchPromptSegments', () => {
         const segs = segmentWorkerSuffix(suffix);
         expect(segs.map(s => s.text).join('')).toBe(suffix);
         expect(segs.map(s => s.source)).toEqual(['worker_unclassified', 'worker_checkout_rule']);
+    });
+
+    it('keeps scope wording under its observed source, including negation and redispatch', () => {
+        expect(restrictionExcerpts([['用户', '重新派一次'], ['交办', '禁止使用工具。'], ['账号', undefined]]))
+            .toEqual([{ source: '交办', excerpt: '禁止使用工具' }]);
+        expect(restrictionExcerpts([['用户', '不要禁用工具。仅禁止 Shell'], ['Dot', '只读']]))
+            .toEqual([{ source: '用户', excerpt: '不要禁用工具。仅禁止 Shell' }, { source: 'Dot', excerpt: '只读' }]);
+        expect(restrictionExcerpts([['历史', undefined]])).toEqual([]);
+        const suffix = '\n\n【任务收尾回报】规则\n\n【Worker 执行环境】本机';
+        expect(segmentWorkerSuffix(suffix).map(s => s.source)).toEqual(['worker_closeout_rule', 'worker_environment']);
     });
 
     it('never marks missing tool calls as not read or failed', () => {

@@ -15,6 +15,7 @@ export type PromptSegmentSource =
     | 'worker_delivery_rule'
     | 'worker_workspace_report'
     | 'worker_closeout_rule'
+    | 'worker_environment'
     | 'worker_unclassified'
     | 'unclassified';
 
@@ -48,6 +49,7 @@ const WORKER_HEADERS: Array<{ marker: string; source: PromptSegmentSource; label
     { marker: '\n\n【本单交付】', source: 'worker_delivery_rule', label: 'Worker 附加 · 本单交付规则' },
     { marker: '\n\n【主干交付】', source: 'worker_delivery_rule', label: 'Worker 附加 · 主干交付规则' },
     { marker: '\n\n【原任务卡回报】', source: 'worker_workspace_report', label: 'Worker 附加 · 原任务卡回报要求' },
+    { marker: '\n\n【Worker 执行环境】', source: 'worker_environment', label: 'Worker 附加 · 执行机与工作目录' },
     { marker: '\n\n【任务收尾回报】', source: 'worker_closeout_rule', label: 'Worker 附加 · 任务收尾回报要求' },
 ];
 
@@ -282,6 +284,21 @@ export function buildObservablePromptSegments(params: {
     };
 }
 
+// Surface the actual wording (including negations and quotations). This is never
+// used to decide permissions or to attribute authorship to a previous turn.
+export function restrictionExcerpts(sources: [string, string | undefined][]) {
+    const terms = /工具|shell|命令|只读|禁止|不得|不许|不要|只(?:能|看|回答)|仅(?:凭|依据|根据|用|限|回答)|不(?:改|修改|读取)|read.only|no tools/i;
+    return sources.flatMap(([source, text]) => {
+        if (!text) return [];
+        const matches = text.replace(/\[\[随记:(?:global|dot):[\da-f-]+\]\]/gi, '〔随记引用〕').split(/[。！？\n]/).filter(line => terms.test(line)).slice(0, 3);
+        if (!matches.length) return [];
+        return [{ source, excerpt: matches.map(line => {
+            const start = Math.max(0, line.search(terms) - 60);
+            return (start ? '…' : '') + line.slice(start, start + 160).trim() + (line.length > start + 160 ? '…' : '');
+        }).join('。') }];
+    });
+}
+
 export type NoteAuditStatus = 'ok' | 'partial_failed' | 'failed' | 'unconfirmed';
 
 export type NoteAuditItem = {
@@ -322,7 +339,7 @@ export function evaluateNoteAudit(
                 call?.called && '已调用 dot_plan_read',
                 '曾读取成功' + (revision ? ` · revision ${revision}` : ''),
                 call?.revision && note.revision && note.revision !== call.revision && `宿主最近成功 · revision ${note.revision}`,
-                '后续读取失败',
+                '也有读取失败记录，先后未知',
             ].filter(Boolean).join(' · '),
             evidenceLines: lines,
         };

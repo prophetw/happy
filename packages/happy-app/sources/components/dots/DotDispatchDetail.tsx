@@ -9,6 +9,7 @@ import {
     buildObservablePromptSegments,
     collectAttentionItems,
     evaluateNoteAudit,
+    restrictionExcerpts,
     sectionDisplayMeta,
     type PromptSegment,
     type PromptSegmentSource,
@@ -141,6 +142,7 @@ function useDispatchPalette() {
             case 'worker_checkout_rule':
             case 'worker_delivery_rule':
             case 'worker_workspace_report':
+            case 'worker_environment':
             case 'worker_closeout_rule':
             case 'worker_unclassified':
                 return { accent: dark ? '#FB923C' : '#C2410C', bg: dark ? 'rgba(251,146,60,0.08)' : 'rgba(194,65,12,0.05)', tagBg: dark ? 'rgba(251,146,60,0.18)' : 'rgba(194,65,12,0.12)' };
@@ -670,6 +672,15 @@ export function DotDispatchDetail(props: Props) {
 
         // Node 2: Dot actual delegation
         const delegationChars = delegationSec?.chars ?? currentRound.instructionChars;
+        const delegationText = delegationSec && (sectionTexts[`sec-delegation-${delegationSec.start}`]
+            ?? (raw.length >= delegationSec.end ? raw.slice(delegationSec.start, delegationSec.end) : undefined));
+        const layers = currentRound.primary ? task?.workerInstructions : undefined;
+        const excerpts = restrictionExcerpts([
+            ['本轮用户原话', origin?.source === 'user' ? originMessage?.text : undefined],
+            [delegationText ? 'Dot 交办' : 'Dot 交办摘要', delegationText ?? (delegationChars ? currentRound.preview : undefined)],
+            ['账号接单指令', layers?.account?.text],
+            ['本 Dot 接单指令', layers?.dot?.text],
+        ]);
         const deltaFromUser = originMessage && delegationChars !== undefined
             ? delegationChars - originMessage.text.length : undefined;
         const delegationTone: NodeTone = delegationChars !== undefined ? 'ok' : currentRound.total > 0 ? 'unknown' : 'warning';
@@ -749,7 +760,7 @@ export function DotDispatchDetail(props: Props) {
         const notesBadge = !noteAudits.length
             ? { label: '无引用', tone: 'ok' as const }
             : failNotes > 0 ? { label: `${failNotes} 失败`, tone: 'error' as const }
-            : partialFailNotes > 0 ? { label: '曾成功·后失败', tone: 'warning' as const }
+            : partialFailNotes > 0 ? { label: '成功与失败均有记录', tone: 'warning' as const }
             : unconfirmedNotes > 0 ? { label: `${unconfirmedNotes} 无法确认`, tone: 'warning' as const }
             : { label: `${okNotes} 读取成功`, tone: 'ok' as const };
         const notesSummary = !noteAudits.length
@@ -759,7 +770,7 @@ export function DotDispatchDetail(props: Props) {
             : [
                 `共 ${noteAudits.length} 条全局随记`,
                 okNotes > 0 && `${okNotes} 条读取成功`,
-                partialFailNotes > 0 && `${partialFailNotes} 条曾成功后续失败`,
+                partialFailNotes > 0 && `${partialFailNotes} 条有成功和失败记录`,
                 failNotes > 0 && `${failNotes} 条读取失败`,
                 unconfirmedNotes > 0 && `${unconfirmedNotes} 条无法确认是否读取`,
             ].filter(Boolean).join(' · ');
@@ -837,6 +848,14 @@ export function DotDispatchDetail(props: Props) {
                             （{deltaFromUser! >= 0 ? '+' : ''}{deltaFromUser} 字符）
                         </Text>
                     )}
+                    <View testID="dispatch-restriction-sources" style={{ gap: 4 }}>
+                        <Text style={[body, { fontWeight: '600' }]}>限制来源核对</Text>
+                        {excerpts.map(({ source, excerpt }) =>
+                            <Text selectable key={source} style={body}>{source} · {excerpt}</Text>)}
+                        <Text style={muted}>{excerpts.length
+                            ? '仅列已加载原文中的相关措辞。引用、否定和重派需结合原对话核对，未证实的来源未知。'
+                            : '限制来源未知。可展开交办正文并核对原对话。'}</Text>
+                    </View>
                     {!!currentRound.preview && (
                         <Text selectable style={body}>
                             摘要：{currentRound.preview}{(delegationChars ?? currentRound.total) > currentRound.preview.length ? '…' : ''}
@@ -1007,7 +1026,7 @@ export function DotDispatchDetail(props: Props) {
                                 : audit.status === 'partial_failed' ? 'warning' : 'unknown';
                             const nLabel = audit.status === 'ok' ? '读取成功'
                                 : audit.status === 'failed' ? '读取失败'
-                                : audit.status === 'partial_failed' ? '曾成功·后失败' : '无法确认';
+                                : audit.status === 'partial_failed' ? '成功与失败均有记录' : '无法确认';
                             return <View key={audit.id} style={{
                                 gap: 4, padding: 9, borderRadius: 8, backgroundColor: colors.surface,
                                 borderWidth: 1, borderColor: tone[nTone].border,
