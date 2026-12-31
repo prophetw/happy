@@ -599,7 +599,10 @@ it('dispatches after the last conflicting legacy check settles, within the same 
 
         last.release();
         await until(() => f.state('after-last-check-send') === 'running');
-        expect(f.messages(next.sessionID).filter(message => message.localId)).toHaveLength(1);
+        const inputs = f.messages(next.sessionID).filter(message => message.localId);
+        expect(inputs).toHaveLength(1);
+        expect(inputs[0].content.content.text).toContain('after-last-check-send.txt\n\n【Worker 执行环境】');
+        expect(inputs[0].content.content.text).toContain(JSON.stringify(next.ws.cwd));
         expect(backgroundErrors).toEqual([]);
         f.release('after-last-check-send');
         await until(() => existsSync(join(f.repo, 'after-last-check-send.txt')));
