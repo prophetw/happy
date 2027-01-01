@@ -12,6 +12,12 @@
 
 ### Worker 系统定时维护
 
+看到 `LATEST_SWITCH_UNCONFIRMED` 和 `deletedBytes=0` 时先区分两个维护目录。系统定时器只审核 `/var/lib/happy-automation-maintenance` 内按 status.json 修改时间选出的最新切换。Linux 受限套接字发布的 quick-worker 记录在 `~/.local/state/happy-worker-maintenance`。两边的状态、验收和回退凭据不可互认。
+
+1. 以 dev 执行 `python3 -I -B deploy/automation/worker-release.py --live`。核对系统单元 PID、在服目录、全局 CLI、连接、对应发布的 summary.json 和最新成功 attempt 的 status.json。锁忙时等发布结束重查。
+2. 在已校验的系统工具目录只读运行 `python3 -I -B worker-release.py --recovery-plan --keep 2`，另核对系统侧最新计划是否在服、是否已稳定 300 秒、是否有绑定本次切换的独立验收、冷备及可用的原版和候选读取器。缺一项即保留。预览的 review 仅列重复快照，不能据此推算轮换量。
+3. 演练使用隔离的私有副本。逐项核对 manifest.json 的文件集和摘要，使用该队列单独保管的密钥和计划绑定的两个读取器运行原包 queue-check.mjs 的 cold-baseline，对比 queue-validation.json 及 queue-after.json 的任务和工作区保留数。不得向快照写入密钥、用当前版本代替缺失的读取器，或把在线健康检查当成恢复证明。用户态版本另在 TestLoop 固定维护包运行 `node scripts/dot-lifecycle.mjs preview --worker-releases` 核对在服、两个回退版本及引用阻塞。
+
 仅系统维护员安装。持原四把发布锁，将经主干摘要复核的 worker-release.py 和 site-99-55/worker-release-switch.py 固定为 /usr/local/lib/happy-worker-recovery 下同级文件，与 SHA256SUMS 一起由 root 独占写入。不得从用户仓、用户虚拟环境或可写链接启动系统任务。将 deploy/automation/happy-worker-recovery.service 和同名 timer 安装为系统单元，复核后启用 timer。每小时 07 和 37 分检查，持锁冲突时记录 RELEASE_LOCK_BUSY，后续自动重试。
 
 先核对实际 Worker 进程、CLI 及重启路径。独立验收与隔离恢复演练均通过后，由维护员在对应 attempt 目录保存 recovery-acceptance.json。acceptance 和 restore 均为 passed，planSHA256、statusSHA256、manifestSHA256 分别对应计划、切换结果和冷备清单的原始字节。只读演练须在隔离副本中使用原读取器和候选读取器，以普通用户执行。检查 journalctl -u happy-worker-recovery.service、timer 的 LastTriggerUSec 和未受影响的进程。未确认材料保持原状，禁止用本流程清理旧镜像、仓库、Relay 业务备份或未绑定的历史目录。
