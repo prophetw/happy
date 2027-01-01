@@ -24,6 +24,7 @@ import {
     SERVER_SETTINGS_DEEP_LINK,
     ANDROID_APK,
     getWebEntries,
+    windowsDownload,
     normalizeMobileRelayUrl,
     parseAccountPairingLink,
 } from '@/sync/mobileConnect';
@@ -205,12 +206,12 @@ function fileSize(bytes: number) {
     return (bytes / 1_000_000).toFixed(1) + ' MB';
 }
 
-function DownloadLink({ url, label, testID, secondary = false }: {
-    url: string; label: string; testID: string; secondary?: boolean;
+function DownloadLink({ url, label, testID, filename, secondary = false }: {
+    url: string; label: string; testID: string; filename?: string; secondary?: boolean;
 }) {
     const { theme } = useUnistyles();
     return (
-        <a href={url} data-testid={testID} style={{ textDecoration: 'none' }}>
+        <a href={url} download={filename} data-testid={testID} style={{ textDecoration: 'none' }}>
             <View style={secondary ? stylesheet.linkButtonSecondary : stylesheet.linkButton}>
                 <Ionicons name="download-outline" size={16} color={secondary ? theme.colors.text : theme.colors.button.primary.tint} />
                 <Text style={secondary ? stylesheet.linkButtonSecondaryText : stylesheet.linkButtonText}>{label}</Text>
@@ -228,6 +229,7 @@ export default function ConnectMobileScreen() {
 }
 
 function ConnectMobileWeb() {
+    const download = windowsDownload(windows);
     const { theme } = useUnistyles();
     const styles = stylesheet;
     const router = useRouter();
@@ -436,12 +438,16 @@ function ConnectMobileWeb() {
                                     <Ionicons name="logo-windows" size={21} color="#1685DB" />
                                     <Text style={styles.platformTitle}>Windows x64</Text>
                                 </View>
-                                <Text style={styles.bodyText}>{windows.version} · {fileSize(windows.zip.bytes)}</Text>
+                                <Text style={styles.bodyText}>构建 {windows.buildNumber} · {fileSize(download.bytes)}</Text>
                                 <View style={styles.row}>
-                                    <DownloadLink url={windows.zip.url} label="下载 Windows ZIP" testID="windows-zip" />
+                                    {download.filename && (
+                                        <DownloadLink url={download.url} filename={download.filename} label="下载 HappySetup.exe" testID="windows-installer" />
+                                    )}
+                                    <DownloadLink url={windows.zip.url} label="下载 Windows ZIP" testID="windows-zip" secondary={!!download.filename} />
                                 </View>
-                                <Text selectable style={styles.bodyText}>解压后在 happy-win 中双击 Install-Happy-Windows.cmd。首次或配对不完整时显示本机引导，配置完成后直达正式 Web。升级请沿用原安装目录。</Text>
-                                <Text selectable style={styles.bodyText}>本机配置：双击解压或安装目录的 Open-Happy-Console.cmd，或在这台电脑上打开「设置 → Windows 本机配置」。</Text>
+                                <Text selectable style={styles.bodyText}>{download.filename
+                                    ? '运行 HappySetup.exe 即可安装，无需管理员权限。安装完成后会自动打开 Happy，引导你登录并连接本机。'
+                                    : '解压后在 happy-win 中双击 Install-Happy-Windows.cmd，按引导完成本机配置。'}</Text>
                                 <View style={styles.divider} />
                                 <View style={styles.row}>
                                     <DownloadLink url={windows.wsl.url} label="可选 WSL2 组件" testID="windows-wsl" secondary />

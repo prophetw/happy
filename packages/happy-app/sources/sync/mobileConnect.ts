@@ -2,6 +2,14 @@ import { normalizeServerUrl } from '@slopus/happy-wire/serverUrl';
 import { decodeBase64 } from '@/encryption/base64';
 import { getPublicRelayUrl, isLoopbackServerUrl } from './serverConfig';
 
+type WindowsFile = { url: string; bytes: number };
+
+export function windowsDownload(release: { installer?: WindowsFile; zip: WindowsFile }) {
+    return release.installer
+        ? { ...release.installer, filename: 'HappySetup.exe' }
+        : { ...release.zip, filename: undefined };
+}
+
 export interface WebEntry {
     key: string;
     label: string;

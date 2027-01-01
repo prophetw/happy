@@ -12,6 +12,7 @@ vi.mock('react-native-mmkv', () => ({ MMKV: class {
 import {
     ANDROID_APK,
     getWebEntries,
+    windowsDownload,
     SERVER_SETTINGS_DEEP_LINK,
     normalizeMobileRelayUrl,
     parseAccountPairingLink,
@@ -74,6 +75,13 @@ describe('mobileConnect helpers (existing mobile build compatible)', () => {
             expect(entry.url).not.toContain('desktop-8ut4p0p');
             expect(parseAccountPairingLink(entry.url).ok).toBe(false);
         }
+    });
+
+    it('uses the versioned installer URL with a stable download name and supports legacy ZIP releases', () => {
+        const zip = { url: 'https://example.org/old.zip', bytes: 100 };
+        const installer = { url: 'https://example.org/HappySetup-v1-x64.exe', bytes: 80 };
+        expect(windowsDownload({ zip, installer })).toEqual({ ...installer, filename: 'HappySetup.exe' });
+        expect(windowsDownload({ zip })).toEqual({ ...zip, filename: undefined });
     });
 
     it('pins the HTTPS download to the signed build and rejects it as an account link', () => {
