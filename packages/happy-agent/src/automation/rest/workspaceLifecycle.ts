@@ -1460,9 +1460,10 @@ export class WorkspaceLifecycle {
             const publish=(state:WorkspaceReclaimProgress['state'],reason?:string,archive?:WorkspaceReclaimProgress['archive'])=>{
                 const previous=request!;
                 const attempts=previous.progress.reason===reason?Math.min(previous.attempts+1,8):0;
-                // A merge should unblock a clean checkout promptly. Keep the
-                // slower backoff for remote outages and other uncertain checks.
-                const maxDelay=state==='attention'?1_800_000:automatic&&reason==='WORKSPACE_NOT_IN_MAIN'?60_000:300_000;
+                // A new closeout wake still preempts the timer. External merges
+                // without a wake are discovered by the bounded retry.
+                const waitingForMerge=automatic && reason==='WORKSPACE_NOT_IN_MAIN';
+                const maxDelay=state==='attention' || waitingForMerge ? 1_800_000 : 300_000;
                 const nextAt=state==='released'?0:this.now()+Math.min(30_000*2**attempts,maxDelay);
                 request={...previous,attempts,nextAt,progress:{operationID:previous.progress.operationID,state,reason,archive,recoveryLocation,permanent:previous.progress.permanent,source,
                     ...(releaseMeta.branchRetained ? { branchRetained: true as const } : {}),

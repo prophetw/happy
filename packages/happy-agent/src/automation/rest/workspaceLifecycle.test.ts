@@ -18,7 +18,7 @@ import { archiveTree } from './workspaceArchive';
 import type { WorkspaceLocalMain } from '@slopus/happy-wire';
 import { reconcileLocalMain } from './workspaceLocalMain';
 import { proveReclaimTarget, readReclaimTarget } from './workspaceReclaimGit';
-import { readReclaimRequest } from './workspaceReclaimRequests';
+import { readReclaimRequest, wakeWorkspaceReclaim } from './workspaceReclaimRequests';
 import { reclaimRecord, reclaimRecords } from './workspaceReclaimState';
 import { failedWorkspaceCreate } from '../production/workspaceFailedCreate';
 
@@ -1160,24 +1160,37 @@ it('holds a locally committed candidate even with archive permission, then resum
     await f.complete();f.save();
     const head=git(f.w.cwd,'rev-parse','HEAD');
     const policy={remote:'origin',reclaimRemoteURL:remote,allowArchive:true};
+    // Consume the initial queue wake, which uses the wall clock.
+    f.advance(Date.now());
     await f.manager(policy).reconcileAutomaticReclaims(archive,'owner');
     const status=()=>readReclaimRequest(f.queue.directory,f.w.id,true)!.progress;
     expect(status()).toMatchObject({state:'waiting',reason:'WORKSPACE_NOT_IN_MAIN'});
     expect(git(f.repo,'rev-parse',`refs/happy/workspaces/${f.w.id}/${head}`)).toBe(head);
     const op=status().operationID;
-    // A long wait before merge must not leave the next check five minutes away.
-    for (let i=0;i<5;i++) {
-        f.advance(60_000);
+    const pending=()=>readReclaimRequest(f.queue.directory,f.w.id,true)!;
+    for (const seconds of [30,60,120,240,480,960,1800,1800,1800]) {
+        const before=pending();
+        expect(before.nextAt-before.progress.updatedAt).toBe(seconds*1000);
+        expect(reclaimRecord(f.queue.directory,f.w)?.nextAt).toBe(before.nextAt);
+        f.advance(seconds*1000-1);
+        await f.manager(policy).reconcileAutomaticReclaims(archive,'owner');
+        expect(pending()).toEqual(before);
+        f.advance(1);
         await f.manager(policy).reconcileAutomaticReclaims(archive,'owner');
         expect(status()).toMatchObject({operationID:op,state:'waiting',reason:'WORKSPACE_NOT_IN_MAIN'});
+        expect(existsSync(f.w.cwd)).toBe(true);
     }
+    expect(pending().attempts).toBe(8);
     const writer=f.queue.enqueue({requestID:'writer',grantID:'grant',workerID:'worker',sessionID:'session',workspaceID:f.w.id,
         authorization:'',text:'writer',resources:workspaceResources(f.w,'session')});
     git(f.repo,'push','origin',head+':refs/heads/main');
-    f.advance(60_000);
+    const now=vi.spyOn(Date,'now').mockReturnValue(status().updatedAt+1);
+    try { wakeWorkspaceReclaim(f.queue.directory,f.w.id); } finally { now.mockRestore(); }
+    f.advance(1);
     const restarted=f.manager(policy);
     await restarted.reconcileAutomaticReclaims(archive,'owner');
     expect(status()).toMatchObject({operationID:op,state:'waiting',reason:'queued_running_or_recovery_reference'});
+    expect(pending().attempts).toBe(0);
     expect(existsSync(f.w.cwd)).toBe(true);
     f.queue.cancel('grant','session','cancel-writer',writer.requestID);
     f.advance(300_000);
