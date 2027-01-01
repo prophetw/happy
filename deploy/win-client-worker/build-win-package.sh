@@ -74,6 +74,10 @@ TESTLOOP_SHA="unknown"
 if [[ -e "$TESTLOOP_ROOT/.git" ]]; then
     TESTLOOP_SHA="$(git -C "$TESTLOOP_ROOT" rev-parse HEAD)"
 fi
+[[ "$(git -C "$HAPPY_ROOT" rev-parse --is-shallow-repository)" == false ]] || {
+    echo 'Windows build numbers require full Git history' >&2; exit 2;
+}
+BUILD_NUMBER="$(git -C "$HAPPY_ROOT" rev-list --count "$HAPPY_SHA")"
 VERSION="0.5.0-win-native+${HAPPY_SHORT}"
 PKG_NAME="happy-client-worker-${VERSION}-win-x64"
 WSL_COMPONENT_NAME="happy-worker-wsl2-runtime-${VERSION}-linux-x64.tar.gz"
@@ -183,17 +187,17 @@ cat > "$STAGE/testloop/src/windows-entry.ts" <<'EOF'
 export { runLocalHost } from './windows-dot-host.js';
 export { stopHostedDots } from './assistant-dot-runtime.js';
 EOF
-node_modules/.bin/esbuild "$STAGE/testloop/src/windows-entry.ts" --bundle --platform=node --target=node22 --format=esm \
-    --banner:js='import {createRequire as makeRequire} from "node:module"; const require=makeRequire(import.meta.url), __filename=import.meta.filename, __dirname=import.meta.dirname;' \
-    --outfile="$WIN_WORKER_DIR/testloop.mjs"
-"$NODE_BIN" --input-type=module -e 'import {pathToFileURL} from "node:url"; const api=await import(pathToFileURL(process.argv[1])); for(const name of ["runLocalHost","stopHostedDots"]) if(typeof api[name]!=="function") throw Error("Missing Windows export: "+name)' "$WIN_WORKER_DIR/testloop.mjs"
-mkdir -p "$WIN_WORKER_DIR/gateways"
+# Share the host's common modules across its five gateways. Keep the entry paths stable.
+entries=("testloop=$STAGE/testloop/src/windows-entry.ts")
 for gw in assistant-hosted-host-read-gateway assistant-hosted-memory-gateway assistant-hosted-todo-gateway assistant-hosted-mcp-gateway assistant-hosted-tools-gateway; do
-    node_modules/.bin/esbuild "$STAGE/testloop/src/${gw}.ts" --bundle --platform=node --target=node22 --format=esm \
-        --banner:js='import {createRequire as makeRequire} from "node:module"; const require=makeRequire(import.meta.url), __filename=import.meta.filename, __dirname=import.meta.dirname;' \
-        --outfile="$WIN_WORKER_DIR/gateways/${gw}.mjs"
-    "$NODE_BIN" --check "$WIN_WORKER_DIR/gateways/${gw}.mjs"
+    entries+=("gateways/$gw=$STAGE/testloop/src/$gw.ts")
 done
+node_modules/.bin/esbuild "${entries[@]}" --bundle --platform=node --target=node22 --format=esm \
+    --splitting --chunk-names='shared-[hash]' --minify-whitespace --out-extension:.js=.mjs \
+    --banner:js='import {createRequire as makeRequire} from "node:module"; const require=makeRequire(import.meta.url), __filename=import.meta.filename, __dirname=import.meta.dirname;' \
+    --outdir="$WIN_WORKER_DIR"
+"$NODE_BIN" --input-type=module -e 'import {pathToFileURL} from "node:url"; const api=await import(pathToFileURL(process.argv[1])); for(const name of ["runLocalHost","stopHostedDots"]) if(typeof api[name]!=="function") throw Error("Missing Windows export: "+name)' "$WIN_WORKER_DIR/testloop.mjs"
+for gw in "$WIN_WORKER_DIR"/gateways/*.mjs; do "$NODE_BIN" --check "$gw"; done
 cp "$SCRIPT_DIR/worker/worker-bootstrap.mjs" "$WIN_WORKER_DIR/worker-bootstrap.mjs"
 cp "$SCRIPT_DIR/worker/provider-runtime.mjs" "$WIN_WORKER_DIR/provider-runtime.mjs"
 cp "$HAPPY_ROOT/deploy/dot-single-host/model-catalog.mjs" "$WIN_WORKER_DIR/model-catalog.mjs"
@@ -205,6 +209,8 @@ if [[ "$WIN_SYMLINKS" != "0" ]]; then
     find "$WIN_WORKER_DIR" -type l | head -n 20 >&2
     exit 1
 fi
+
+python3 -B "$SCRIPT_DIR/trim-worker.py" "$WIN_WORKER_DIR"
 
 # Smoke test zero-symlink worker-win imports cleanly
 "$NODE_BIN" --check "$WIN_WORKER_DIR/worker-bootstrap.mjs"
@@ -230,7 +236,7 @@ if [[ -n "$(find "$SMOKE_HOME" -type f ! -path "$SMOKE_HOME/logs/*")" ]]; then
     exit 1
 fi
 echo "[win-pkg] Native Windows worker uncompressed size: $(du -sh "$WIN_WORKER_DIR" | awk '{print $1}')"
-tar -czf "$STAGE/pkg/worker-runtime-win-x64.tar.gz" -C "$WIN_WORKER_DIR" .
+tar -cf - -C "$WIN_WORKER_DIR" . | gzip -9n > "$STAGE/pkg/worker-runtime-win-x64.tar.gz"
 ls -lh "$STAGE/pkg/worker-runtime-win-x64.tar.gz"
 
 echo "[win-pkg] 4/8 Assembling optional Linux x64 Worker runtime tarball (WSL2 mode)..."
@@ -354,13 +360,13 @@ echo "[win-pkg] 6/7 Assembling launcher, scripts, defaults, metadata, and zero-s
 mkdir -p "$STAGE/pkg/launcher" "$STAGE/pkg/scripts"
 cp "$SCRIPT_DIR/launcher/server.mjs" "$STAGE/pkg/launcher/server.mjs"
 "$NODE_BIN" --check "$STAGE/pkg/launcher/server.mjs"
-cp "$SCRIPT_DIR/scripts/"*.ps1 "$SCRIPT_DIR/scripts/cli-62249c8.sha256" "$STAGE/pkg/scripts/"
+cp "$SCRIPT_DIR/scripts/"*.cmd "$SCRIPT_DIR/scripts/"*.ps1 "$SCRIPT_DIR/scripts/cli-62249c8.sha256" "$STAGE/pkg/scripts/"
 cp "$SCRIPT_DIR/scripts/download-component.mjs" "$STAGE/pkg/scripts/download-component.mjs"
 "$NODE_BIN" --check "$STAGE/pkg/scripts/download-component.mjs"
 cp "$SCRIPT_DIR/scripts/wsl-ops.sh" "$STAGE/pkg/scripts/wsl-ops.sh"
 chmod +x "$STAGE/pkg/scripts/wsl-ops.sh"
 bash -n "$STAGE/pkg/scripts/wsl-ops.sh"
-cp "$SCRIPT_DIR/templates/"{Install-Happy-Windows,Open-Happy-Console}.cmd "$STAGE/pkg/"
+cp "$SCRIPT_DIR/templates/Install-Happy-Windows.cmd" "$STAGE/pkg/"
 cp "$SCRIPT_DIR/README-WINDOWS.md" "$STAGE/pkg/README-WINDOWS.md"
 
 node -e '
@@ -430,6 +436,7 @@ cat > "$STAGE/pkg/VERSION" <<EOF
 ${VERSION}
 Happy ${HAPPY_SHA}
 TestLoop ${TESTLOOP_SHA}
+BuildNumber ${BUILD_NUMBER}
 DefaultRuntimeMode windows
 SupportedRuntimeModes windows,wsl2
 BundledWinNode $([[ "$BUNDLE_WIN_NODE" == "1" ]] && echo "$WIN_NODE_VER" || echo "none")
@@ -500,11 +507,24 @@ mv "$STAGE/pkg" "$STAGE/archive_root/happy-win"
     cd "$STAGE/archive_root"
     zip -q -r "$ZIP_DEST" "happy-win"
 )
+SETUP="HappySetup-${VERSION}-x64.exe"
+echo "[win-pkg] Compiling per-user installer with Inno Setup..."
+(
+    export PATH="$PATH:/mnt/c/Windows/System32/WindowsPowerShell/v1.0"
+    win_temp="$(powershell.exe -NoProfile -NonInteractive -Command '[IO.Path]::GetTempPath()' </dev/null | tr -d '\r\n')"
+    work="$(mktemp -d "$(wslpath -u "$win_temp")/happy-inno-XXXXXXXX")"
+    trap 'rm -rf -- "$work"' EXIT
+    cp "$SCRIPT_DIR/Happy.iss" "$SCRIPT_DIR/build-installer.ps1" "$work/"
+    cp -r "$STAGE/archive_root/happy-win" "$work/payload"
+    powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass \
+        -File "$(wslpath -w "$work/build-installer.ps1")" -Version "$VERSION" -BuildNumber "$BUILD_NUMBER" </dev/null
+    cp "$work/out/$SETUP" "$OUTPUT_DIR/$SETUP"
+)
 (
     cd "$OUTPUT_DIR"
-    sha256sum "${PKG_NAME}.zip" > "${PKG_NAME}.zip.sha256"
-    sha256sum "${WSL_COMPONENT_NAME}" > "${WSL_COMPONENT_NAME}.sha256"
-    sha256sum "${PKG_NAME}.zip" "${WSL_COMPONENT_NAME}" > "ARTIFACTS.sha256"
+    for artifact in "${PKG_NAME}.zip" "$WSL_COMPONENT_NAME" "$SETUP"; do
+        sha256sum "$artifact" | tee "$artifact.sha256"
+    done > ARTIFACTS.sha256
 )
 
 echo "[win-pkg] DONE:"

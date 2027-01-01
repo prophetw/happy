@@ -1,4 +1,4 @@
-# Shared NTFS private state ACL, process inspection, and launcher intent helpers
+﻿# Shared NTFS private state ACL, process inspection, and shortcut helpers
 # Used by install.ps1, repair.ps1, start.ps1, stop.ps1, restart.ps1, status.ps1
 
 function Test-IsReparsePoint([System.IO.FileSystemInfo]$Item) {
@@ -317,44 +317,49 @@ function Repair-WindowsPrivateStateAcl {
     }
 }
 
-function Get-LauncherIntentState([string]$InstallDir) {
-    $intentPath = Join-Path $InstallDir "launcher-state.json"
-    if (-not (Test-Path -LiteralPath $intentPath -PathType Leaf)) {
-        return [PSCustomObject]@{ workerDesired = "auto"; updatedAt = ""; updatedBy = "" }
-    }
-    try {
-        $obj = Get-Content -Raw -Encoding UTF8 $intentPath | ConvertFrom-Json
-        $desired = if ($obj -and $obj.workerDesired -in @("running", "stopped", "auto")) { [string]$obj.workerDesired } else { "auto" }
-        return [PSCustomObject]@{
-            workerDesired = $desired
-            updatedAt     = if ($obj.updatedAt) { [string]$obj.updatedAt } else { "" }
-            updatedBy     = if ($obj.updatedBy) { [string]$obj.updatedBy } else { "" }
+function Get-HappyShortcutName([string]$Instance) {
+    if ($Instance -eq 'default') { return 'Happy.lnk' }
+    return "Happy ($Instance).lnk"
+}
+
+function Remove-HappyShortcuts([string]$Desktop, [string]$InstallDir, [string]$Instance) {
+    if (-not $Desktop -or -not [IO.Directory]::Exists($Desktop)) { return }
+    $shell = New-Object -ComObject WScript.Shell
+    $names = @((Get-HappyShortcutName $Instance), "Happy Client ($Instance).lnk",
+        "Happy 本机配置 ($Instance).lnk", "Happy 本机服务管理 ($Instance).lnk")
+    foreach ($name in $names) {
+        $path = Join-Path $Desktop $name
+        if (-not [IO.File]::Exists($path)) { continue }
+        $link = $shell.CreateShortcut($path)
+        if ($link.TargetPath -in @("$InstallDir\HappyDesktop.exe", "$InstallDir\Open-Happy-Web.cmd",
+            "$InstallDir\Open-Happy-Console.cmd", "$InstallDir\scripts\Open-Happy-Web.cmd",
+            "$InstallDir\本机服务管理.cmd")) {
+            [IO.File]::Delete($path)
         }
-    } catch {
-        return [PSCustomObject]@{ workerDesired = "auto"; updatedAt = ""; updatedBy = "" }
     }
 }
 
-function Set-LauncherIntentState([string]$InstallDir, [ValidateSet("running", "stopped", "auto")][string]$WorkerDesired, [string]$UpdatedBy = "script") {
-    $intentPath = Join-Path $InstallDir "launcher-state.json"
-    $payload = [ordered]@{
-        workerDesired = $WorkerDesired
-        updatedAt     = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
-        updatedBy     = $UpdatedBy
-    } | ConvertTo-Json -Depth 4
-    $enc = New-Object System.Text.UTF8Encoding($false)
-    $tmp = "$intentPath.$PID.$([Guid]::NewGuid().ToString('N').Substring(0,8)).tmp"
+# Explorer can keep a deleted shortcut visible until the desktop directory refreshes.
+function Update-HappyDesktopIcons([string]$Desktop) {
+    if (-not $Desktop -or -not [IO.Directory]::Exists($Desktop)) { return }
     try {
-        [System.IO.File]::WriteAllText($tmp, $payload + "`n", $enc)
-        if (Test-Path -LiteralPath $intentPath) {
-            [System.IO.File]::Copy($tmp, $intentPath, $true)
-            Remove-Item -Force $tmp -ErrorAction SilentlyContinue
-        } else {
-            [System.IO.File]::Move($tmp, $intentPath)
+        if (-not ('Happy.DesktopShell' -as [type])) {
+            Add-Type -Namespace Happy -Name DesktopShell -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("shell32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern void SHChangeNotify(int change, uint flags, string path, IntPtr reserved);
+'@
         }
+        # SHCNE_UPDATEDIR with SHCNF_PATHW | SHCNF_FLUSHNOWAIT.
+        [Happy.DesktopShell]::SHChangeNotify(0x1000, 0x2005, $Desktop, [IntPtr]::Zero)
     } catch {
-        Remove-Item -Force $tmp -ErrorAction SilentlyContinue
-        throw
+        Write-Warning "请按 F5 刷新桌面。$($_.Exception.Message)"
+    }
+}
+
+function Remove-HappyLegacyCommands([string]$InstallDir) {
+    foreach ($name in 'Start-Happy','Stop-Happy','Restart-Happy','Status-Happy','Open-Happy-Web','Open-Happy-Console',
+        'Repair-Happy','Uninstall-Happy','本机服务管理','查看服务状态','启动服务','停止服务') {
+        [IO.File]::Delete("$InstallDir\$name.cmd")
     }
 }
 
@@ -627,18 +632,22 @@ function Assert-HappyNativePaths($Root, $Config) {
     }
 }
 
-# 62249c8 had no program manifest. Pin the original ZIP's hashed CLI chunks
+# 62249c8 had no program manifest. Pin the original ZIP's hashed CLI and agent chunks
 # by both name and content. Never mirror-delete the user's dist directory.
 function Remove-HappyLegacyChunks($Root, $Checksums) {
     $current = [Collections.Generic.HashSet[string]]::new([IO.File]::ReadAllLines("$Root\program-files.txt"))
     foreach ($line in [IO.File]::ReadAllLines($Checksums)) {
-        if ($line -notmatch '^([a-f0-9]{64})  ([\w.-]+-[\w-]{8}\.[cm]js)$') { throw 'Invalid legacy CLI checksum' }
+        if ($line -notmatch '^([a-f0-9]{64})  (happy-agent/)?([\w.-]+-[\w-]{8}\.(?:[cm]js|d\.[cm]ts))$') { throw 'Invalid legacy chunk checksum' }
         $hash = $Matches[1]
-        $file = "worker-win/packages/happy-cli/dist/$($Matches[2])"
-        $path = "$Root/$file"
-        if (!$current.Contains($file) -and [IO.File]::Exists($path) -and
-            (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -eq $hash) {
-            [IO.File]::Delete($path)
+        $name = $Matches[3]
+        $packages = if ($Matches[2]) { 'packages/happy-agent','node_modules/happy-agent' } else { 'packages/happy-cli' }
+        foreach ($package in $packages) {
+            $file = "worker-win/$package/dist/$name"
+            $path = "$Root/$file"
+            if (!$current.Contains($file) -and [IO.File]::Exists($path) -and
+                (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -eq $hash) {
+                [IO.File]::Delete($path)
+            }
         }
     }
 }
@@ -659,5 +668,29 @@ function Assert-HappyProgramDirs($Root, $Project) {
             throw "NESTED_INSTALLATION: $dir"
         }
         foreach ($child in $dir.EnumerateDirectories()) { $pending.Push($child.FullName) }
+    }
+}
+
+function Get-HappyUninstallKey([string]$Root) {
+    $normalized = [IO.Path]::GetFullPath($Root).TrimEnd('\').ToLowerInvariant()
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $suffix = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($normalized)),0,8).Replace('-','') }
+    finally { $sha.Dispose() }
+    return "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\HappyDesktop_$suffix"
+}
+
+function Assert-HappyPayload([string]$Root) {
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($line in [IO.File]::ReadAllLines("$Root\SHA256SUMS")) {
+        if ($line -notmatch '^([a-f0-9]{64})  ([^:\\]+)$') { throw 'Invalid package checksum row' }
+        $file = $Matches[2]
+        $expected = $Matches[1]
+        if ($file -match '(^/|(^|/)\.\.?(/|$))' -or !$seen.Add($file) -or
+            (Get-FileHash -Algorithm SHA256 -LiteralPath "$Root\$file").Hash -ne $expected) {
+            throw "Package integrity check failed: $file"
+        }
+    }
+    foreach ($required in 'VERSION','HappyDesktop.exe','program-files.txt','scripts/install.ps1','worker-runtime-win-x64.tar.gz','runtime-win/node.exe') {
+        if (!$seen.Contains($required)) { throw "Incomplete package: $required" }
     }
 }

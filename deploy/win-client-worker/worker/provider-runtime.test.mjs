@@ -451,6 +451,8 @@ describe('provider-runtime.mjs', () => {
         apiKey: 'sk-custom-never-leak-888888',
         bindToHarness: 'codex',
       });
+      const native = JSON.parse(readFileSync(join(stateDir, 'codex', 'models.json'), 'utf8'));
+      expect(native.models[0].supported_reasoning_levels.map(level => level.effort)).toEqual(['none']);
       const custom = buildLocalDotModelCatalog(stateDir);
       expect(custom).toEqual([
         { code: 'my-custom-1', value: 'my-custom-1', thinkingLevels: ['none'], defaultThinkingLevel: 'none', isDefault: true },

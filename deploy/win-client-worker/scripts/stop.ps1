@@ -2,7 +2,6 @@
     [string]$InstallDir = "",
     [switch]$LauncherOnly,
     [switch]$WorkerOnly,
-    [switch]$PreserveWorkerIntent,
     [switch]$TasksConfirmed
 )
 $ErrorActionPreference = 'Stop'
@@ -36,11 +35,6 @@ if (-not $LauncherOnly -and -not $TasksConfirmed -and (Test-HappyActiveTasks $In
         throw '[ACTIVE_TASKS_RUNNING] 已取消，请等任务完成后再试。'
     }
 }
-# Fence pending auto-starts before asking the Worker to release its lock.
-# On Windows killing the launcher first can also terminate its child Worker.
-if (-not $LauncherOnly -and (-not $PreserveWorkerIntent -or -not $WorkerOnly)) {
-    Set-LauncherIntentState $InstallDir 'stopped' 'stop.ps1'
-}
 $daemonPort = Get-HappyDaemonPort $InstallDir $before.WorkerProcesses.ProcessId
 if (-not $LauncherOnly -and $cfg.runtimeMode -eq 'wsl2') {
     # Existing optional WSL mode only. Never infer a distro from a native config.
@@ -68,9 +62,11 @@ if (-not $LauncherOnly -and $cfg.runtimeMode -eq 'wsl2') {
     if ($workers.Count -and [IO.File]::Exists($lockPath)) {
         Write-Host 'Worker 锁尚未释放，请等待进程退出后再启动。'
     }
-    # A 62249c8 upgrade has no standalone stop-dots command. Its running host
-    # handles graceful shutdown; refuse the upgrade if any producer remains.
-    if ($PSScriptRoot -eq "$InstallDir\scripts" -and (Test-Path -LiteralPath "$InstallDir\state\dots")) {
+    # The installer runs this script from staging. Stop the installed Dot hosts
+    # with their own bootstrap too. Legacy 62249c8 predates the manifest and
+    # stop-dots; its host must shut down on its own before we can proceed.
+    if (($PSScriptRoot -eq "$InstallDir\scripts" -or [IO.File]::Exists("$InstallDir\program-files.txt")) -and
+        [IO.Directory]::Exists("$InstallDir\state\dots")) {
         & "$InstallDir\runtime-win\node.exe" --disable-warning=ExperimentalWarning "$InstallDir\worker-win\worker-bootstrap.mjs" stop-dots --config $configPath
         if ($LASTEXITCODE -ne 0) { throw "Dot 停止未确认（退出码 $LASTEXITCODE），请查看 logs\worker.log 后重试。" }
     }

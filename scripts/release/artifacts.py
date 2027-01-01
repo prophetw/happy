@@ -202,7 +202,10 @@ def flash(bundle):
 def windows_release_info():
     info = read(APP / 'sources/sync/windowsRelease.json')
     version = info['version']
-    require(re.fullmatch(r'0\.5\.0-win-native\+[a-f0-9]{12}', version), 'Windows download version')
+    require(re.fullmatch(r'(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}-win-native\+[a-f0-9]{12}', version),
+            'Windows download version')
+    build = info.get('buildNumber')
+    require(type(build) is int and 0 < build <= 2**53 - 1, 'Invalid Windows buildNumber')
     desktop_version = info.get('desktopVersion')
     if desktop_version is not None:
         require(isinstance(desktop_version, str) and re.fullmatch(r'[A-Za-z0-9._+-]{1,96}', desktop_version),
@@ -215,6 +218,12 @@ def windows_release_info():
         require(pin['url'] == base + name and re.fullmatch('[a-f0-9]{64}', pin['sha256'])
                 and pin['bytes'] > 0, 'Invalid Windows download ' + key)
         files[name] = pin
+    if 'installer' in info or 'signature' in info:
+        import windows_update
+        windows_update.verify(info)
+        name = f'HappySetup-{version}-x64.exe'
+        require(info['installer']['url'] == base + name, 'Windows installer origin')
+        files[name] = info['installer']
     return info, files
 
 
@@ -225,8 +234,11 @@ def windows_downloads():
 
 def windows_release_manifest_bytes():
     info, _ = windows_release_info()
+    if 'installer' in info:
+        return (json.dumps(info, indent=2) + '\n').encode('utf-8')
     payload = {
         'version': info['version'],
+        'buildNumber': info['buildNumber'],
         **({'desktopVersion': info['desktopVersion']} if info.get('desktopVersion') else {}),
         'zip': info['zip'],
         'wsl': info['wsl'],
@@ -239,6 +251,12 @@ def verify_windows_release_manifest(path):
     require(file.is_file() and not file.is_symlink(), 'Missing Windows release.json')
     raw = file.read_bytes()
     expected = windows_release_manifest_bytes()
+    # The pinned public release predates BuildNumber. Preserve its exact bytes
+    # during Web-only deploys until the first numbered ZIP replaces it.
+    if raw != expected:
+        legacy = json.loads(expected)
+        if legacy['version'] == '0.5.0-win-native+1e1f591a53e7' and legacy.pop('buildNumber') == 4343:
+            expected = (json.dumps(legacy, indent=2) + '\n').encode()
     require(raw == expected, 'Windows release.json mismatch')
 
 
@@ -251,6 +269,8 @@ def verify_windows_downloads(directory):
     info, _ = windows_release_info()
     if version_file.is_file() and not version_file.is_symlink() and info.get('desktopVersion'):
         fields = dict(line.split(' ', 1) for line in version_file.read_text().splitlines()[1:] if ' ' in line)
+        if 'BuildNumber' in fields or info['version'] != '0.5.0-win-native+1e1f591a53e7':
+            require(fields.get('BuildNumber') == str(info['buildNumber']), 'Windows buildNumber mismatch')
         require(fields.get('BundledWinDesktop') == info['desktopVersion'], 'Windows desktopVersion mismatch')
 
 
@@ -377,6 +397,22 @@ def windows(root, commit, peer):
     wsl = f'happy-worker-wsl2-runtime-{version}-linux-x64.tar.gz'
     require(re.fullmatch('[0-9a-f]{40}', peer), 'TestLoop SHA')
     hashes = {name: sha(root / name) for name in [zipfile_name, wsl]}
+    # Older receipts intentionally contain just the ZIP and optional component.
+    native = b'build-installer.ps1' in subprocess.check_output(
+        ['git', 'show', commit + ':deploy/win-client-worker/build-win-package.sh'], cwd=ROOT)
+    if native:
+        import windows_update as update
+        exe = f'HappySetup-{version}-x64.exe'
+        with (root / exe).open('rb') as f:
+            require(f.read(2) == b'MZ', 'Missing native installer')
+        hashes[exe] = sha(root / exe)
+        feed = read(root / 'release.json')
+        update.verify(feed)
+        require(feed['version'] == version, 'Installer version mismatch')
+        base = update.TEST if feed['installer']['url'].startswith(update.TEST) else update.PUBLIC
+        for key, file in [('installer', exe), ('zip', zipfile_name), ('wsl', wsl)]:
+            require(feed[key] == dict(url=base + file, bytes=(root / file).stat().st_size, sha256=hashes[file]),
+                    'Signed file mismatch ' + key)
     require((root / 'ARTIFACTS.sha256').read_text().splitlines() ==
             [v + '  ' + k for k, v in hashes.items()], 'Windows outer checksums')
     for name, value in hashes.items():
@@ -391,6 +427,14 @@ def windows(root, commit, peer):
         for name in ['VERSION', 'SHA256SUMS', 'README-WINDOWS.md']:
             require((root / name).read_bytes() == get(name), 'Windows metadata mismatch ' + name)
         lines = get('VERSION').decode().splitlines()
+        # Already delivered legacy packages must still verify for rollback.
+        numbered = [line for line in lines if line.startswith('BuildNumber ')]
+        if numbered or b'BUILD_NUMBER=' in subprocess.check_output(
+                ['git', 'show', commit + ':deploy/win-client-worker/build-win-package.sh'], cwd=ROOT):
+            number = subprocess.check_output(['git', 'rev-list', '--count', commit], cwd=ROOT, text=True).strip()
+            require(numbered == ['BuildNumber ' + number], 'Windows buildNumber mismatch')
+            if native:
+                require(feed['buildNumber'] == int(number), 'Signed buildNumber mismatch')
         require(lines[:3] == [version, 'Happy ' + commit, 'TestLoop ' + peer] and
                 'DefaultRuntimeMode windows' in lines and 'BundledWinNode v22.22.0' in lines and
                 'BundledWinCodex 0.173.0-win32-x64' in lines, 'Worker version')
@@ -416,7 +460,16 @@ def windows(root, commit, peer):
             require(h == digest(get(name)), name)
         require(not files, 'Incomplete Windows checksums')
         with z.open('happy-win/worker-runtime-win-x64.tar.gz') as data, tarfile.open(fileobj=data, mode='r|gz') as ar:
-            members = {m.name.removeprefix('./') for m in ar if m.isfile() and m.size}
+            members = {m.name.removeprefix('./') for m in ar if m.isfile() and (native or m.size)}
+            if native:
+                listed = set(get('program-files.txt').decode().splitlines())
+                expected = {n[10:] for n in names if n.startswith(
+                    ('happy-win/launcher/', 'happy-win/runtime-win/', 'happy-win/scripts/')) and not n.endswith('/')}
+                expected.update('worker-win/' + n for n in members)
+                require(expected == {n for n in listed if not n.endswith('/')}, 'Windows program manifest incomplete')
+                require(any(n.startswith('shared-') and n.endswith('.mjs') for n in members)
+                        and not any(n.endswith(('.d.ts', '.d.cts', '.d.mts')) for n in members),
+                        'Untrimmed Windows worker')
             require({'worker-bootstrap.mjs', 'testloop.mjs', 'packages/happy-cli/dist/daemon/automationMain.mjs',
                      'packages/happy-cli/bin/happy-hosted-dot.mjs',
                      'packages/happy-cli/dist/codex/hostedDotLifecycle.cjs',

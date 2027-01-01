@@ -18,12 +18,14 @@
         handler: cbId,
       });
     } catch (_) {
-      // Fallback: manual refresh & button flows still operate normally
+      setFeedback('无法订阅本机状态，请重新打开设置。', true);
     }
   }
   let pendingConfirmAction = null;
   let busy = false;
   let currentStatus;
+  let updateBuild;
+  let checking = false;
 
   const $ = (id) => document.getElementById(id);
 
@@ -63,12 +65,14 @@
 
   function setButtonsBusy(flag) {
     busy = flag;
+    flag = flag || Boolean(currentStatus?.restarting);
+    $('btnOpenMain').disabled = flag;
     $('btnUninstall').disabled = flag || currentStatus?.config.runtimeMode !== 'windows';
     const ids = [
-      'btnStartService', 'btnStartWorker', 'btnRestartService',
+      'btnStartService', 'btnRestartService',
       'btnStopService', 'btnRepairAcl', 'btnRefresh',
-      'btnPickDir', 'btnCheckUpdate', 'btnPrepUpgradeStop',
-      'btnQuitShellOnly', 'btnQuitAndStop'
+      'btnPickDir', 'btnCheckUpdate', 'btnInstallUpdate',
+      'btnQuitAndStop'
     ];
     for (const id of ids) {
       const el = $(id);
@@ -80,101 +84,61 @@
     if (!snap || !snap.config) return;
     const cfg = snap.config;
     currentStatus = snap;
-    $('btnUninstall').disabled = busy || cfg.runtimeMode !== 'windows';
-    $('headerTitle').textContent = 'Happy 本机状态与设置 · ' + cfg.instanceName;
-    $('headerMeta').textContent =
-      '安装目录：' + cfg.installDir + ' ｜ 模式：' + cfg.runtimeMode + ' ｜ 回环端口：' + cfg.port;
+    const online = snap.connection === 'online';
+    const unpaired = snap.connection === 'unpaired';
+    const dotError = snap.hostedDotError || '';
+    const pending = snap.restarting || dotError === 'local_connecting';
+    const stopped = !snap.launcherRunning || !snap.workerRunning;
+    const fault = !pending && (snap.launcherPortConflict || !snap.aclOk || dotError || stopped);
+    const tasks = snap.activeTasks?.activeCount || 0;
+    $('hero').dataset.state = snap.connection;
+    $('headline').textContent = online ? '已在线' : unpaired ? '未配对' : fault ? '连接异常' : '正在连接';
+    $('summary').textContent = online
+      ? (tasks ? '这台电脑正在处理 ' + tasks + ' 个任务。' : '这台电脑已就绪，可以开始工作。')
+      : unpaired ? '连接你的 Happy 账号，即可在这台电脑上运行任务。'
+      : snap.restarting ? '正在恢复本机服务，连接后会自动更新。'
+      : !snap.aclOk ? '本机目录权限异常，请在诊断详情中修复。'
+      : snap.launcherPortConflict ? '本机服务无法启动，请查看诊断详情。'
+      : fault ? (stopped ? '本机服务已停止，恢复后即可继续工作。' : '暂时无法连接，请查看诊断详情。')
+      : '正在等待这台电脑上线，连接后会自动更新。';
 
-    const sev = snap.diagnosisSeverity === 'ok' ? 'ok' : (snap.diagnosisSeverity === 'error' ? 'err' : 'warn');
-    setBadge($('diagBadge'), snap.diagnosisTitle || '未知', sev);
-    $('diagDetail').textContent = snap.diagnosisDetail || '';
-
-    $('stLauncher').textContent = snap.launcherPortConflict
-      ? ('端口冲突 (' + cfg.port + ')')
-      : (snap.launcherRunning ? ('运行中 (PID ' + (snap.launcherPid || '-') + ')') : '已停止');
-
-    let workerTxt = '未启动';
-    if (snap.workerRunning) {
-      workerTxt = '运行中 (PID ' + (snap.workerPid || '-') + (snap.relayConnected ? ' · 已连 Relay' : ' · 连接中') + ')';
-    } else if (cfg.launcherIntent && cfg.launcherIntent.workerDesired === 'stopped') {
-      workerTxt = '已停止';
-    } else if (!snap.paired) {
-      workerTxt = '待配对';
-    }
-    $('stWorker').textContent = workerTxt;
-
-    $('stRemote').textContent = snap.remoteStatusText || (snap.remoteReachable ? '在线' : '离线');
-
-    const tasks = snap.activeTasks || { activeCount: 0, details: [] };
-    $('stTasks').textContent = tasks.activeCount > 0
-      ? (tasks.activeCount + ' 个进行中')
-      : '空闲 (0)';
-
-    $('stAcl').textContent = snap.aclOk ? '正常（仅当前用户）' : '受损（请点修复权限）';
-
-    if (snap.hostedDotWorkspaceId) {
-      $('stDot').textContent = snap.hostedDotError
-        ? ('异常：' + snap.hostedDotError)
-        : ('已就绪 (' + snap.hostedDotWorkspaceId.slice(0, 12) + ')');
-    } else {
-      $('stDot').textContent = snap.hostedDotError ? ('未就绪：' + snap.hostedDotError) : '未启用或待启动';
-    }
-
-    $('projectDirDisplay').value = cfg.windowsProjectDir || '';
-
-    const auto = snap.autostart || { enabled: false, registryValueName: '' };
-    $('chkAutostart').checked = Boolean(auto.enabled);
-    $('autostartDetail').textContent = auto.enabled
-      ? ('已启用（用户注册表键：' + auto.registryValueName + '，登录后静默驻留托盘）')
-      : ('未启用（开启后写入当前用户 HKCU 启动项：' + auto.registryValueName + '）');
-
-    $('verPackage').textContent = cfg.installedPackageVersion || 'unknown';
-    $('verDesktop').textContent = cfg.desktopShellVersion || '0.1.0';
-    $('verManifestUrl').textContent = cfg.updateManifestUrl || '未配置';
+    const recover = !online && !unpaired && stopped && !snap.restarting;
+    $('btnOpenMain').classList.toggle('hidden', recover);
+    $('btnOpenMain').textContent = unpaired ? '配对这台电脑' : '打开 Happy';
+    $('btnStartService').classList.toggle('hidden', !recover);
+    $('btnRestartService').classList.toggle('hidden', unpaired || recover);
+    setButtonsBusy(busy);
+    const waiting = '正在连接';
+    $('stLauncher').textContent = snap.restarting ? waiting : snap.launcherPortConflict ? '端口冲突'
+      : snap.launcherRunning ? '运行中 · ' + (snap.launcherPid || '—') : '已停止';
+    $('stWorker').textContent = snap.restarting ? waiting : snap.workerRunning
+      ? '运行中 · ' + (snap.workerPid || '—') : unpaired ? '未配对' : '未启动';
+    $('stRelay').textContent = snap.restarting ? waiting : snap.relayConnected ? '已连接' : '未连接';
+    $('stTasks').textContent = String(tasks);
+    $('stAcl').textContent = snap.aclOk ? '正常' : '需修复';
+    $('stDot').textContent = pending ? waiting : dotError ? '连接异常'
+      : snap.hostedDotWorkspaceId ? '已就绪' : !snap.dotEnabled ? '未启用' : stopped ? '未启动' : waiting;
+    $('diagDetail').textContent = pending ? '' : dotError || (fault && !online && !unpaired ? snap.diagnosisDetail : '');
+    $('stRemote').textContent = snap.remoteStatusText || '';
+    $('headerMeta').textContent = '安装目录  ' + cfg.installDir;
+    $('projectDirDisplay').textContent = $('projectDirDisplay').title = cfg.windowsProjectDir || '尚未设置';
+    $('chkAutostart').checked = Boolean(snap.autostart?.enabled);
+    $('currentBuild').textContent = cfg.installedBuildNumber ? '构建 ' + cfg.installedBuildNumber : '';
+    $('verPackage').textContent = (cfg.installedPackageVersion || '未知') +
+      (cfg.installedBuildNumber ? ' · 构建号 ' + cfg.installedBuildNumber : '');
   }
 
   function renderUpdate(res) {
-    if (!res) return;
-    const badge = $('updateBadge');
-    const dlBtn = $('btnDownloadUpdate');
-    const prepBtn = $('btnPrepUpgradeStop');
-    const notesBox = $('updateNotes');
-
-    if (res.status === 'update_available') {
-      setBadge(badge, '发现新版本 ' + (res.latestVersion || ''), 'warn');
-      dlBtn.classList.remove('hidden');
-      prepBtn.classList.remove('hidden');
-    } else if (res.status === 'up_to_date') {
-      setBadge(badge, '已是最新', 'ok');
-      dlBtn.classList.add('hidden');
-      prepBtn.classList.add('hidden');
-    } else if (res.status === 'not_published') {
-      setBadge(badge, '站点暂未发布清单', '');
-      dlBtn.classList.add('hidden');
-      prepBtn.classList.add('hidden');
-    } else if (res.status === 'untrusted') {
-      setBadge(badge, '来源不受信任（已拦截）', 'err');
-      dlBtn.classList.add('hidden');
-      prepBtn.classList.add('hidden');
-    } else {
-      setBadge(badge, '离线 / 不可达', 'warn');
-      dlBtn.classList.add('hidden');
-      prepBtn.classList.add('hidden');
-    }
-
-    let msg = res.message || '';
-    if (res.downloadSha256) {
-      msg += ' SHA-256: ' + res.downloadSha256.slice(0, 16) + '…';
-    }
-    $('updateMessage').textContent = msg;
-
-    if (res.notes) {
-      notesBox.textContent = res.notes;
-      notesBox.classList.remove('hidden');
-    } else {
-      notesBox.textContent = '';
-      notesBox.classList.add('hidden');
-    }
+    const available = res.status === 'update_available';
+    updateBuild = available ? res.latestBuild : null;
+    const label = {
+      up_to_date: '无需更新', not_published: '尚未发布', offline: '暂时离线',
+      untrusted: '已拦截不可信更新', invalid_manifest: '清单异常',
+    };
+    setBadge($('updateBadge'), available ? '发现新版本 · 构建 ' + updateBuild
+      : label[res.status] || '检查失败', res.status === 'untrusted' ? 'err' : '');
+    $('btnInstallUpdate').classList.toggle('hidden', !available);
+    $('updateMessage').textContent = (available ? res.latestVersion + ' · ' : '') + res.message;
   }
 
   async function refreshStatus(liveProbe) {
@@ -184,6 +148,11 @@
     } catch (err) {
       setFeedback('刷新状态失败：' + String(err), true);
     }
+  }
+
+  function showServiceFailure(res) {
+    $('diagDetail').textContent = res?.message || '';
+    setFeedback('服务操作未完成，请查看诊断详情。', true);
   }
 
   async function runServiceCommand(cmd, args, confirmKey) {
@@ -197,40 +166,47 @@
         setFeedback('', false);
         showConfirm(confirmKey, res.message);
       } else if (res && res.ok) {
-        setFeedback(res.message || '操作已完成。', false);
+        setFeedback('', false);
       } else {
-        setFeedback(((res && res.message) || '操作失败。') + ' 请刷新状态，检查日志和端口后重试。', true);
+        showServiceFailure(res);
       }
-      await refreshStatus(false);
     } catch (err) {
-      setFeedback('执行失败：' + String(err), true);
+      showServiceFailure({ message: String(err) });
     } finally {
       setButtonsBusy(false);
     }
   }
 
-  async function runUpdateCheck() {
-    setFeedback('正在校验受信任 HTTPS 版本清单…', false);
+  async function runUpdateCheck(show = true) {
+    if (checking || busy) return;
+    checking = true;
+    $('btnCheckUpdate').disabled = true;
+    $('btnInstallUpdate').disabled = true;
     try {
       const res = await invoke('check_for_updates');
       renderUpdate(res);
-      setFeedback('', false);
+      show = show || res.status === 'untrusted';
+      $('updateSummary').textContent = show || res.status === 'update_available' ? '' : $('updateBadge').textContent;
+      if (show || res.status === 'update_available') {
+        $('updateResult').classList.remove('hidden');
+        $('updateResult').scrollIntoView({ block: 'nearest' });
+      }
     } catch (err) {
-      setFeedback('版本检查异常：' + String(err), true);
+      if (show) setFeedback('无法检查更新，请稍后重试。', true);
+    } finally {
+      checking = false;
+      setButtonsBusy(busy);
     }
   }
 
   $('btnOpenMain').addEventListener('click', () => {
-    invoke('open_main_entry', { target: 'auto' }).catch((e) => setFeedback(String(e), true));
+    invoke('open_main_entry').catch((e) => setFeedback(String(e), true));
   });
   $('btnHideTray').addEventListener('click', () => {
     invoke('hide_to_tray').catch((e) => setFeedback(String(e), true));
   });
   $('btnStartService').addEventListener('click', () => {
-    runServiceCommand('start_local_service', { startWorker: false }, null);
-  });
-  $('btnStartWorker').addEventListener('click', () => {
-    runServiceCommand('start_local_service', { startWorker: true }, null);
+    runServiceCommand('start_local_service');
   });
   $('btnRestartService').addEventListener('click', () => {
     runServiceCommand('restart_local_service', { force: false }, 'restart_service');
@@ -243,21 +219,11 @@
   });
   $('btnRefresh').addEventListener('click', async () => {
     setButtonsBusy(true);
-    setFeedback('正在刷新实时探测…', false);
+    setFeedback('', false);
     await refreshStatus(true);
-    setFeedback('状态已刷新。', false);
     setButtonsBusy(false);
   });
 
-  $('btnOpenSetup').addEventListener('click', () => {
-    invoke('open_main_entry', { target: 'setup' }).catch((e) => setFeedback(String(e), true));
-  });
-  $('btnOpenConsole').addEventListener('click', () => {
-    invoke('open_main_entry', { target: 'console' }).catch((e) => setFeedback(String(e), true));
-  });
-  $('btnOpenFormalBrowser').addEventListener('click', () => {
-    invoke('open_in_browser', { target: 'formal' }).catch((e) => setFeedback(String(e), true));
-  });
   $('btnOpenLogs').addEventListener('click', () => {
     invoke('open_logs_directory')
       .then((dir) => setFeedback('已打开日志目录：' + dir, false))
@@ -270,7 +236,6 @@
     try {
       const res = await invoke('select_and_save_project_dir');
       if (res && !res.cancelled && res.selectedPath) {
-        $('projectDirDisplay').value = res.selectedPath;
         setFeedback('已更新授权工作目录：' + res.selectedPath, false);
         await refreshStatus(false);
       }
@@ -294,19 +259,24 @@
     }
   });
 
-  $('btnCheckUpdate').addEventListener('click', runUpdateCheck);
-  $('btnDownloadUpdate').addEventListener('click', () => {
-    invoke('open_trusted_update_download')
-      .then(() => setFeedback('已在系统浏览器打开受信下载链接。下载完成后请按原目录覆盖安装。', false))
-      .catch((e) => setFeedback(String(e), true));
+  $('btnCheckUpdate').addEventListener('click', () => runUpdateCheck());
+  void listenEvent('desktop:update-progress', ({ payload }) => {
+    $('updateMessage').textContent = payload;
   });
-  $('btnPrepUpgradeStop').addEventListener('click', () => {
-    runServiceCommand('stop_local_service', { workerOnly: false, force: false }, 'stop_service');
+  $('btnInstallUpdate').addEventListener('click', async () => {
+    if (!updateBuild || busy || checking) return;
+    setButtonsBusy(true);
+    setBadge($('updateBadge'), '正在升级至构建 ' + updateBuild, '');
+    $('updateMessage').textContent = '正在准备下载…';
+    try {
+      await invoke('install_update', { build: updateBuild });
+    } catch (err) {
+      setBadge($('updateBadge'), '未执行升级', 'err');
+      $('updateMessage').textContent = String(err);
+      setButtonsBusy(false);
+    }
   });
 
-  $('btnQuitShellOnly').addEventListener('click', () => {
-    invoke('quit_desktop_only').catch((e) => setFeedback(String(e), true));
-  });
   $('btnQuitAndStop').addEventListener('click', () => {
     runServiceCommand('quit_and_stop_service', { force: false }, 'quit_and_stop');
   });
@@ -337,10 +307,8 @@
     }
   });
 
-  void listenEvent('desktop:service-result', ({ payload }) => setFeedback(payload.message, !payload.ok));
-  void listenEvent('desktop:status-updated', (ev) => {
-    if (ev && ev.payload) renderStatus(ev.payload);
-  });
+  void listenEvent('desktop:service-result', ({ payload }) => payload.ok ? setFeedback('') : showServiceFailure(payload));
+  const subscribed = listenEvent('desktop:status-updated', ({ payload }) => renderStatus(payload));
   void listenEvent('desktop:confirm-action', (ev) => {
     const p = ev && ev.payload;
     if (p && p.action) showConfirm(p.action, p.message);
@@ -349,6 +317,6 @@
     void runUpdateCheck();
   });
 
-  void refreshStatus(false);
-  void runUpdateCheck();
+  void subscribed.then(() => refreshStatus(false));
+  void runUpdateCheck(false);
 })();

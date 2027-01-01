@@ -257,3 +257,27 @@ it.each(['settled', 'unknown', 'accepted', 'dispatching', 'queued', 'unacked', '
             expect(recoverHostedDot(f.binding).recovered).toBe(false);
         } finally { rmSync(f.directory, { recursive: true, force: true }); }
     });
+
+it.each(['fixed', 'old', 'started', 'different-model', 'other-platform'])(
+    'recovers only pristine Windows Dots with a corrected custom model catalog (%s)', issue => {
+        const f = fixture();
+        try {
+            const catalog = join(f.config.codexHome, 'models.json');
+            mkdirSync(f.config.codexHome);
+            replace(catalog, { models: [{ slug: issue === 'different-model' ? 'other' : f.config.model,
+                default_reasoning_level: 'none', supported_reasoning_levels: issue === 'old' ? [] : [{ effort: 'none' }] }] });
+            const config = { ...f.config, effort: 'none', providerConfig: { model_catalog_json: catalog } };
+            replace(join(f.directory, 'config.json'), config);
+            const file = join(f.directory, 'state.json');
+            saveHostedStorage(file, { version: 1, binding: hash(config), epoch: 0,
+                threadId: issue === 'started' ? 'thread' : null, creating: false, afterSeq: 3,
+                status: 'blocked', error: 'hosted_model_effort_unsupported', outputs: [], outputReceipts: [], controls: [], inputs: [] });
+            const prior = readHostedStorage(file)!;
+            vi.stubGlobal('process', Object.create(process, { platform: { value: issue === 'other-platform' ? 'linux' : 'win32' } }));
+            expect(recoverHostedDot(f.binding).recovered).toBe(issue === 'fixed');
+            expect(readHostedStorage(file)).toEqual(issue === 'fixed' ? { ...prior, status: 'starting', error: null } : prior);
+        } finally {
+            vi.unstubAllGlobals();
+            rmSync(f.directory, { recursive: true, force: true });
+        }
+    });

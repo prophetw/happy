@@ -1,6 +1,5 @@
 ﻿param(
     [string]$InstallDir = "",
-    [switch]$KeepState,
     [switch]$NonInteractive,
     [switch]$Confirmed,
     [switch]$ShowResult
@@ -14,8 +13,11 @@ function Remove-LocalClient {
     if ($InstallDir -and [IO.Path]::GetFullPath($InstallDir).TrimEnd('\') -ne $root) { throw '请从目标实例的安装目录运行卸载。' }
     $cfg = Get-Content -LiteralPath "$root\config.json" -Raw -Encoding UTF8 | ConvertFrom-Json
     Assert-HappyNativePaths $root $cfg
+    $version = Get-Content -LiteralPath "$root\VERSION" -Encoding UTF8
+    $numbers = @($version | Where-Object { $_ -match '^BuildNumber\b' })
     if ($cfg.instanceName -notmatch '^[a-z0-9._-]+$' -or
-        (Get-Content -LiteralPath "$root\VERSION" -TotalCount 1) -notmatch '^\d+\.\d+\.\d+-win-native\+') {
+        @($version)[0] -cnotmatch '^\d+\.\d+\.\d+-win-native\+[a-f0-9]{12}$' -or
+        $numbers.Count -gt 1 -or ($numbers.Count -and $numbers[0] -cnotmatch '^BuildNumber [1-9][0-9]*$')) {
         throw '不能核实本机实例和版本，已中止。'
     }
     $instance = $cfg.instanceName
@@ -61,18 +63,8 @@ function Remove-LocalClient {
         } finally { $run.Dispose() }
     }
     $desktop = [Environment]::GetFolderPath('Desktop')
-    if ($desktop) {
-        $shell = New-Object -ComObject WScript.Shell
-        foreach ($name in 'Happy Client','Happy 本机配置','Happy 本机服务管理') {
-            $link = Join-Path $desktop "$name ($instance).lnk"
-            if (-not [IO.File]::Exists($link)) { continue }
-            $shortcut = $shell.CreateShortcut($link)
-            if ($shortcut.WorkingDirectory -eq $root -and $shortcut.TargetPath -in @(
-                "$root\HappyDesktop.exe","$root\Open-Happy-Web.cmd","$root\Open-Happy-Console.cmd")) {
-                [IO.File]::Delete($link)
-            }
-        }
-    }
+    Remove-HappyShortcuts $desktop $root $instance
+    Update-HappyDesktopIcons $desktop
 
     # Delete only files shipped by this installation. Keep the recovery scripts
     # until binaries are unlocked. Never traverse state, logs or the workspace.
@@ -87,9 +79,10 @@ function Remove-LocalClient {
         }
     }
     [IO.File]::Delete("$root\HappyDesktop.exe")
-    foreach ($name in 'Start-Happy','Stop-Happy','Restart-Happy','Status-Happy','Open-Happy-Web','Open-Happy-Console',
-        'Repair-Happy','Uninstall-Happy','happy','本机服务管理','查看服务状态','启动服务','停止服务','重启服务','卸载客户端') {
-        [IO.File]::Delete("$root\$name.cmd")
+    Remove-HappyLegacyCommands $root
+    foreach ($name in 'happy.cmd','重启服务.cmd','卸载客户端.cmd','launcher.pid','launcher-state.json',
+        'worker-registration.json','worker-enrollment.json','worker-status.json') {
+        [IO.File]::Delete("$root\$name")
     }
     foreach ($file in $files) {
         if ($file -like 'scripts/*') { [IO.File]::Delete("$root\$file") }
@@ -99,6 +92,10 @@ function Remove-LocalClient {
         if (-not [IO.Directory]::GetFileSystemEntries($dir).Length) { [IO.Directory]::Delete($dir) }
     }
     foreach ($name in 'VERSION','README-WINDOWS.md','defaults.json','program-files.txt') { [IO.File]::Delete("$root\$name") }
+    $key = Get-HappyUninstallKey $root
+    if ((Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue).InstallLocation -eq $root) {
+        Remove-Item -LiteralPath $key -Force
+    }
     Write-Host "卸载完成。数据保留在 $root 及原工作区。重新安装到同一目录即可恢复。"
 }
 

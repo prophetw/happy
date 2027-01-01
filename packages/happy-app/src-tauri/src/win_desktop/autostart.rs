@@ -5,7 +5,7 @@ use crate::security::sanitize_instance_name;
 
 pub const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AutoStartStatus {
     pub enabled: bool,

@@ -6,6 +6,61 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 
+// Run the actual onboarding script with a deterministic account confirmation.
+async function exercisePairing(html, sameMachine) {
+  const ids = new Map([...html.matchAll(/ id="([^"]+)"/g)].map(m => [m[1], {}]));
+  const calls = [], windows = [], timers = [], entries = [];
+  const formalWebUrl = 'https://relay.example.com/happy/';
+  const account = { userID: 'test', machineID: 'here' };
+  let paired = false;
+  async function request(path, opts) {
+    calls.push([path, opts.body]);
+    let data;
+    if (path === '/api/local/pair/start') {
+      data = { status: 'waiting', connectUrl: formalWebUrl + 'terminal/connect#test' };
+    } else if (path === '/api/local/pair/status') {
+      paired = true;
+      data = { status: 'paired', ...account, machineID: sameMachine ? 'here' : 'other' };
+    } else if (path.startsWith('/api/local/status?')) {
+      data = {
+        formalWebUrl, config: { remoteOrigin: 'https://relay.example.com' }, localPaired: paired,
+        worker: { status: { ...account, paired, executors: { codex: { executable: true, authenticated: true } } } },
+        localHost: { workspaceId: 'here', sessionId: 'session', count: 1 },
+      };
+    } else if (path === '/api/local/setup/activate' && !sameMachine) {
+      data = { ok: false, errorCode: 'DOT_APPROVAL_REVOKED' };
+    }
+    return { ok: true, json: async () => ({ ok: true, ...data }) };
+  }
+  const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+  const start = new Function('document', 'window', 'fetch', 'setTimeout', 'clearTimeout', 'location',
+    script + '\nreturn startPair;')(
+    { getElementById: id => ids.get(id) }, { open: url => windows.push(url) }, request,
+    callback => timers.push(callback), () => {}, { assign: url => entries.push(url) });
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  await flush();
+  expect(ids.get('btnPair').disabled).toBe(false);
+  expect(ids.get('model').hidden).toBe(true);
+  expect(calls).toHaveLength(1);
+  await start();
+  expect(windows).toEqual([formalWebUrl + 'terminal/connect#test']);
+  expect(calls).toHaveLength(2);
+  await timers.shift()();
+  await flush();
+  expect(calls.filter(([path]) => path === '/api/local/setup/activate')).toEqual([
+    ['/api/local/setup/activate', JSON.stringify({ pairingConfirmed: sameMachine })],
+  ]);
+  if (sameMachine) {
+    await timers.shift()();
+    await flush();
+    expect(entries).toEqual([formalWebUrl + 'dots?workspace=session']);
+  } else {
+    expect(ids.get('btnRetryActivate').hidden).toBe(true);
+    expect(calls.some(([path]) => path === '/api/local/dot/start')).toBe(false);
+  }
+  expect(timers).toHaveLength(0);
+}
+
 function getFreePort() {
   return new Promise((res, rej) => {
     const s = net.createServer();
@@ -256,7 +311,12 @@ describe('Windows launcher POST /api/local/config normalization & persistence', 
         const onboardingHtml = await (await fetch(`${launcher.origin}/setup`)).text();
         expect(onboardingHtml).toContain('Happy 本机首次配置');
         expect(onboardingHtml).not.toContain('同时申请 Codex YOLO 全权限');
-        expect(onboardingHtml).toContain('YOLO（无沙箱、免询问）');
+        expect(onboardingHtml).not.toMatch(/YOLO|client-setup|18765/);
+        expect(onboardingHtml.match(/<section /g)).toHaveLength(1);
+        expect(onboardingHtml).toContain('配对这台电脑');
+        expect(onboardingHtml).toContain('<details id="advancedSite">');
+        await exercisePairing(onboardingHtml, true);
+        await exercisePairing(onboardingHtml, false);
         expect(onboardingHtml).toContain('value="D:\\native-proj"');
         expect(onboardingHtml).not.toContain('申请登记本机 Dot');
         expect(onboardingHtml).not.toContain('btnEnroll');
@@ -441,6 +501,11 @@ describe('Windows launcher POST /api/local/config normalization & persistence', 
         expect(health.installDir).toBe(installDir);
         expect(typeof health.pid).toBe('number');
 
+        const quiet = await (await fetch(launcher.origin + '/api/local/status?localOnly=1&probe=0')).json();
+        expect(quiet.remoteProbe).toBeNull();
+        expect(quiet.configured).toBe(false);
+        expect(relayHits).toBe(0);
+
         // 2. Transient 502 recovers on retry and reports firstAttempt transparently
         const st1 = await (await fetch(`${launcher.origin}/api/local/status`)).json();
         expect(st1.remoteProbe.relay.ok).toBe(true);
@@ -469,7 +534,7 @@ describe('Windows launcher POST /api/local/config normalization & persistence', 
         expect(st3.probeError.code).toBe('STATE_ACL_EPERM');
         expect(st3.stateDiagnosis.code).toBe('acl_error');
 
-        // 5. Explicit worker stop persists launcher-state.json and surfaces paired_stopped_explicit
+        // 5. An old stop file cannot block this launcher or the setup page.
         rmSync(epermMarker, { force: true });
         writeFileSync(join(installDir, 'launcher-state.json'), JSON.stringify({
           workerDesired: 'stopped',
@@ -478,8 +543,8 @@ describe('Windows launcher POST /api/local/config normalization & persistence', 
         }));
         const st4 = await (await fetch(`${launcher.origin}/api/local/status?probe=1`)).json();
         expect(st4.probeError).toBeNull();
-        expect(st4.launcherIntent.workerDesired).toBe('stopped');
-        expect(st4.stateDiagnosis.code).toBe('paired_stopped_explicit');
+        expect(st4.launcherIntent.workerDesired).toBe('auto');
+        expect(st4.stateDiagnosis.code).toBe('paired_stopped');
 
         // 6. GET /setup renders provider preset selector, retry button, zero innerHTML, and syntactically valid inline JS
         const setupRes = await fetch(`${launcher.origin}/setup`);

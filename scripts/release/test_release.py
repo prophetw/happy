@@ -92,9 +92,37 @@ class FailClosed(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'seal'):
                 check()
 
+    def test_windows_installer_signature(self):
+        import windows_update as update
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        key = Ed25519PrivateKey.generate()
+        public = key.public_key()
+        info = dict(buildNumber=20, version='0.5.0-win-native+abcdef123456',
+                    installer=dict(url=update.TEST + 'setup.exe', bytes=100, sha256='a'*64))
+        signed = update.sign(info, key, public)
+        update.verify(json.loads(json.dumps(signed, indent=2)), public)
+        for bad in [info, dict(signed, signature='invalid'), dict(signed, buildNumber=21),
+                    dict(signed, installer=dict(info['installer'], sha256='b'*64)),
+                    dict(signed, installer=dict(info['installer'], url='https://other.test/file.exe'))]:
+            with self.assertRaisesRegex(ValueError, 'signature'):
+                update.verify(bad, public)
+        with self.assertRaisesRegex(ValueError, 'signature'):
+            update.verify(signed, Ed25519PrivateKey.generate().public_key())
+
+    def test_windows_trim_runtime(self):
+        import runpy
+        redundant = runpy.run_path(str(a.ROOT/'deploy/win-client-worker/trim-worker.py'))['redundant']
+        for path in ['node_modules/test/README.md', 'node_modules/fastify/docs/guide.md',
+                     'packages/happy-cli/scripts/__tests__/sample.test.ts', 'packages/happy-agent/dist/a.d.mts']:
+            self.assertTrue(redundant(Path(path)))
+        for path in ['node_modules/test/LICENSE.md', 'packages/happy-agent/skills/docs/README.md',
+                     'packages/happy-cli/scripts/ripgrep_launcher.cjs', 'packages/happy-cli/tools/unpacked/ripgrep.node',
+                     'node_modules/test/dist/production.js', 'packages/happy-cli/dist/daemon/automationMain.mjs']:
+            self.assertFalse(redundant(Path(path)))
+
     def test_windows_downloads(self):
         pins = a.windows_downloads()
-        self.assertEqual(len(pins), 2)
+        self.assertEqual(len(pins), 3 if 'installer' in a.windows_release_info()[0] else 2)
         with TemporaryDirectory() as tmp, patch('artifacts.windows_downloads', return_value=pins):
             root = Path(tmp)
             for name, pin in pins.items():
@@ -115,12 +143,25 @@ class FailClosed(unittest.TestCase):
         self.assertIn('version', parsed)
         self.assertEqual(parsed.get('desktopVersion'), '0.1.0')
         self.assertIn('zip', parsed)
+        self.assertGreater(parsed['buildNumber'], 0)
+        for invalid in [None, True, 0, -1, 1.5, '1', 2**53]:
+            with self.subTest(build=invalid), patch('artifacts.read', return_value=dict(parsed, buildNumber=invalid)):
+                with self.assertRaisesRegex(ValueError, 'buildNumber'):
+                    a.windows_release_manifest_bytes()
         with TemporaryDirectory() as tmp:
             p = Path(tmp) / 'release.json'
             with self.assertRaisesRegex(ValueError, 'Missing Windows release.json'):
                 a.verify_windows_release_manifest(p)
             p.write_bytes(expected)
             a.verify_windows_release_manifest(p)
+            legacy = dict(parsed)
+            del legacy['buildNumber']
+            p.write_bytes((json.dumps(legacy, indent=2) + '\n').encode())
+            if parsed['version'] == '0.5.0-win-native+1e1f591a53e7':
+                a.verify_windows_release_manifest(p)
+            with patch('artifacts.windows_release_manifest_bytes', return_value=expected.replace(b'1e1f591a53e7', b'123456abcdef')):
+                with self.assertRaisesRegex(ValueError, 'Windows release.json mismatch'):
+                    a.verify_windows_release_manifest(p)
             p.write_bytes(expected.replace(b'0.1.0', b'9.9.9'))
             with self.assertRaisesRegex(ValueError, 'Windows release.json mismatch'):
                 a.verify_windows_release_manifest(p)

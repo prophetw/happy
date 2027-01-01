@@ -31,7 +31,9 @@ windows-shell = [
   "tauri/tray-icon",
   "tauri/image-png",
   "dep:reqwest",
+  "dep:semver",
   "dep:sha2",
+  "dep:ring",
   "dep:url",
   "dep:chrono",
   "dep:tokio",
@@ -48,7 +50,9 @@ tauri = { version = "~2.9", features = [] }
 tauri-plugin-log = "2"
 tauri-plugin-http = "2"
 tauri-plugin-opener = "2"
+semver = { version = "1", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"], optional = true }
+ring = { version = "0.17", optional = true }
 sha2 = { version = "0.10", optional = true }
 url = { version = "2.5", optional = true }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"], optional = true }

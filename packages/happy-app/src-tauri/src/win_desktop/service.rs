@@ -14,7 +14,34 @@ use crate::security::{is_safe_external_browser_url, redact_sensitive_text, valid
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Connection {
+    Unpaired,
+    Connecting,
+    Online,
+}
+
+impl Connection {
+    // Unknown status, stopped services and actual failures must not look like a new install.
+    fn resolve(paired: Option<bool>, connected: bool, dot_ready: bool) -> Self {
+        match paired {
+            Some(false) => Self::Unpaired,
+            Some(true) if connected && dot_ready => Self::Online,
+            _ => Self::Connecting,
+        }
+    }
+
+    pub fn poll_seconds(self, recovering: bool, attempts: u32) -> u64 {
+        match self {
+            Self::Connecting if recovering && attempts < 30 => 2,
+            Self::Connecting | Self::Unpaired => 15,
+            Self::Online => 60,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ActiveTasksSnapshot {
     pub active_count: usize,
@@ -23,10 +50,12 @@ pub struct ActiveTasksSnapshot {
     pub details: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceStatusSnapshot {
-    pub checked_at: String,
+    pub connection: Connection,
+    pub restarting: bool,
+    pub dot_enabled: bool,
     pub config: ResolvedDesktopConfig,
     pub autostart: AutoStartStatus,
     pub launcher_running: bool,
@@ -38,7 +67,6 @@ pub struct ServiceStatusSnapshot {
     pub worker_running: bool,
     pub worker_pid: Option<u32>,
     pub relay_connected: bool,
-    pub remote_reachable: bool,
     pub remote_status_text: String,
     pub acl_ok: bool,
     pub diagnosis_code: String,
@@ -342,7 +370,7 @@ pub async fn collect_full_status(
     if launcher_running {
         if let Ok(client) = build_http_client(&cfg.ca_cert_path, Duration::from_secs(if live_probe { 18 } else { 5 })) {
             let url = format!(
-                "{}/api/local/status?probe={}",
+                "{}/api/local/status?probe={}&localOnly=1",
                 cfg.local_origin,
                 if live_probe { "1" } else { "0" }
             );
@@ -354,7 +382,12 @@ pub async fn collect_full_status(
         }
     }
 
-    let (remote_reachable, remote_status_text) = probe_formal_web_reachable(&cfg).await;
+    // A tray tick never probes the public site. Only explicit diagnostics do.
+    let remote_status_text = if live_probe {
+        probe_formal_web_reachable(&cfg).await.1
+    } else {
+        String::new()
+    };
     let active_tasks = detect_active_tasks(&cfg, status_json.as_ref()).await;
 
     let configured = status_json
@@ -363,11 +396,13 @@ pub async fn collect_full_status(
         .and_then(|v| v.as_bool())
         .unwrap_or(cfg.setup_completed);
 
-    let paired = status_json
-        .as_ref()
-        .and_then(|v| v.pointer("/worker/status/paired"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let pairing = status_json.as_ref().and_then(|v| {
+        v.get("localPaired").or_else(|| v.pointer("/worker/status/paired"))
+            .and_then(|value| value.as_bool())
+    });
+    let paired = pairing == Some(true);
+    let dot_enabled = status_json.as_ref()
+        .and_then(|v| v.get("dotEnabled")).and_then(|v| v.as_bool()).unwrap_or(false);
 
     let worker_running = status_json
         .as_ref()
@@ -427,7 +462,7 @@ pub async fn collect_full_status(
             "launcher_stopped".to_string(),
             "warn".to_string(),
             "本机启动器未运行".to_string(),
-            "点击「启动本机服务」即可无黑框恢复运行，无需重新安装。".to_string(),
+            "点击「恢复服务」即可继续使用。".to_string(),
         )
     } else if let Some(diag) = status_json.as_ref().and_then(|v| v.get("stateDiagnosis")) {
         (
@@ -445,22 +480,27 @@ pub async fn collect_full_status(
         )
     };
 
+    let dot_ready = hosted_dot_error.is_empty()
+        && (!dot_enabled || !hosted_dot_workspace_id.is_empty());
+    let connection = Connection::resolve(
+        pairing,
+        launcher_running && worker_running && relay_connected && acl_ok,
+        dot_ready,
+    );
     let (recommended_entry_mode, recommended_entry_url) = if !cfg.config_exists || launcher_port_conflict {
         ("offline".to_string(), String::new())
-    } else if configured {
-        if remote_reachable && !cfg.formal_web_url.is_empty() {
-            ("formal_web".to_string(), cfg.formal_web_url.clone())
-        } else {
-            ("offline".to_string(), String::new())
-        }
-    } else if launcher_running {
+    } else if configured && !cfg.formal_web_url.is_empty() {
+        ("formal_web".to_string(), cfg.formal_web_url.clone())
+    } else if launcher_running && pairing.is_some() {
         ("setup".to_string(), cfg.setup_url.clone())
     } else {
         ("offline".to_string(), String::new())
     };
 
     ServiceStatusSnapshot {
-        checked_at: Utc::now().to_rfc3339(),
+        connection,
+        restarting: false,
+        dot_enabled,
         config: cfg,
         autostart,
         launcher_running,
@@ -472,7 +512,6 @@ pub async fn collect_full_status(
         worker_running,
         worker_pid,
         relay_connected,
-        remote_reachable,
         remote_status_text,
         acl_ok,
         diagnosis_code,
@@ -551,11 +590,11 @@ fn run_instance_script(install_dir: &Path, script_name: &str, extra_args: &[&str
     }
 }
 
-/// Idempotent startup helper:
-/// - If THIS instance's launcher is already healthy, does NOTHING (never duplicate-starts Worker!).
-/// - Otherwise invokes existing `scripts/start.ps1` without `-OpenBrowser` / `-StartWorker`,
-///   so explicit `workerDesired == "stopped"` in `launcher-state.json` is strictly respected.
+// Serialize Desktop lifecycle actions so a repeated launch cannot race a stop.
+static SERVICE_ACTION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub async fn ensure_launcher_started(install_dir: &Path, fallback_instance: Option<&str>) -> ServiceActionResult {
+    let _guard = SERVICE_ACTION.lock().await;
     let cfg = load_resolved_config(install_dir, fallback_instance);
     if !cfg.config_exists {
         return ServiceActionResult {
@@ -567,20 +606,6 @@ pub async fn ensure_launcher_started(install_dir: &Path, fallback_instance: Opti
         };
     }
     match check_launcher_health(&cfg).await {
-        LauncherHealth::HealthyThisInstance { pid } => {
-            append_desktop_log(
-                install_dir,
-                "INFO",
-                &format!("Launcher already healthy (pid={pid:?}); skipping duplicate start"),
-            );
-            return ServiceActionResult {
-                ok: true,
-                code: "ALREADY_RUNNING".to_string(),
-                message: "本机服务已在运行，已直接复用（未重复启动 Worker）。".to_string(),
-                requires_confirmation: false,
-                active_tasks: None,
-            };
-        }
         LauncherHealth::PortConflictOtherInstance { detail } => {
             append_desktop_log(install_dir, "WARN", &format!("Launcher port conflict: {detail}"));
             return ServiceActionResult {
@@ -591,11 +616,13 @@ pub async fn ensure_launcher_started(install_dir: &Path, fallback_instance: Opti
                 active_tasks: None,
             };
         }
-        LauncherHealth::NotRunning => {}
+        // A healthy launcher says nothing about the Worker. start.ps1 checks
+        // pairing and the launcher reuses a running Worker (including its Dot host).
+        LauncherHealth::HealthyThisInstance { .. } | LauncherHealth::NotRunning => {}
     }
 
     let dir = install_dir.to_path_buf();
-    let res = tokio::task::spawn_blocking(move || run_instance_script(&dir, "start.ps1", &[]))
+    let res = tokio::task::spawn_blocking(move || run_instance_script(&dir, "start.ps1", &["-ResumePaired"]))
         .await
         .map_err(|e| format!("task join error: {e}"))
         .and_then(|r| r);
@@ -628,68 +655,13 @@ pub async fn ensure_launcher_started(install_dir: &Path, fallback_instance: Opti
     }
 }
 
-pub async fn start_service_explicit(
-    install_dir: &Path,
-    fallback_instance: Option<&str>,
-    start_worker: bool,
-) -> ServiceActionResult {
-    let cfg = load_resolved_config(install_dir, fallback_instance);
-    if !cfg.config_exists {
-        return ServiceActionResult {
-            ok: false,
-            code: "CONFIG_MISSING".to_string(),
-            message: "缺少 config.json，无法启动服务。".to_string(),
-            requires_confirmation: false,
-            active_tasks: None,
-        };
-    }
-
-    let dir = install_dir.to_path_buf();
-    let res = tokio::task::spawn_blocking(move || {
-        if start_worker {
-            run_instance_script(&dir, "start.ps1", &["-StartWorker"])
-        } else {
-            run_instance_script(&dir, "start.ps1", &["-ResumePaired"])
-        }
-    })
-    .await
-    .map_err(|e| format!("task join error: {e}"))
-    .and_then(|r| r);
-
-    match res {
-        Ok(msg) => {
-            append_desktop_log(install_dir, "INFO", &format!("explicit start ok: {msg}"));
-            ServiceActionResult {
-                ok: true,
-                code: "STARTED".to_string(),
-                message: if msg.is_empty() {
-                    "本机服务已启动。".to_string()
-                } else {
-                    msg
-                },
-                requires_confirmation: false,
-                active_tasks: None,
-            }
-        }
-        Err(err) => {
-            append_desktop_log(install_dir, "ERROR", &format!("explicit start failed: {err}"));
-            ServiceActionResult {
-                ok: false,
-                code: "START_FAILED".to_string(),
-                message: err,
-                requires_confirmation: false,
-                active_tasks: None,
-            }
-        }
-    }
-}
-
 pub async fn stop_service_safe(
     install_dir: &Path,
     fallback_instance: Option<&str>,
     worker_only: bool,
     force_despite_active_tasks: bool,
 ) -> ServiceActionResult {
+    let _guard = SERVICE_ACTION.lock().await;
     let cfg = load_resolved_config(install_dir, fallback_instance);
     let active = detect_active_tasks(&cfg, None).await;
     if active.active_count > 0 && !force_despite_active_tasks {
@@ -758,6 +730,7 @@ pub async fn restart_service_safe(
     fallback_instance: Option<&str>,
     force_despite_active_tasks: bool,
 ) -> ServiceActionResult {
+    let _guard = SERVICE_ACTION.lock().await;
     let cfg = load_resolved_config(install_dir, fallback_instance);
     let active = detect_active_tasks(&cfg, None).await;
     if active.active_count > 0 && !force_despite_active_tasks {
@@ -1051,6 +1024,24 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
+    #[test]
+    fn offline_is_not_unpaired_and_connecting_dot_is_not_online() {
+        assert_eq!(Connection::resolve(None, false, false), Connection::Connecting);
+        assert_eq!(Connection::resolve(Some(false), false, true), Connection::Unpaired);
+        assert_eq!(Connection::resolve(Some(true), false, true), Connection::Connecting);
+        assert_eq!(Connection::resolve(Some(true), true, false), Connection::Connecting);
+        assert_eq!(Connection::resolve(Some(true), true, true), Connection::Online);
+    }
+
+    #[test]
+    fn recovery_is_fast_but_bounded_and_idle_backs_off() {
+        assert_eq!(Connection::Connecting.poll_seconds(true, 0), 2);
+        assert_eq!(Connection::Connecting.poll_seconds(true, 30), 15);
+        assert_eq!(Connection::Connecting.poll_seconds(false, 1), 15);
+        assert_eq!(Connection::Unpaired.poll_seconds(false, 0), 15);
+        assert_eq!(Connection::Online.poll_seconds(true, 0), 60);
+    }
+
     async fn spawn_http_once_server(responses: Vec<(&'static str, String)>) -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1119,14 +1110,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ensure_launcher_started_skips_duplicate_start_when_already_healthy() {
+    #[cfg(windows)]
+    async fn healthy_launcher_still_resumes_paired_worker_after_legacy_stop() {
         let dir = std::env::temp_dir().join(format!("happy-desktop-nodup-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("scripts")).unwrap();
         let marker = dir.join("start-called.txt");
         fs::write(
             dir.join("scripts").join("start.ps1"),
-            format!("Set-Content -Path '{}' -Value 'STARTED'\n", marker.to_string_lossy().replace('\'', "''")),
+            format!("param([string]$InstallDir,[switch]$ResumePaired)\nif (!$ResumePaired) {{exit 1}}\nSet-Content -Path '{}' -Value 'STARTED'\n", marker.to_string_lossy().replace('\'', "''")),
         )
         .unwrap();
 
@@ -1146,10 +1138,11 @@ mod tests {
         });
         fs::write(dir.join("config.json"), cfg_json.to_string()).unwrap();
 
+        fs::write(dir.join("launcher-state.json"), r#"{"workerDesired":"stopped"}"#).unwrap();
         let res = ensure_launcher_started(&dir, None).await;
         assert!(res.ok);
-        assert_eq!(res.code, "ALREADY_RUNNING");
-        assert!(!marker.exists(), "start.ps1 must NOT be invoked when launcher is already running");
+        assert_eq!(res.code, "STARTED");
+        assert!(marker.exists(), "must check Worker even with a healthy launcher");
 
         let _ = fs::remove_dir_all(&dir);
     }

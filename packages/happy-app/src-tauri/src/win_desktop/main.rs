@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::image::Image;
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::webview::NewWindowResponse;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, Webview, WebviewUrl, WebviewWindowBuilder, WindowEvent};
@@ -30,19 +30,13 @@ use security::{
 use service::{
     append_desktop_log, collect_full_status, ensure_launcher_started, open_instance_logs_dir,
     open_url_in_system_browser, pick_local_directory_native, repair_permissions_safe,
-    restart_service_safe, save_project_directory, start_service_explicit, stop_service_safe,
-    ServiceActionResult, ServiceStatusSnapshot,
+    restart_service_safe, save_project_directory, stop_service_safe,
+    Connection, ServiceActionResult, ServiceStatusSnapshot,
 };
 use single_instance::{signal_existing, wait_until_exited, InstanceSignal, SingleInstanceGuard};
 use updater::{check_trusted_update, UpdateCheckResult};
 
 const TRAY_ID: &str = "happy-desktop-tray";
-
-struct TrayHandles {
-    status_item: MenuItem<tauri::Wry>,
-    tasks_item: MenuItem<tauri::Wry>,
-    update_item: MenuItem<tauri::Wry>,
-}
 
 struct DesktopState {
     install_dir: PathBuf,
@@ -50,12 +44,25 @@ struct DesktopState {
     allow_insecure_test_manifest: bool,
     quitting: AtomicBool,
     _instance_guard: Mutex<Option<SingleInstanceGuard>>,
-    tray_handles: Mutex<Option<TrayHandles>>,
+    tray_status: Mutex<Option<MenuItem<tauri::Wry>>>,
     last_update: Mutex<Option<UpdateCheckResult>>,
-    last_status: Mutex<Option<ServiceStatusSnapshot>>,
+    upgrading: tokio::sync::Mutex<()>,
+    status: tokio::sync::Mutex<Option<ServiceStatusSnapshot>>,
+    schedule_changed: tokio::sync::Notify,
+    restarting: AtomicBool,
 }
 
 impl DesktopState {
+    fn update_config(&self) -> ResolvedDesktopConfig {
+        let mut cfg = self.resolved_config();
+        if self.allow_insecure_test_manifest {
+            let origin = "http://127.0.0.1:28694";
+            cfg.trusted_update_origins = vec![origin.into()];
+            cfg.update_manifest_url = format!("{origin}/release.json");
+        }
+        cfg
+    }
+
     fn is_quitting(&self) -> bool {
         self.quitting.load(Ordering::SeqCst)
     }
@@ -110,9 +117,9 @@ fn ensure_control_window(app: &AppHandle, state: &DesktopState, show: bool) -> R
         CONTROL_WINDOW_LABEL,
         WebviewUrl::App(PathBuf::from("control.html")),
     )
-    .title(format!("Happy 本机状态与设置 ({})", cfg.instance_name))
-    .inner_size(880.0, 860.0)
-    .min_inner_size(640.0, 560.0)
+    .title(format!("Happy 设置与诊断 ({})", cfg.instance_name))
+    .inner_size(640.0, 616.0)
+    .min_inner_size(490.0, 500.0)
     .resizable(true)
     .visible(show)
     .data_directory(webview_dir)
@@ -188,6 +195,7 @@ fn ensure_main_window(
     show: bool,
 ) -> Result<(), String> {
     let cfg = state.resolved_config();
+    let setup = target_url.as_deref() == Some(cfg.setup_url.as_str());
     let webview_url = match target_url.as_deref() {
         Some(raw) if !raw.is_empty() => match Url::parse(raw) {
             Ok(parsed)
@@ -227,20 +235,10 @@ fn ensure_main_window(
     let popup_install_dir = state.install_dir.clone();
     let popup_fallback_inst = state.fallback_instance.clone();
 
-    let manage = MenuItem::with_id(app, "manage_instance", "本机服务管理", true, None::<&str>)
-        .map_err(|e| e.to_string())?;
-    let menu = Menu::with_items(app, &[&manage]).map_err(|e| e.to_string())?;
     let builder = WebviewWindowBuilder::new(app, MAIN_WINDOW_LABEL, webview_url)
-        .menu(menu)
-        .on_menu_event(|win, event| {
-            if event.id().as_ref() == "manage_instance" {
-                let app = win.app_handle();
-                let _ = ensure_control_window(app, &app.state::<DesktopState>(), true);
-            }
-        })
         .title(format!("Happy ({})", cfg.instance_name))
-        .inner_size(1360.0, 860.0)
-        .min_inner_size(760.0, 520.0)
+        .inner_size(if setup { 720.0 } else { 1360.0 }, if setup { 650.0 } else { 860.0 })
+        .min_inner_size(520.0, 500.0)
         .resizable(true)
         .visible(show)
         .data_directory(webview_dir)
@@ -305,49 +303,21 @@ fn ensure_main_window(
 }
 
 fn update_tray_display(app: &AppHandle, state: &DesktopState, snap: &ServiceStatusSnapshot) {
-    let status_summary = if !snap.config.config_exists {
-        "未安装实例"
-    } else if snap.launcher_port_conflict {
-        "端口冲突"
-    } else if !snap.launcher_running {
-        "服务已停止"
-    } else if snap.worker_running && snap.relay_connected {
-        "运行中 · 已在线"
-    } else if snap.worker_running {
-        "运行中 · 连接中"
-    } else if snap.config.launcher_intent.worker_desired == "stopped" {
-        "启动器运行 · Worker已手动停"
-    } else if snap.paired {
-        "启动器运行 · Worker未启动"
-    } else {
-        "待完成首次配对"
+    let status_summary = match snap.connection {
+        Connection::Unpaired => "未配对",
+        Connection::Online => "已在线",
+        Connection::Connecting if snap.restarting => "正在连接",
+        Connection::Connecting if !snap.launcher_running => "服务未连接",
+        Connection::Connecting if !snap.hosted_dot_error.is_empty() && snap.hosted_dot_error != "local_connecting" => "连接异常",
+        Connection::Connecting => "正在连接",
     };
-
-    let task_summary = if snap.active_tasks.active_count > 0 {
-        format!("活动任务：{} 个进行中（停服前将提示确认）", snap.active_tasks.active_count)
-    } else {
-        "活动任务：空闲（0 个进行中）".to_string()
-    };
-
     let status_line = format!(
-        "实例 {} · {} · {}",
-        snap.config.instance_name,
-        status_summary,
-        if snap.remote_reachable { "站点在线" } else { "站点离线" }
+        "{} · {} · {} 个任务进行中",
+        snap.config.instance_name, status_summary, snap.active_tasks.active_count
     );
-
-    if let Ok(guard) = state.tray_handles.lock() {
-        if let Some(ref handles) = *guard {
-            let _ = handles.status_item.set_text(&status_line);
-            let _ = handles.tasks_item.set_text(&task_summary);
-            if let Ok(upd_guard) = state.last_update.lock() {
-                if let Some(ref upd) = *upd_guard {
-                    if upd.status == "update_available" {
-                        let ver = upd.latest_version.as_deref().unwrap_or("新版本");
-                        let _ = handles.update_item.set_text(format!("发现新版本：{ver}（查看升级）"));
-                    }
-                }
-            }
+    if let Ok(guard) = state.tray_status.lock() {
+        if let Some(item) = guard.as_ref() {
+            let _ = item.set_text(&status_line);
         }
     }
 
@@ -357,6 +327,96 @@ fn update_tray_display(app: &AppHandle, state: &DesktopState, snap: &ServiceStat
     }
 }
 
+// One serialized read feeds both surfaces. An idle tick never writes the same
+// menu text again, and an older response cannot overwrite a recovered Dot.
+async fn refresh_status(app: &AppHandle, st: &DesktopState, live: bool) -> ServiceStatusSnapshot {
+    let mut previous = st.status.lock().await;
+    let mut snap = collect_full_status(&st.install_dir, st.fallback_instance.as_deref(), live).await;
+    snap.restarting = st.restarting.load(Ordering::SeqCst);
+    if snap.restarting {
+        snap.connection = Connection::Connecting;
+    }
+    let old = previous.as_ref();
+    if !live {
+        if let Some(last) = old.filter(|s| s.config.formal_web_url == snap.config.formal_web_url) {
+            snap.remote_status_text.clone_from(&last.remote_status_text);
+        }
+    }
+    if old != Some(&snap) {
+        if old.map(|s| (s.connection, s.restarting)) != Some((snap.connection, snap.restarting)) {
+            append_desktop_log(&st.install_dir, "INFO",
+                &format!("Desktop state {:?}, restarting={}", snap.connection, snap.restarting));
+        }
+        if !old.is_some_and(|s| s.connection == snap.connection && s.restarting == snap.restarting
+            && s.active_tasks.active_count == snap.active_tasks.active_count
+            && s.launcher_running == snap.launcher_running && s.hosted_dot_error == snap.hosted_dot_error) {
+            update_tray_display(app, st, &snap);
+        }
+        let _ = app.emit_to(CONTROL_WINDOW_LABEL, "desktop:status-updated", &snap);
+        *previous = Some(snap.clone());
+        st.schedule_changed.notify_one();
+    }
+    snap
+}
+
+async fn monitor_status(app: AppHandle) {
+    let st = app.state::<DesktopState>();
+    let mut attempts = 0;
+    while !st.is_quitting() {
+        let seconds = {
+            let status = st.status.lock().await;
+            let Some(s) = status.as_ref() else { return };
+            let recovering = s.restarting || (s.worker_running &&
+                (!s.relay_connected || s.hosted_dot_error == "local_connecting" ||
+                 (s.dot_enabled && s.hosted_dot_workspace_id.is_empty())));
+            s.connection.poll_seconds(recovering, attempts)
+        };
+        // Recalculate immediately when a command changes the snapshot, without
+        // another HTTP request. Sleep after the last probe, avoiding catch-up bursts.
+        if tokio::time::timeout(Duration::from_secs(seconds), st.schedule_changed.notified()).await.is_ok() {
+            attempts = 0;
+            continue;
+        }
+        let snap = refresh_status(&app, &st, false).await;
+        if snap.connection == Connection::Connecting { attempts += 1; }
+    }
+}
+
+async fn restart_and_refresh(app: &AppHandle, st: &DesktopState, force: bool) -> ServiceActionResult {
+    st.restarting.store(true, Ordering::SeqCst);
+    refresh_status(app, st, false).await;
+    let result = restart_service_safe(&st.install_dir, st.fallback_instance.as_deref(), force).await;
+    st.restarting.store(false, Ordering::SeqCst);
+    refresh_status(app, st, false).await;
+    result
+}
+
+// Opening the tray window or launching a second copy must also recover a stopped Worker.
+fn open_happy(app: &AppHandle) {
+    let app = app.clone();
+    if app.get_webview_window(MAIN_WINDOW_LABEL).is_some() {
+        show_and_focus_window(&app, MAIN_WINDOW_LABEL);
+    }
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<DesktopState>();
+        let instance = state.fallback_instance.as_deref();
+        let result = ensure_launcher_started(&state.install_dir, instance).await;
+        let snap = refresh_status(&app, &state, false).await;
+        let ui = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let state = ui.state::<DesktopState>();
+            if result.ok && !snap.recommended_entry_url.is_empty() {
+                if ui.get_webview_window(MAIN_WINDOW_LABEL).is_none() {
+                    let _ = ensure_main_window(&ui, &state, Some(snap.recommended_entry_url), true);
+                }
+            } else {
+                let _ = ensure_control_window(&ui, &state, true);
+            }
+        });
+    });
+}
+
+// Reserved for the installer's per-instance maintenance signal.
 fn trigger_quit_shell_only(app: &AppHandle) {
     let state = app.state::<DesktopState>();
     append_desktop_log(&state.install_dir, "INFO", "Quitting Desktop shell only (local services remain running)");
@@ -368,21 +428,24 @@ fn trigger_quit_and_stop(app: &AppHandle) {
     let app_h = app.clone();
     tauri::async_runtime::spawn(async move {
         let state = app_h.state::<DesktopState>();
-        let res = stop_service_safe(&state.install_dir, state.fallback_instance.as_deref(), false, false).await;
+        let instance = state.fallback_instance.as_deref();
+        let mut res = stop_service_safe(&state.install_dir, instance, false, false).await;
         if res.requires_confirmation {
-            let _ = app_h.run_on_main_thread({
-                let app_c = app_h.clone();
-                let res_c = res.clone();
-                move || {
-                    let st = app_c.state::<DesktopState>();
-                    let _ = ensure_control_window(&app_c, &st, true);
-                    let _ = app_c.emit_to(CONTROL_WINDOW_LABEL, "desktop:confirm-action", serde_json::json!({
-                        "action": "quit_and_stop",
-                        "message": res_c.message,
-                        "activeTasks": res_c.active_tasks,
-                    }));
-                }
-            });
+            // A newly opened control WebView may not have its event listeners yet.
+            #[cfg(windows)]
+            {
+                use windows::core::{w, HSTRING};
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_YESNO,
+                };
+                let message = HSTRING::from(format!("{}\n\n仍要停止服务并退出 Happy 吗？", res.message));
+                let answer = unsafe {
+                    MessageBoxW(None, &message, w!("退出 Happy"), MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING | MB_SETFOREGROUND)
+                };
+                if answer != IDYES { return; }
+                res = stop_service_safe(&state.install_dir, instance, false, true).await;
+            }
+            #[cfg(not(windows))]
             return;
         }
         if !res.ok {
@@ -408,17 +471,7 @@ async fn get_desktop_status(
     live_probe: Option<bool>,
 ) -> Result<ServiceStatusSnapshot, String> {
     require_trusted_control(&webview)?;
-    let snap = collect_full_status(
-        &state.install_dir,
-        state.fallback_instance.as_deref(),
-        live_probe.unwrap_or(false),
-    )
-    .await;
-    if let Ok(mut guard) = state.last_status.lock() {
-        *guard = Some(snap.clone());
-    }
-    update_tray_display(&app, &state, &snap);
-    Ok(snap)
+    Ok(refresh_status(&app, &state, live_probe.unwrap_or(false)).await)
 }
 
 #[tauri::command]
@@ -426,17 +479,10 @@ async fn start_local_service(
     webview: Webview,
     app: AppHandle,
     state: State<'_, DesktopState>,
-    start_worker: Option<bool>,
 ) -> Result<ServiceActionResult, String> {
     require_trusted_control(&webview)?;
-    let res = start_service_explicit(
-        &state.install_dir,
-        state.fallback_instance.as_deref(),
-        start_worker.unwrap_or(false),
-    )
-    .await;
-    let snap = collect_full_status(&state.install_dir, state.fallback_instance.as_deref(), false).await;
-    update_tray_display(&app, &state, &snap);
+    let res = ensure_launcher_started(&state.install_dir, state.fallback_instance.as_deref()).await;
+    refresh_status(&app, &state, false).await;
     Ok(res)
 }
 
@@ -456,8 +502,7 @@ async fn stop_local_service(
         force.unwrap_or(false),
     )
     .await;
-    let snap = collect_full_status(&state.install_dir, state.fallback_instance.as_deref(), false).await;
-    update_tray_display(&app, &state, &snap);
+    refresh_status(&app, &state, false).await;
     Ok(res)
 }
 
@@ -469,15 +514,7 @@ async fn restart_local_service(
     force: Option<bool>,
 ) -> Result<ServiceActionResult, String> {
     require_trusted_control(&webview)?;
-    let res = restart_service_safe(
-        &state.install_dir,
-        state.fallback_instance.as_deref(),
-        force.unwrap_or(false),
-    )
-    .await;
-    let snap = collect_full_status(&state.install_dir, state.fallback_instance.as_deref(), false).await;
-    update_tray_display(&app, &state, &snap);
-    Ok(res)
+    Ok(restart_and_refresh(&app, &state, force.unwrap_or(false)).await)
 }
 
 // Only the bundled control window can request removal. The helper outlives
@@ -515,8 +552,7 @@ async fn repair_local_acl(
 ) -> Result<ServiceActionResult, String> {
     require_trusted_control(&webview)?;
     let res = repair_permissions_safe(&state.install_dir).await;
-    let snap = collect_full_status(&state.install_dir, state.fallback_instance.as_deref(), false).await;
-    update_tray_display(&app, &state, &snap);
+    refresh_status(&app, &state, false).await;
     Ok(res)
 }
 
@@ -583,19 +619,13 @@ async fn set_autostart_enabled(
 #[tauri::command]
 async fn check_for_updates(
     webview: Webview,
-    app: AppHandle,
     state: State<'_, DesktopState>,
 ) -> Result<UpdateCheckResult, String> {
     require_trusted_control(&webview)?;
-    let cfg = state.resolved_config();
+    let cfg = state.update_config();
     let res = check_trusted_update(&cfg, state.allow_insecure_test_manifest).await;
     if let Ok(mut guard) = state.last_update.lock() {
         *guard = Some(res.clone());
-    }
-    if let Ok(guard) = state.last_status.lock() {
-        if let Some(ref snap) = *guard {
-            update_tray_display(&app, &state, snap);
-        }
     }
     append_desktop_log(
         &state.install_dir,
@@ -606,31 +636,29 @@ async fn check_for_updates(
 }
 
 #[tauri::command]
-async fn open_trusted_update_download(
+async fn install_update(
     webview: Webview,
+    app: AppHandle,
     state: State<'_, DesktopState>,
+    build: u64,
 ) -> Result<(), String> {
     require_trusted_control(&webview)?;
-    let dl_url = state
-        .last_update
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().and_then(|u| u.download_url.clone()))
-        .ok_or_else(|| "尚未通过可信版本检查获取到下载链接".to_string())?;
-    let cfg = state.resolved_config();
-    let validated = security::validate_trusted_https_url(
-        &dl_url,
-        &cfg.trusted_update_origins,
-        state.allow_insecure_test_manifest,
-    )?;
-    open_url_in_system_browser(
-        validated.as_str(),
-        if state.allow_insecure_test_manifest {
-            validated.port_or_known_default()
-        } else {
-            None
-        },
-    )
+    let _guard = state.upgrading.try_lock().map_err(|_| "正在更新，请稍候。")?;
+    let cfg = state.update_config();
+    let update = state.last_update.lock().ok().and_then(|item| item.clone())
+        .filter(|u| u.status == "update_available" && u.latest_build == Some(build))
+        .ok_or("版本信息已变更，请重新检查更新。")?;
+    let snap = refresh_status(&app, &state, false).await;
+    if snap.restarting || snap.active_tasks.active_count > 0 {
+        return Err("请等待本机服务就绪且任务结束后再更新。".into());
+    }
+    let result = updater::install(&cfg, update, state.allow_insecure_test_manifest, |message| {
+        let _ = app.emit_to(CONTROL_WINDOW_LABEL, "desktop:update-progress", message);
+    }).await;
+    if let Err(message) = &result {
+        append_desktop_log(&state.install_dir, "WARN", &format!("Update rejected: {message}"));
+    }
+    result
 }
 
 #[tauri::command]
@@ -638,57 +666,26 @@ async fn open_main_entry(
     webview: Webview,
     app: AppHandle,
     state: State<'_, DesktopState>,
-    target: String,
 ) -> Result<(), String> {
     require_trusted_control(&webview)?;
-    let snap = collect_full_status(&state.install_dir, state.fallback_instance.as_deref(), false).await;
-    let url = match target.as_str() {
-        "formal" => {
-            if snap.remote_reachable && !snap.config.formal_web_url.is_empty() {
-                Some(snap.config.formal_web_url.clone())
-            } else {
-                None
-            }
-        }
-        "setup" => {
-            if snap.launcher_running {
-                Some(snap.config.setup_url.clone())
-            } else {
-                None
-            }
-        }
-        "console" => {
-            if snap.launcher_running {
-                Some(snap.config.console_url.clone())
-            } else {
-                None
-            }
-        }
-        _ => {
-            if snap.recommended_entry_url.is_empty() {
-                None
-            } else {
-                Some(snap.recommended_entry_url.clone())
-            }
-        }
-    };
-    ensure_main_window(&app, &state, url, true)
-}
-
-#[tauri::command]
-async fn open_in_browser(
-    webview: Webview,
-    state: State<'_, DesktopState>,
-    target: String,
-) -> Result<(), String> {
-    require_trusted_control(&webview)?;
-    let cfg = state.resolved_config();
-    match target.as_str() {
-        "formal" => open_url_in_system_browser(&cfg.formal_web_url, None),
-        "setup" => open_url_in_system_browser(&cfg.setup_url, Some(cfg.port)),
-        "console" => open_url_in_system_browser(&cfg.console_url, Some(cfg.port)),
-        _ => Err("UNSUPPORTED_TARGET".to_string()),
+    let snap = refresh_status(&app, &state, false).await;
+    if snap.recommended_entry_url.is_empty() {
+        return Err("请先恢复本机服务。".into());
     }
+    if snap.recommended_entry_mode == "formal_web" {
+        if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+            if window.url().ok().is_some_and(|u| Some(u.origin().ascii_serialization()) == snap.config.formal_web_origin) {
+                show_and_focus_window(&app, MAIN_WINDOW_LABEL);
+                hide_window(&app, CONTROL_WINDOW_LABEL);
+                return Ok(());
+            }
+        }
+        let (reachable, message) = service::probe_formal_web_reachable(&snap.config).await;
+        if !reachable { return Err(message); }
+    }
+    ensure_main_window(&app, &state, Some(snap.recommended_entry_url), true)?;
+    hide_window(&app, CONTROL_WINDOW_LABEL);
+    Ok(())
 }
 
 #[tauri::command]
@@ -705,13 +702,6 @@ async fn hide_to_tray(webview: Webview, app: AppHandle) -> Result<(), String> {
     require_trusted_control(&webview)?;
     hide_window(&app, MAIN_WINDOW_LABEL);
     hide_window(&app, CONTROL_WINDOW_LABEL);
-    Ok(())
-}
-
-#[tauri::command]
-async fn quit_desktop_only(webview: Webview, app: AppHandle) -> Result<(), String> {
-    require_trusted_control(&webview)?;
-    trigger_quit_shell_only(&app);
     Ok(())
 }
 
@@ -820,9 +810,12 @@ fn main() {
         allow_insecure_test_manifest: opts.allow_insecure_test_manifest,
         quitting: AtomicBool::new(false),
         _instance_guard: Mutex::new(Some(guard)),
-        tray_handles: Mutex::new(None),
+        tray_status: Mutex::new(None),
         last_update: Mutex::new(None),
-        last_status: Mutex::new(None),
+        upgrading: tokio::sync::Mutex::new(()),
+        status: tokio::sync::Mutex::new(None),
+        schedule_changed: tokio::sync::Notify::new(),
+        restarting: AtomicBool::new(!no_auto_start_service),
     };
 
     let app = tauri::Builder::default()
@@ -838,12 +831,10 @@ fn main() {
             save_project_dir_manual,
             set_autostart_enabled,
             check_for_updates,
-            open_trusted_update_download,
+            install_update,
             open_main_entry,
-            open_in_browser,
             open_logs_directory,
             hide_to_tray,
-            quit_desktop_only,
             quit_and_stop_service,
         ])
         .setup(move |app| {
@@ -859,63 +850,17 @@ fn main() {
                 false,
                 None::<&str>,
             )?;
-            let tasks_item = MenuItem::with_id(
-                app,
-                "tray_tasks",
-                "活动任务：检测中…",
-                false,
-                None::<&str>,
-            )?;
             let open_main = MenuItem::with_id(app, "open_main", "打开 Happy", true, None::<&str>)?;
-            let open_control = MenuItem::with_id(app, "open_control", "本机服务管理与卸载", true, None::<&str>)?;
-            let hide_bg = MenuItem::with_id(app, "hide_background", "后台运行（隐藏窗口）", true, None::<&str>)?;
-            let sep1 = PredefinedMenuItem::separator(app)?;
-            let start_svc = MenuItem::with_id(app, "start_service", "启动本机服务", true, None::<&str>)?;
-            let restart_svc = MenuItem::with_id(app, "restart_service", "重启本机服务", true, None::<&str>)?;
-            let stop_svc = MenuItem::with_id(app, "stop_service", "停止本机服务", true, None::<&str>)?;
-            let update_item = MenuItem::with_id(app, "check_update", "检查版本更新", true, None::<&str>)?;
-            let sep2 = PredefinedMenuItem::separator(app)?;
-            let quit_shell = MenuItem::with_id(
-                app,
-                "quit_shell_only",
-                "仅退出桌面窗口（保留本机服务）",
-                true,
-                None::<&str>,
-            )?;
-            let quit_stop = MenuItem::with_id(
-                app,
-                "quit_and_stop",
-                "退出并停止本机服务",
-                true,
-                None::<&str>,
-            )?;
-
+            let open_control = MenuItem::with_id(app, "open_control", "设置与诊断…", true, None::<&str>)?;
+            let restart_svc = MenuItem::with_id(app, "restart_service", "重启服务", true, None::<&str>)?;
+            let update_item = MenuItem::with_id(app, "check_update", "检查更新", true, None::<&str>)?;
+            let quit_stop = MenuItem::with_id(app, "quit_and_stop", "退出 Happy", true, None::<&str>)?;
             let menu = Menu::with_items(
                 app,
-                &[
-                    &status_item,
-                    &tasks_item,
-                    &sep1,
-                    &open_main,
-                    &open_control,
-                    &hide_bg,
-                    &PredefinedMenuItem::separator(app)?,
-                    &start_svc,
-                    &restart_svc,
-                    &stop_svc,
-                    &update_item,
-                    &sep2,
-                    &quit_shell,
-                    &quit_stop,
-                ],
+                &[&status_item, &open_main, &open_control, &restart_svc, &update_item, &quit_stop],
             )?;
-
-            if let Ok(mut th) = state.tray_handles.lock() {
-                *th = Some(TrayHandles {
-                    status_item,
-                    tasks_item,
-                    update_item,
-                });
+            if let Ok(mut item) = state.tray_status.lock() {
+                *item = Some(status_item);
             }
 
             let tray_icon = Image::from_bytes(include_bytes!("../../icons/32x32.png"))
@@ -937,83 +882,40 @@ fn main() {
                         ..
                     } = event
                     {
-                        let app_h = tray.app_handle();
-                        let st = app_h.state::<DesktopState>();
-                        if app_h.get_webview_window(MAIN_WINDOW_LABEL).is_some() {
-                            show_and_focus_window(app_h, MAIN_WINDOW_LABEL);
-                        } else {
-                            let snap_url = st
-                                .last_status
-                                .lock()
-                                .ok()
-                                .and_then(|g| g.as_ref().map(|s| s.recommended_entry_url.clone()))
-                                .filter(|s| !s.is_empty());
-                            let _ = ensure_main_window(app_h, &st, snap_url, true);
-                        }
+                        open_happy(tray.app_handle());
                     }
                 })
                 .on_menu_event(|app_h, event| match event.id().as_ref() {
-                    "open_main" => {
-                        let st = app_h.state::<DesktopState>();
-                        if app_h.get_webview_window(MAIN_WINDOW_LABEL).is_some() {
-                            show_and_focus_window(app_h, MAIN_WINDOW_LABEL);
-                        } else {
-                            let snap_url = st
-                                .last_status
-                                .lock()
-                                .ok()
-                                .and_then(|g| g.as_ref().map(|s| s.recommended_entry_url.clone()))
-                                .filter(|s| !s.is_empty());
-                            let _ = ensure_main_window(app_h, &st, snap_url, true);
-                        }
-                    }
+                    "open_main" => open_happy(app_h),
                     "open_control" => {
                         let st = app_h.state::<DesktopState>();
                         let _ = ensure_control_window(app_h, &st, true);
                         let ah = app_h.clone();
                         tauri::async_runtime::spawn(async move {
                             let s = ah.state::<DesktopState>();
-                            let snap = collect_full_status(&s.install_dir, s.fallback_instance.as_deref(), false).await;
-                            update_tray_display(&ah, &s, &snap);
-                            let _ = ah.emit_to(CONTROL_WINDOW_LABEL, "desktop:status-updated", &snap);
+                            refresh_status(&ah, &s, false).await;
                         });
                     }
-                    "hide_background" => {
-                        hide_window(app_h, MAIN_WINDOW_LABEL);
-                        hide_window(app_h, CONTROL_WINDOW_LABEL);
-                    }
-                    action @ ("start_service" | "restart_service" | "stop_service") => {
+                    "restart_service" => {
                         let st = app_h.state::<DesktopState>();
                         let _ = ensure_control_window(app_h, &st, true);
                         let ah = app_h.clone();
-                        let action = action.to_owned();
                         tauri::async_runtime::spawn(async move {
                             let st = ah.state::<DesktopState>();
-                            let dir = &st.install_dir;
-                            let instance = st.fallback_instance.as_deref();
-                            let res = match action.as_str() {
-                                "start_service" => start_service_explicit(dir, instance, false).await,
-                                "restart_service" => restart_service_safe(dir, instance, false).await,
-                                _ => stop_service_safe(dir, instance, false, false).await,
-                            };
+                            if st.restarting.load(Ordering::SeqCst) { return; }
+                            let res = restart_and_refresh(&ah, &st, false).await;
                             if res.requires_confirmation {
                                 let _ = ah.emit_to(CONTROL_WINDOW_LABEL, "desktop:confirm-action",
-                                    serde_json::json!({ "action": action, "message": res.message }));
+                                    serde_json::json!({ "action": "restart_service", "message": res.message }));
                             } else {
                                 let _ = ah.emit_to(CONTROL_WINDOW_LABEL, "desktop:service-result", &res);
                             }
-                            let snap = collect_full_status(dir, instance, false).await;
-                            update_tray_display(&ah, &st, &snap);
-                            let _ = ah.emit_to(CONTROL_WINDOW_LABEL, "desktop:status-updated", &snap);
                         });
                     }
                     "check_update" => {
                         let st = app_h.state::<DesktopState>();
                         let _ = ensure_control_window(app_h, &st, true);
                         let _ = app_h.emit_to(CONTROL_WINDOW_LABEL, "desktop:trigger-update-check", ());
-                    }
-                    "quit_shell_only" => {
-                        trigger_quit_shell_only(app_h);
                     }
                     "quit_and_stop" => {
                         trigger_quit_and_stop(app_h);
@@ -1029,29 +931,14 @@ fn main() {
                     guard.start_listener(move |signal| {
                         let app_c = sig_app.clone();
                         let _ = sig_app.run_on_main_thread(move || match signal {
-                            InstanceSignal::ShowMain => {
-                                let st = app_c.state::<DesktopState>();
-                                if app_c.get_webview_window(MAIN_WINDOW_LABEL).is_some() {
-                                    show_and_focus_window(&app_c, MAIN_WINDOW_LABEL);
-                                } else {
-                                    let snap_url = st
-                                        .last_status
-                                        .lock()
-                                        .ok()
-                                        .and_then(|g| g.as_ref().map(|s| s.recommended_entry_url.clone()))
-                                        .filter(|s| !s.is_empty());
-                                    let _ = ensure_main_window(&app_c, &st, snap_url, true);
-                                }
-                            }
+                            InstanceSignal::ShowMain => open_happy(&app_c),
                             InstanceSignal::ShowControl => {
                                 let st = app_c.state::<DesktopState>();
                                 let _ = ensure_control_window(&app_c, &st, true);
                                 let ah = app_c.clone();
                                 tauri::async_runtime::spawn(async move {
                                     let s = ah.state::<DesktopState>();
-                                    let snap = collect_full_status(&s.install_dir, s.fallback_instance.as_deref(), false).await;
-                                    update_tray_display(&ah, &s, &snap);
-                                    let _ = ah.emit_to(CONTROL_WINDOW_LABEL, "desktop:status-updated", &snap);
+                                    refresh_status(&ah, &s, false).await;
                                 });
                             }
                             InstanceSignal::QuitDesktop => {
@@ -1062,74 +949,45 @@ fn main() {
                 }
             }
 
-            // Create hidden control window upfront if `--open-control` was passed, or bootstrap async startup
-            if open_control_initial {
-                ensure_control_window(&handle, &state, !start_hidden)?;
+            // Show progress on paired cold starts. The launcher still checks the identity.
+            let profile = std::path::Path::new(&cfg.state_dir);
+            let show_progress = !start_hidden && (open_control_initial ||
+                (profile.join("owner.json").is_file() && profile.join("happy/access.key").is_file()));
+            if show_progress {
+                ensure_control_window(&handle, &state, true)?;
             }
 
+            if let Some(number) = cfg.installed_build_number {
+                let path = updater::setup_path(&cfg, number);
+                if path.is_file() {
+                    tauri::async_runtime::spawn(async move {
+                        // Inno may still hold the file while starting the replacement desktop.
+                        for _ in 0..30 {
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            if std::fs::remove_file(&path).is_ok() { break; }
+                        }
+                    });
+                }
+            }
             let boot_app = handle.clone();
             tauri::async_runtime::spawn(async move {
                 let st = boot_app.state::<DesktopState>();
-                if !no_auto_start_service {
-                    let _ = ensure_launcher_started(&st.install_dir, st.fallback_instance.as_deref()).await;
-                }
-                let snap = collect_full_status(&st.install_dir, st.fallback_instance.as_deref(), false).await;
-                if let Ok(mut g) = st.last_status.lock() {
-                    *g = Some(snap.clone());
-                }
-                update_tray_display(&boot_app, &st, &snap);
-
-                let entry_url = if snap.recommended_entry_url.is_empty() {
-                    None
-                } else {
-                    Some(snap.recommended_entry_url.clone())
-                };
-                let is_offline_or_unready = entry_url.is_none();
-
+                let start_failed = !no_auto_start_service &&
+                    !ensure_launcher_started(&st.install_dir, st.fallback_instance.as_deref()).await.ok;
+                st.restarting.store(false, Ordering::SeqCst);
+                let snap = refresh_status(&boot_app, &st, false).await;
                 let app_ui = boot_app.clone();
                 let _ = boot_app.run_on_main_thread(move || {
+                    if start_hidden || show_progress { return; }
                     let st_ui = app_ui.state::<DesktopState>();
-                    if start_hidden {
-                        // Lazy-create WebView2 windows when starting hidden in tray (autostart):
-                        // keeps idle tray memory minimal (~7 MiB private RAM, 0 WebView2 processes)
-                        // until the user clicks the tray icon or launches Happy.
-                        return;
-                    }
-                    if !open_control_initial {
-                        let _ = ensure_main_window(&app_ui, &st_ui, entry_url, true);
-                        // When offline or service unready, also show the trusted local control window for 1-click recovery
-                        if is_offline_or_unready {
-                            let _ = ensure_control_window(&app_ui, &st_ui, true);
-                        }
+                    if !start_failed && snap.recommended_entry_mode == "setup" {
+                        // Pairing remains in the zero-privilege WebView.
+                        let _ = ensure_main_window(&app_ui, &st_ui, Some(snap.recommended_entry_url), true);
                     } else {
                         let _ = ensure_control_window(&app_ui, &st_ui, true);
                     }
                 });
-
-                // Lightweight non-intrusive background version check on startup (trusted HTTPS only)
-                let cfg_upd = st.resolved_config();
-                let upd = check_trusted_update(&cfg_upd, st.allow_insecure_test_manifest).await;
-                if let Ok(mut g) = st.last_update.lock() {
-                    *g = Some(upd);
-                }
-                update_tray_display(&boot_app, &st, &snap);
-
-                // Periodic tray status refresh (lightweight local probe every 15s)
-                let mut interval = tokio::time::interval(Duration::from_secs(15));
-                interval.tick().await;
-                loop {
-                    interval.tick().await;
-                    let st_loop = boot_app.state::<DesktopState>();
-                    if st_loop.is_quitting() {
-                        break;
-                    }
-                    let latest = collect_full_status(&st_loop.install_dir, st_loop.fallback_instance.as_deref(), false).await;
-                    if let Ok(mut g) = st_loop.last_status.lock() {
-                        *g = Some(latest.clone());
-                    }
-                    update_tray_display(&boot_app, &st_loop, &latest);
-                    let _ = boot_app.emit_to(CONTROL_WINDOW_LABEL, "desktop:status-updated", &latest);
-                }
+                monitor_status(boot_app.clone()).await;
             });
 
             Ok(())

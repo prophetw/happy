@@ -164,11 +164,11 @@ def inspect(target, root, meta):
 
 
 @contextmanager
-def build_source(out=None):
+def build_source(out=None, *, windows_test=False):
     if snapshot():
         yield ROOT
         return
-    require(sys.platform != 'linux', 'WSL builds require the managed checkout')
+    require(sys.platform != 'linux' or windows_test, 'WSL builds require the managed checkout')
     # Native Mac builds are outside the WSL release host.
     with TemporaryDirectory(prefix='happy-build-', dir=out.parent if out else None) as tmp:
         src = Path(tmp) / 'src'
@@ -186,7 +186,8 @@ def build(args, commit):
     env = environment(target, commit)
     meta = dict(target=target, sourceSHA=commit, lock=sha(ROOT / 'pnpm-lock.yaml'), node='22.22.0', pnpm='10.11.0')
     try:
-        with build_source(out) as src:
+        windows_test = target == 'windows' and args.action == 'test-package'
+        with build_source(out, windows_test=windows_test) as src:
             app = src / 'packages/happy-app'
             require(git('rev-parse', 'HEAD', cwd=src) == commit, 'Source changed')
             def run(*cmd, cwd=src):
@@ -197,9 +198,12 @@ def build(args, commit):
                 import preview
                 preview.prepare(src, root, commit, env)
             elif target == 'windows':
+                meta['buildNumber'] = int(git('rev-list', '--count', commit, cwd=src))
                 meta['testloop'] = git('rev-parse', 'HEAD', cwd=PEER)
                 env['TESTLOOP_ROOT'] = str(PEER)
                 run('bash', 'deploy/win-client-worker/build-win-package.sh', '--output-dir', root)
+                import windows_update
+                windows_update.create(root, '0.5.0-win-native+' + commit[:12], meta['buildNumber'], windows_test)
             elif target == 'web':
                 run('pnpm', 'exec', 'expo', 'export', '--platform', 'web', '--max-workers', '4', '--output-dir', root, cwd=app)
                 html = (root / 'index.html').read_bytes()
@@ -238,8 +242,10 @@ def build(args, commit):
         write(out / 'manifest.json', inventory(root, target == '8989'))
         (out / 'source-sha').write_text(commit + '\n')
         meta['manifestSHA256'] = sha(out / 'manifest.json')
-        write(out / 'release.json', meta)
-        seal_val = sha(out / 'release.json')
+        # A local Windows test package cannot be promoted as a sealed release.
+        receipt = out / ('test-package.json' if windows_test else 'release.json')
+        write(receipt, meta)
+        seal_val = sha(receipt)
         st.record_build_status(out, state='built', finishedAt=st.time.time(), seal=seal_val)
         print('seal', seal_val, flush=True)
     except BaseException as exc:
@@ -277,7 +283,7 @@ def main():
     p = argparse.ArgumentParser(description='Happy personal releases. See docs/release.md.')
     p.add_argument('target', choices=TARGETS + ('disk', 'e2e', 'containers', 'web-assets', 'maintain'))
     p.add_argument('action', nargs='?', default='plan',
-                   choices=['plan', 'apply', 'build', 'check', 'rehearse', 'remote', 'publish', 'rollback', 'live', 'accept', 'gc', 'gc-copies', 'finish'])
+                   choices=['plan', 'apply', 'build', 'test-package', 'check', 'rehearse', 'remote', 'publish', 'rollback', 'live', 'accept', 'gc', 'gc-copies', 'finish'])
     p.add_argument('--apply', metavar='PLAN_SHA256')
     for name in ['out', 'apk', 'windows', 'evidence']:
         p.add_argument('--' + name, type=lambda s: Path(os.path.abspath(s)))
@@ -299,6 +305,11 @@ def main():
     import retention
     import storage as st
     target = args.target
+    if args.action == 'test-package':
+        require(target == 'windows' and args.request and args.out and not args.apply
+                and not args.out.resolve().is_relative_to(ROOT), 'Windows tests need --request and a new external --out')
+        build(args, source(args))
+        return
     if target == 'disk':
         require(args.action == 'plan' and not args.apply, 'disk is read only')
         st.disk()

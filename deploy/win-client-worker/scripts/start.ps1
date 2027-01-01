@@ -4,8 +4,7 @@
     [switch]$OpenConsole,
     [switch]$StartWorker,
     [switch]$LauncherOnly,
-    [switch]$ResumePaired,
-    [switch]$NoAutoWorker
+    [switch]$ResumePaired
 )
 
 $ErrorActionPreference = "Stop"
@@ -94,7 +93,7 @@ if (-not $running) {
     $portOwner = Get-LoopbackPortOwnerInfo $port
     if ($portOwner.inUse) {
         $ownerDesc = if ($portOwner.pid) { "PID $($portOwner.pid) ($($portOwner.processName))" } else { "another local process" }
-        throw "[PORT_CONFLICT] Local loopback port $port is already occupied by $ownerDesc. Free port $port or change 'port' in '$configPath', then run Restart-Happy.cmd."
+        throw "[PORT_CONFLICT] Local loopback port $port is already occupied by $ownerDesc. Free port $port or change 'port' in '$configPath', then run 重启服务.cmd."
     }
 
     $serverScript = Join-Path $InstallDir "launcher\server.mjs"
@@ -140,15 +139,14 @@ if (-not $running) {
         $errTail = if (Test-Path -LiteralPath $launcherLog -PathType Leaf) {
             (Get-Content -Tail 20 $launcherLog -ErrorAction SilentlyContinue) -join " | "
         } else { "" }
-        throw "Happy local Web Launcher failed to start on http://127.0.0.1:$port/ using $nodeExe. Check '$launcherLog' or run Repair-Happy.cmd. $errTail"
+        throw "Happy local Web Launcher failed to start on http://127.0.0.1:$port/ using $nodeExe. Check '$launcherLog' or run scripts\Repair-Happy.cmd. $errTail"
     }
-    Write-Host "Started Happy Web Launcher (PID $launchedPid, mode=$runtimeMode) at http://127.0.0.1:$port/"
+    Write-Host "Started Happy Web Launcher (PID $launchedPid, mode=$runtimeMode)"
 } else {
-    Write-Host "Happy Web Launcher already running (mode=$runtimeMode) at http://127.0.0.1:$port/"
+    Write-Host "Happy Web Launcher already running (mode=$runtimeMode)"
 }
 
-# 2. Decide whether to start Worker (distinguishing Launcher vs Worker and respecting explicit stop)
-$intent = Get-LauncherIntentState $InstallDir
+# 2. Always resume a paired Worker, including when reusing a live launcher.
 $isPaired = $false
 if ($runtimeMode -eq "windows") {
     $stateDir = if ($cfg.windowsStateDir) { [string]$cfg.windowsStateDir } else { Join-Path $InstallDir "state" }
@@ -167,25 +165,16 @@ if ($runtimeMode -eq "windows") {
     }
 }
 
-$shouldStartWorker = $false
-if ($StartWorker -or ($ResumePaired -and $isPaired -and -not $LauncherOnly -and $runtimeMode -eq "windows")) {
-    $shouldStartWorker = $true
-} elseif (-not $LauncherOnly -and -not $NoAutoWorker -and $isPaired) {
-    if ($intent.workerDesired -eq "stopped") {
-        Write-Host "Worker was explicitly stopped earlier (respected). To start it, open http://127.0.0.1:$port/client-setup or run Start-Happy.cmd -StartWorker."
-    } else {
-        $shouldStartWorker = $true
-    }
-}
-
-if ($shouldStartWorker) {
+if (-not $LauncherOnly -and ($StartWorker -or $isPaired)) {
     try {
         if ($runtimeMode -eq "windows") {
             $wResp = Invoke-RestMethod -Method Post -ContentType "application/json" -Body "{}" -MaximumRedirection 0 -Uri "http://127.0.0.1:$port/api/local/worker/start" -TimeoutSec 25
             if (-not $wResp.ok) {
                 throw "Failed to start Native Windows Worker: $($wResp.error)"
             }
-            $deadline = (Get-Date).AddSeconds(20)
+            # Cold Windows starts can take over 20s before the daemon connects.
+            # Stop waiting as soon as Relay connects or the verified Worker exits.
+            $deadline = (Get-Date).AddSeconds(45)
             $ready = $false
             do {
                 $workers = (Inspect-HappyInstanceProcesses $InstallDir).WorkerProcesses
@@ -210,20 +199,19 @@ if ($shouldStartWorker) {
             if ($LASTEXITCODE -ne 0) {
                 throw "Failed to start WSL2 Worker: $wOut"
             }
-            Set-LauncherIntentState $InstallDir "running" "start.ps1"
             Write-Host "WSL2 Worker: $wOut"
         }
     } catch {
-        if ($StartWorker -or $ResumePaired) {
+        if ($runtimeMode -eq "windows" -or $StartWorker -or $ResumePaired) {
             throw
         } else {
             Write-Warning "Web Launcher is running, but auto-starting paired Worker failed: $($_.Exception.Message)"
-            Write-Warning "Open http://127.0.0.1:$port/client-setup or run Repair-Happy.cmd to inspect/recover without reinstalling."
+            Write-Warning "Run scripts\Repair-Happy.cmd to inspect/recover without reinstalling."
         }
     }
 }
 
-if ($ResumePaired -and -not $isPaired) { Write-Host '本机启动器已就绪。Worker 尚未配对，请打开本机配置。' }
+if ($ResumePaired -and -not $isPaired) { Write-Host '本机启动器已就绪。请打开 Happy 完成配对。' }
 if ($OpenConsole) {
     $consoleUrl = "http://127.0.0.1:$port/client-setup"
     Start-Process $consoleUrl | Out-Null

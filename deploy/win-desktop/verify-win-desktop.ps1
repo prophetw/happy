@@ -229,8 +229,8 @@ try {
 
     foreach ($scriptName in @("start.ps1", "stop.ps1", "restart.ps1", "repair.ps1")) {
         $body = @"
-param([string]`$InstallDir = "", [switch]`$StartWorker, [switch]`$WorkerOnly, [switch]`$Json)
-Add-Content -Path (Join-Path `$InstallDir 'qa-script-calls.log') -Value ("$scriptName|StartWorker=`$StartWorker|WorkerOnly=`$WorkerOnly")
+param([string]`$InstallDir = "", [switch]`$ResumePaired, [switch]`$StartWorker, [switch]`$WorkerOnly, [switch]`$Json)
+Add-Content -Path (Join-Path `$InstallDir 'qa-script-calls.log') -Value ("$scriptName|ResumePaired=`$ResumePaired|StartWorker=`$StartWorker|WorkerOnly=`$WorkerOnly")
 if ("$scriptName" -eq "repair.ps1" -and `$Json) {
     Write-Output '{"ok":true,"code":"QA_REPAIRED"}'
 } else {
@@ -256,7 +256,7 @@ if ("$scriptName" -eq "repair.ps1" -and `$Json) {
         windowsStateDir = (Join-Path $qaOnlineDir "state")
     } | ConvertTo-Json -Depth 4
     Write-Utf8 (Join-Path $qaOnlineDir "config.json") $onlineCfg
-    Write-Utf8 (Join-Path $qaOnlineDir "VERSION") "0.5.0-win-native+3634416a67a0`nHappy qa-test`n"
+    Write-Utf8 (Join-Path $qaOnlineDir "VERSION") "0.5.0-win-native+3634416a67a0`nBuildNumber 100`nHappy qa-test`n"
     Write-Utf8 (Join-Path $qaOnlineDir "launcher-state.json") '{"workerDesired":"running","updatedAt":"2026-12-25T00:00:00Z","updatedBy":"qa"}'
     New-Item -ItemType Directory -Path (Join-Path $qaOnlineDir "state\happy") -Force | Out-Null
 
@@ -412,6 +412,7 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
       version: '0.5.0-win-native+999999999999',
+      buildNumber: 101,
       desktopVersion: '0.2.0',
       notes: 'QA mock trusted update',
       zip: {
@@ -475,24 +476,34 @@ daemonServer.listen(daemonPort, '127.0.0.1');
     if (-not $t1Pass) { throw "Test 1 failed: $cfgOut" }
 
     # ------------------------------------------------------------------
-    # Test 2: Online launch (real formal Happy Web in WebView2), NO duplicate start.ps1, Single Instance, Screenshot
+    # Test 2: Online launch (real formal Happy Web in WebView2), one paired-service check, Single Instance, Screenshot
     # ------------------------------------------------------------------
     $desktopProcOnline = Start-Process -FilePath $qaExeOnline -ArgumentList @("--install-dir", $qaOnlineDir) -PassThru
-    $mainWin = $null
-    for ($i = 0; $i -lt 60; $i++) {
-        Start-Sleep -Milliseconds 300
-        $wins = [WinDesktopTestHelper]::GetProcessWindows([uint32]$desktopProcOnline.Id)
-        $mainWin = $wins | Where-Object { $_.Visible -and $_.Title -like "Happy (*" -and $_.Title -notlike "*状态与设置*" } | Select-Object -First 1
-        if ($mainWin) { break }
+    function Wait-ConnectionPanel($proc) {
+        for ($i = 0; $i -lt 60; $i++) {
+            Start-Sleep -Milliseconds 300
+            $wins = [WinDesktopTestHelper]::GetProcessWindows([uint32]$proc.Id)
+            if ($wins | Where-Object { $_.Visible -and $_.Title -like "*设置与诊断*" }) { return }
+        }
+        throw "Connection panel did not appear"
     }
-    Start-Sleep -Seconds 4 # Allow formal Web page to render cleanly
-
+    Wait-ConnectionPanel $desktopProcOnline
     $scriptCallsAfterBoot = (Read-Utf8Safe $markerFile).Trim()
-    $noDuplicateStart = [string]::IsNullOrEmpty($scriptCallsAfterBoot)
+    $noDuplicateStart = $scriptCallsAfterBoot -eq 'start.ps1|ResumePaired=True|StartWorker=False|WorkerOnly=False'
     $results.tests.noDuplicateWorkerStart = @{
         pass = $noDuplicateStart
         scriptCalls = $scriptCallsAfterBoot
     }
+
+    Start-Process -FilePath $qaExeOnline -ArgumentList @("--install-dir", $qaOnlineDir) -PassThru -Wait | Out-Null
+    $mainWin = $null
+    for ($i = 0; $i -lt 60; $i++) {
+        Start-Sleep -Milliseconds 300
+        $wins = [WinDesktopTestHelper]::GetProcessWindows([uint32]$desktopProcOnline.Id)
+        $mainWin = $wins | Where-Object { $_.Visible -and $_.Title -like "Happy (*" -and $_.Title -notlike "*设置与诊断*" } | Select-Object -First 1
+        if ($mainWin) { break }
+    }
+    Start-Sleep -Seconds 4 # Allow formal Web page to render cleanly
 
     if ($mainWin) {
         $shot1 = Join-Path $ArtifactsDir "01-main-formal-web.png"
@@ -525,7 +536,7 @@ daemonServer.listen(daemonPort, '127.0.0.1');
     for ($i = 0; $i -lt 40; $i++) {
         Start-Sleep -Milliseconds 250
         $wins = [WinDesktopTestHelper]::GetProcessWindows([uint32]$desktopProcOnline.Id)
-        $ctrlWin = $wins | Where-Object { $_.Visible -and $_.Title -like "*状态与设置*" } | Select-Object -First 1
+        $ctrlWin = $wins | Where-Object { $_.Visible -and $_.Title -like "*设置与诊断*" } | Select-Object -First 1
         if ($ctrlWin) { break }
     }
     Start-Sleep -Seconds 2
@@ -590,7 +601,7 @@ daemonServer.listen(daemonPort, '127.0.0.1');
     Start-Process -FilePath $qaExeOnline -ArgumentList @("--install-dir", $qaOnlineDir, "--open-control") -PassThru -Wait | Out-Null
     Start-Sleep -Seconds 3
     $winsActive = [WinDesktopTestHelper]::GetProcessWindows([uint32]$desktopProcOnline.Id)
-    $ctrlWinActive = $winsActive | Where-Object { $_.Visible -and $_.Title -like "*状态与设置*" } | Select-Object -First 1
+    $ctrlWinActive = $winsActive | Where-Object { $_.Visible -and $_.Title -like "*设置与诊断*" } | Select-Object -First 1
     if ($ctrlWinActive) {
         $shot3 = Join-Path $ArtifactsDir "03-control-active-tasks.png"
         [void][WinDesktopTestHelper]::SetForegroundWindow($ctrlWinActive.Handle)
@@ -628,6 +639,8 @@ daemonServer.listen(daemonPort, '127.0.0.1');
     if (Test-Path $probeResultFile) { Remove-Item -Force $probeResultFile }
 
     $desktopProcSec = Start-Process -FilePath $qaExeOnline -ArgumentList @("--install-dir", $qaOnlineDir, "--no-auto-start-service") -PassThru
+    Wait-ConnectionPanel $desktopProcSec
+    Start-Process -FilePath $qaExeOnline -ArgumentList @("--install-dir", $qaOnlineDir) -PassThru -Wait | Out-Null
     $probeReceived = $false
     for ($i = 0; $i -lt 50; $i++) {
         Start-Sleep -Milliseconds 300
@@ -654,18 +667,9 @@ daemonServer.listen(daemonPort, '127.0.0.1');
     for ($i = 0; $i -lt 50; $i++) {
         Start-Sleep -Milliseconds 300
         $wins = [WinDesktopTestHelper]::GetProcessWindows([uint32]$desktopProcOffline.Id)
-        if (-not $offMainWin) { $offMainWin = $wins | Where-Object { $_.Visible -and $_.Title -like "Happy (*" -and $_.Title -notlike "*状态与设置*" } | Select-Object -First 1 }
-        if (-not $offCtrlWin) { $offCtrlWin = $wins | Where-Object { $_.Visible -and $_.Title -like "*状态与设置*" } | Select-Object -First 1 }
-        if ($offMainWin -and $offCtrlWin) { break }
-    }
-    Start-Sleep -Seconds 5
-    if ($offMainWin) {
-        $shot4 = Join-Path $ArtifactsDir "04-offline-fallback.png"
-        [void][WinDesktopTestHelper]::SetForegroundWindow($offMainWin.Handle)
-        Start-Sleep -Milliseconds 400
-        if (Capture-WindowScreenshot $offMainWin.Handle $shot4) {
-            $results.screenshots.offlineFallback = $shot4
-        }
+        if (-not $offMainWin) { $offMainWin = $wins | Where-Object { $_.Visible -and $_.Title -like "Happy (*" -and $_.Title -notlike "*设置与诊断*" } | Select-Object -First 1 }
+        if (-not $offCtrlWin) { $offCtrlWin = $wins | Where-Object { $_.Visible -and $_.Title -like "*设置与诊断*" } | Select-Object -First 1 }
+        if ($offCtrlWin) { break }
     }
     if ($offCtrlWin) {
         $shot5 = Join-Path $ArtifactsDir "05-offline-recovery-control.png"
@@ -682,7 +686,7 @@ daemonServer.listen(daemonPort, '127.0.0.1');
     }
     $desktopProcOffline = $null
     $results.tests.offlineGracefulRecovery = @{
-        pass = ($null -ne $offMainWin) -and ($null -ne $offCtrlWin)
+        pass = ($null -eq $offMainWin) -and ($null -ne $offCtrlWin)
         offlineMainOpened = ($null -ne $offMainWin)
         recoveryControlOpened = ($null -ne $offCtrlWin)
     }

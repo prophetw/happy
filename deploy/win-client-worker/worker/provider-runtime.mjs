@@ -76,7 +76,9 @@ function resolveReasoningCatalog(model, context = {}) {
   }
   return {
     default_reasoning_level: 'none',
-    supported_reasoning_levels: [],
+    // The local Dot uses 'none' for custom providers. Codex model/list
+    // must expose the same value or validation rejects startup.
+    supported_reasoning_levels: [{ effort: 'none', description: 'No reasoning effort' }],
   };
 }
 

@@ -2,19 +2,12 @@
 
 本目录交付 **Happy Windows 轻量桌面壳（`HappyDesktop.exe`）** 及其独立构建脚本与接口协议，复用仓库既有 Tauri v2 工程（`packages/happy-app/src-tauri`）与系统内置 Windows WebView2，不另建业务前端、不另建发布系统。
 
-> **职责边界**：
-> - 本分支（`fork/win-desktop-20261225`）仅改动桌面壳工程（`packages/happy-app/src-tauri/`）及本目录（`deploy/win-desktop/`），**不修改** `deploy/win-client-worker/`、`scripts/happy-release`、`packages/happy-app/sources/`、正式站或 TestLoop。
-> - 安装包整合、快捷方式、版本清单发布、签名/受管验收与回退由 Windows 运行时集成方统一负责。
-> - 功能与安全实测全部通过后，本目录将新增 `INTEGRATION_READY.md` 并随最终提交推送至 `fork/win-desktop-20261225`。
-
----
-
 ## 1. 架构与安全边界摘要
 
 | 维度 | 设计约定 |
 | --- | --- |
-| **前端复用** | 100% 复用远端正式 Happy Web（`config.json` 的 `formalWebUrl`）及现有本地启动器页面（`http://127.0.0.1:<port>/setup`、`/client-setup`）；**零重复打包 Web 静态站点**。 |
-| **本地服务复用** | 100% 复用既有 `%LOCALAPPDATA%\HappyClientWorker\<instance>` 目录、`config.json`、`defaults.json`、`VERSION`、`launcher-state.json`、`state/` 及 `scripts/{start,stop,restart,repair,status}.ps1`；不重复造启动器或 Worker。 |
+| **前端复用** | 复用正式 Happy Web 和启动器的首次配对卡片。本机管理使用内嵌设置与诊断窗口，旧控制台仅用于排障。 |
+| **本地服务复用** | 100% 复用既有 `%LOCALAPPDATA%\HappyClientWorker\<instance>` 目录、`config.json`、`defaults.json`、`VERSION`、`state/` 及 `scripts/{start,stop,restart,repair,status}.ps1`；不重复造启动器或 Worker。 |
 | **双窗口权限隔离** | - **`main` 业务窗口**：仅加载配置中的 `formalWebUrl` 或本实例 `http://127.0.0.1:<port>`，**零 Tauri IPC 权限**（不在任何 capability 中授权，禁止远端通用 IPC / 命令 / 文件 / 注册表访问）。<br>- **`control` 可信本地控制台窗口**：仅加载二进制内嵌的本地静态资源（`tauri.localhost`），严格 CSP（无 `unsafe-inline` 脚本、无 `innerHTML`），所有本机特权操作仅由该窗口显式触发，并在 Rust 命令层二次校验窗口标签与来源。 |
 | **导航与外链控制** | `main` 窗口仅允许同源 `formalWebUrl` 与本实例 `127.0.0.1:<port>`；非允许来源的 `https://` 链接改由系统默认浏览器打开；无条件拦截 `file:`、`javascript:`、`data:`、`smb:`、`ms-msdt:` 等危险协议；`control` 窗口禁止跳离本地内嵌源。 |
 | **WebView2 隔离** | 每个实例使用独立 WebView2 数据目录 `<InstallDir>\desktop-webview`，保护正式账号，允许 QA / 多实例并行运行且互不串号，升级保留登录态。 |
@@ -28,13 +21,13 @@
    - 使用按规范化 `InstallDir` SHA-256 派生的 Win32 命名互斥锁 `Local\HappyDesktop_Mutex_<hash16>` 与唤醒通道 `Local\HappyDesktop_Event_<hash16>`（不额外占用网络端口）。
    - 重复启动同一实例时，唤醒并前置已有窗口后立即退出（退出码 `0`），**绝不重复启动 Launcher 或 Worker**。
    - 不同 `--install-dir` 的隔离实例可同时运行、互不干扰。
-2. **明确区分三种关闭动作**
-   - **关闭窗口（点 `X` 或托盘「后台运行」）**：仅隐藏窗口到系统托盘，桌面壳与本机服务保持后台运行。
-   - **仅退出桌面窗口**：仅关闭桌面壳进程与托盘，**保留 Launcher / Worker / Hosted Dot 后台运行**，不中断在途任务。
-   - **停止本机服务 / 退出并停止本机服务**：显式触发，先检测活动任务（读取 `state/dot-status.json` `executions`、`state/happy/daemon.state.json` 对应 daemon `POST /list` 及本机状态接口），存在活动任务时阻止静默强停并要求用户明确确认；确认或空闲后调用既有 `scripts\stop.ps1` 优雅停服并尊重 `launcher-state.json`。
-3. **启动不重复拉起 Worker**
-   - 启动桌面壳时先探测 `http://127.0.0.1:<port>/api/local/health`（核对 `instanceName` 与 `installDir`）；若本实例启动器已健康运行，不重复调用 `start.ps1`。
-   - 若启动器未运行且未传 `--no-auto-start-service`，调用既有 `scripts\start.ps1 -InstallDir <InstallDir>`（不传 `-OpenBrowser` 与 `-StartWorker`），完全沿用其对 `launcher-state.json`（`workerDesired == "stopped"`）的尊重与防重复启动逻辑。
+2. **隐藏与退出**
+   - 点主窗口的 X 会隐藏到托盘。托盘依次显示状态与进行中任务数、打开 Happy、设置与诊断…、重启服务、检查更新、退出 Happy。
+   - 退出 Happy 先检查活动任务，需要时请求确认，停服成功后再退出。安装维护专用的 `--quit-desktop` 只关闭桌面进程。
+3. **服务恢复**
+   - 启动、再次打开和「启动 / 恢复服务」均调用 `scripts\start.ps1 -ResumePaired`，验证端口归属，复用当前实例的启动器与 Worker，按配对状态恢复未运行的 Worker 和已启用的 Dot。停止仅影响当前运行，不跨启动生效。
+   - 启动时显示本机状态或首次配对卡片。托盘和诊断共用一份快照，状态变化才推送。已在线每 60 秒读取本机状态，服务恢复时每 2 秒检查一次，持续异常时降至每 15 秒一次。默认折叠诊断，定时检查只访问本机。
+   - 版本检查按 `VERSION` 中的数字版本和 `BuildNumber` 比较。远端清单必须有 `buildNumber` 且严格更新，并通过清单验签，才提供升级入口。
 4. **可选开机自启（用户级、按实例隔离）**
    - 默认关闭，仅由用户在可信本地窗口显式开启。
    - 写入当前用户注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，值名固定为 `HappyDesktop_<safe_instance>`，值内容为 `"<HappyDesktop.exe>" --install-dir "<InstallDir>" --start-hidden`（无需管理员权限；QA 实例可独立开关与清理）。
@@ -127,7 +120,7 @@ bash deploy/win-desktop/build-win-desktop.sh \
   - 目标：`<InstallDir>\HappyDesktop.exe`
   - 参数：`--install-dir "<InstallDir>"`
   - 工作目录：`<InstallDir>`
-  - 保留既有 `Open-Happy-Console.cmd`、`Start-Happy.cmd`、`Stop-Happy.cmd`、`Restart-Happy.cmd`、`Status-Happy.cmd`、`Repair-Happy.cmd` 不变作为兜底与运维脚本。
+  - 默认实例只创建 `Happy.lnk`。根目录保留 `happy.cmd`、`重启服务.cmd`、`卸载客户端.cmd`，诊断脚本在 `scripts\` 下。
 - **覆盖升级前（`install.ps1`）**：
   - 若 `<InstallDir>\HappyDesktop.exe` 正在运行，先执行（注意 `HappyDesktop.exe` 为 Windows GUI 子系统程序，PowerShell 须使用 `Start-Process -Wait` 等待退出完成）：
     ```powershell
@@ -137,33 +130,20 @@ bash deploy/win-desktop/build-win-desktop.sh \
 - **卸载（`uninstall.ps1`）**：
   - 先通过 `Start-Process -Wait` 依次执行 `--quit-desktop` 与 `--disable-autostart`，清理当前实例的自启注册表项，再按既有卸载策略删除文件。
 
-### 5.4 受信任版本检查清单协议（可选增强）
-桌面壳内置受信任版本检查，按以下顺序确定清单 URL：
-1. `<InstallDir>\defaults.json` 中的 `desktopUpdate.manifestUrl`（或 `releaseManifestUrl`）
-2. 默认回退：`<formalWebUrl 源>/happy/assets/windows/release.json`
+### 5.4 签名升级
 
-**强制信任规则**：
-- 清单 URL 与下载包 `zip.url` **必须**使用 `https://` 且与配置的 `formalWebUrl` / `remoteOrigin` 同源（`scheme + host + port` 一致，或命中 `defaults.json` 显式声明的 `desktopUpdate.trustedOrigins` 中 HTTPS 源）；拒绝明文 HTTP、跨源重定向及任何含凭据的 URL。
-- 清单 JSON 格式直接兼容仓库现有 `packages/happy-app/sources/sync/windowsRelease.json`：
-  ```json
-  {
-    "version": "0.5.0-win-native+3634416a67a0",
-    "desktopVersion": "0.1.0",
-    "notes": "可选纯文本更新说明",
-    "zip": {
-      "url": "https://szsp.suitbim.com.cn:7100/happy/assets/windows/happy-client-worker-0.5.0-win-native+3634416a67a0-win-x64.zip",
-      "bytes": 253200856,
-      "sha256": "3441646469f80b6137631411abedc3eb7bb549c189c4fd543ab3922e51555818"
-    }
-  }
-  ```
-- 比较本机 `<InstallDir>\VERSION` 首行与清单 `version`（以及可选 `desktopVersion`）。若远端站点暂未部署该 JSON（返回 404），界面友好提示「远端暂未发布版本清单」，不影响正常使用。
-- 发现新版本时，仅做**升级提示 + 校验可信来源下载入口 + 升级前安全停服准备（尊重活动任务）**，不自动静默覆盖运行中的文件，也不引入独立发布/更新系统。
+托盘和面板共用检查更新命令。默认读取正式站点的 `/happy/assets/windows/release.json`，支持安装包中 `defaults.json` 的受信 HTTPS 来源。检查和下载均拒绝重定向。只有原生 Windows 实例使用一键升级。
+
+清单包含包版本、构建号、ZIP、可选组件、安装器的 URL、字节数和 SHA-256。签名覆盖移除 `signature` 后按键递归排序的紧凑 UTF-8 JSON，签名字段为 Ed25519 签名的十六进制。客户端内置公钥，只允许严格更高的已签名版本。旧清单缺构建号时继续保留当前版本。
+
+点击「立即升级」后，客户端检查活动任务、下载至当前用户临时目录、从磁盘重新读取并核实长度与 SHA-256，持有禁止写入的文件句柄启动安装器。安装器再次检查任务和文件，退出同目录旧进程，覆盖后自动恢复上线。Windows 的「已安装的应用」、控制面板和离线卸载命令共用实例卸载脚本，保留用户数据。
+
+隔离测试时，仅显式传入 `--allow-insecure-test-manifest` 的进程使用 `http://127.0.0.1:28694/release.json`，仍然强制验签。正常启动没有该入口。
 
 ---
 
 ## 6. 状态说明
 
-- 当前阶段：**桌面壳实现、Rust 单元与集成测试（18/18）及原生 Windows 隔离实测（11/11）已全部通过**。
+- 历史隔离实测结果只适用于当时的构建，当前版本以本次验收报告为准。
 - 集成方核实与接入清单：详见同目录 [`INTEGRATION_READY.md`](./INTEGRATION_READY.md)。
 - 可复现隔离验收脚本：`deploy/win-desktop/verify-win-desktop.ps1`（使用独立临时目录与端口，不触碰正式实例、真实账号或用户自启项）。

@@ -104,15 +104,7 @@ pub struct RawPackageDefaults {
     pub desktop_update: Option<DesktopUpdateDefaults>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct LauncherIntent {
-    pub worker_desired: String,
-    pub updated_at: String,
-    pub updated_by: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedDesktopConfig {
     pub install_dir: String,
@@ -125,7 +117,6 @@ pub struct ResolvedDesktopConfig {
     pub port: u16,
     pub local_origin: String,
     pub setup_url: String,
-    pub console_url: String,
     pub formal_web_url: String,
     pub formal_web_origin: Option<String>,
     pub remote_origin: String,
@@ -136,11 +127,11 @@ pub struct ResolvedDesktopConfig {
     pub logs_dir: String,
     pub ca_cert_path: String,
     pub installed_package_version: String,
+    pub installed_build_number: Option<u64>,
     pub desktop_shell_version: String,
     pub update_manifest_url: String,
     pub trusted_update_origins: Vec<String>,
     pub setup_completed: bool,
-    pub launcher_intent: LauncherIntent,
 }
 
 fn looks_like_install_dir(dir: &Path) -> bool {
@@ -210,49 +201,13 @@ pub fn compute_instance_key_hash(install_dir: &Path) -> String {
     hex
 }
 
-pub fn read_launcher_intent(install_dir: &Path) -> LauncherIntent {
-    let p = install_dir.join("launcher-state.json");
-    if let Ok(raw) = fs::read_to_string(&p) {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-            let desired = v
-                .get("workerDesired")
-                .and_then(|x| x.as_str())
-                .filter(|s| matches!(*s, "running" | "stopped" | "auto"))
-                .unwrap_or("auto")
-                .to_string();
-            return LauncherIntent {
-                worker_desired: desired,
-                updated_at: v
-                    .get("updatedAt")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                updated_by: v
-                    .get("updatedBy")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-            };
-        }
-    }
-    LauncherIntent {
-        worker_desired: "auto".to_string(),
-        updated_at: String::new(),
-        updated_by: String::new(),
-    }
-}
-
-pub fn read_installed_version(install_dir: &Path) -> String {
-    let p = install_dir.join("VERSION");
-    if let Ok(raw) = fs::read_to_string(&p) {
-        if let Some(first) = raw.lines().next() {
-            let trimmed = first.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
-        }
-    }
-    "unknown".to_string()
+fn read_installed_version(install_dir: &Path) -> (String, Option<u64>) {
+    let raw = fs::read_to_string(install_dir.join("VERSION")).unwrap_or_default();
+    let mut lines = raw.lines();
+    let label = lines.next().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("unknown");
+    let mut numbers = lines.filter_map(|line| line.strip_prefix("BuildNumber "));
+    let number = numbers.next().and_then(|s| s.parse().ok()).filter(|_| numbers.next().is_none());
+    (label.to_string(), number)
 }
 
 fn normalize_formal_web_url(raw: &str) -> Option<String> {
@@ -318,7 +273,6 @@ pub fn load_resolved_config(install_dir: &Path, fallback_instance: Option<&str>)
         .unwrap_or(18765);
     let local_origin = format!("http://127.0.0.1:{port}");
     let setup_url = format!("{local_origin}/setup");
-    let console_url = format!("{local_origin}/client-setup");
 
     let remote_origin = raw_cfg
         .remote_origin
@@ -405,6 +359,7 @@ pub fn load_resolved_config(install_dir: &Path, fallback_instance: Option<&str>)
             }
         });
 
+    let (installed_package_version, installed_build_number) = read_installed_version(install_dir);
     ResolvedDesktopConfig {
         install_dir: install_dir.to_string_lossy().to_string(),
         install_dir_exists: install_dir.is_dir(),
@@ -416,7 +371,6 @@ pub fn load_resolved_config(install_dir: &Path, fallback_instance: Option<&str>)
         port,
         local_origin,
         setup_url,
-        console_url,
         formal_web_url,
         formal_web_origin,
         remote_origin,
@@ -429,12 +383,12 @@ pub fn load_resolved_config(install_dir: &Path, fallback_instance: Option<&str>)
             .to_string(),
         logs_dir: install_dir.join("logs").to_string_lossy().to_string(),
         ca_cert_path: raw_cfg.ca_cert_path.unwrap_or_default(),
-        installed_package_version: read_installed_version(install_dir),
+        installed_package_version,
+        installed_build_number,
         desktop_shell_version: DESKTOP_SHELL_VERSION.to_string(),
         update_manifest_url,
         trusted_update_origins,
         setup_completed: raw_cfg.setup_completed.unwrap_or(false),
-        launcher_intent: read_launcher_intent(install_dir),
     }
 }
 
@@ -487,7 +441,7 @@ mod tests {
             }"#,
         )
         .unwrap();
-        fs::write(dir.join("VERSION"), "0.5.0-win-native+3634416a67a0\nHappy abc\n").unwrap();
+        fs::write(dir.join("VERSION"), "0.5.0-win-native+3634416a67a0\nHappy abc\nBuildNumber 100\n").unwrap();
         fs::write(
             dir.join("launcher-state.json"),
             r#"{"workerDesired":"stopped","updatedAt":"2026-12-25T00:00:00Z","updatedBy":"stop.ps1"}"#,
@@ -500,7 +454,9 @@ mod tests {
         assert_eq!(cfg.formal_web_url, "https://szsp.suitbim.com.cn:7100/happy/");
         assert_eq!(cfg.formal_web_origin.as_deref(), Some("https://szsp.suitbim.com.cn:7100"));
         assert_eq!(cfg.installed_package_version, "0.5.0-win-native+3634416a67a0");
-        assert_eq!(cfg.launcher_intent.worker_desired, "stopped");
+        assert_eq!(cfg.installed_build_number, Some(100));
+        fs::write(dir.join("VERSION"), "0.5.0-win-native+3634416a67a0\n").unwrap();
+        assert_eq!(read_installed_version(&dir).1, None);
         assert_eq!(
             cfg.update_manifest_url,
             "https://szsp.suitbim.com.cn:7100/happy/assets/windows/release.json"

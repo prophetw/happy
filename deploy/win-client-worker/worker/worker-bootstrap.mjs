@@ -2732,7 +2732,7 @@ async function cmdStopWorker(cfg) {
   if (IS_WIN) {
     // The desktop, CLI and local Worker API share the same ownership and shutdown checks.
     const output = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-      '-File', join(dirname(runtimeRoot), 'scripts', 'stop.ps1'), '-WorkerOnly', '-PreserveWorkerIntent'],
+      '-File', join(dirname(runtimeRoot), 'scripts', 'stop.ps1'), '-WorkerOnly'],
       { encoding: 'utf8', timeout: 65000, windowsHide: true });
     process.stdout.write(output.includes('ALREADY_STOPPED') ? 'ALREADY_STOPPED\n' : 'STOPPED\n');
     return;

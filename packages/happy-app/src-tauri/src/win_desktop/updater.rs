@@ -1,13 +1,15 @@
-use chrono::Utc;
 use reqwest::redirect::Policy;
 use reqwest::Client;
+use ring::signature;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fs;
-use std::path::Path;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::config::ResolvedDesktopConfig;
-use crate::security::{redact_url_for_log, validate_trusted_https_url};
+use crate::security::validate_trusted_https_url;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -21,30 +23,39 @@ pub struct ReleaseZipMeta {
 #[serde(rename_all = "camelCase")]
 pub struct ReleaseManifest {
     pub version: String,
+    pub build_number: Option<u64>,
     pub desktop_version: Option<String>,
-    pub notes: Option<String>,
     pub zip: ReleaseZipMeta,
+    pub installer: Option<ReleaseZipMeta>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateCheckResult {
-    pub checked_at: String,
-    pub status: String, // "up_to_date" | "update_available" | "not_published" | "untrusted" | "offline" | "invalid_manifest"
-    pub current_version: String,
-    pub current_desktop_version: String,
+    pub status: String,
     pub latest_version: Option<String>,
-    pub latest_desktop_version: Option<String>,
-    pub manifest_url: String,
-    pub download_url: Option<String>,
-    pub download_sha256: Option<String>,
-    pub download_bytes: Option<u64>,
-    pub notes: String,
+    pub latest_build: Option<u64>,
     pub message: String,
+    #[serde(skip)]
+    installer: Option<ReleaseZipMeta>,
+}
+
+impl UpdateCheckResult {
+    fn unavailable(status: &str, message: &str) -> Self {
+        Self {
+            status: status.into(),
+            message: message.into(),
+            latest_version: None,
+            latest_build: None,
+            installer: None,
+        }
+    }
 }
 
 pub fn is_valid_sha256_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F'))
+    s.len() == 64
+        && s.bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F'))
 }
 
 pub fn is_valid_version_label(s: &str) -> bool {
@@ -68,7 +79,11 @@ pub fn validate_manifest(
             return Err("INVALID_DESKTOP_VERSION_STRING".to_string());
         }
     }
-    validate_trusted_https_url(&manifest.zip.url, trusted_origins, allow_loopback_http_for_test)?;
+    validate_trusted_https_url(
+        &manifest.zip.url,
+        trusted_origins,
+        allow_loopback_http_for_test,
+    )?;
     if manifest.zip.bytes == 0 || manifest.zip.bytes > 4 * 1024 * 1024 * 1024 {
         return Err("INVALID_ZIP_SIZE".to_string());
     }
@@ -78,287 +93,267 @@ pub fn validate_manifest(
     Ok(())
 }
 
-/// Decide whether remote version represents an available upgrade over current installed version.
-pub fn has_available_update(
-    current_pkg: &str,
-    current_desktop: &str,
-    remote_pkg: &str,
-    remote_desktop: Option<&str>,
-) -> bool {
-    let cur = current_pkg.trim();
-    let rem = remote_pkg.trim();
-    if !rem.is_empty() && cur != "unknown" && cur != rem {
-        return true;
-    }
-    if let Some(rd) = remote_desktop.map(str::trim).filter(|s| !s.is_empty()) {
-        if rd != current_desktop.trim() {
-            return true;
-        }
-    }
-    false
+// SHA, prerelease labels and the independent desktop shell version are not ordered.
+fn version_key(label: &str, build: Option<u64>) -> Option<(u64, u64, u64, u64)> {
+    let version = semver::Version::parse(label.trim()).ok()?;
+    Some((
+        version.major,
+        version.minor,
+        version.patch,
+        build.filter(|n| *n > 0)?,
+    ))
 }
 
-pub async fn check_trusted_update(
-    cfg: &ResolvedDesktopConfig,
-    allow_loopback_http_for_test: bool,
-) -> UpdateCheckResult {
-    let checked_at = Utc::now().to_rfc3339();
-    if cfg.update_manifest_url.trim().is_empty() {
-        return UpdateCheckResult {
-            checked_at,
-            status: "untrusted".to_string(),
-            current_version: cfg.installed_package_version.clone(),
-            current_desktop_version: cfg.desktop_shell_version.clone(),
-            latest_version: None,
-            latest_desktop_version: None,
-            manifest_url: String::new(),
-            download_url: None,
-            download_sha256: None,
-            download_bytes: None,
-            notes: String::new(),
-            message: "尚未配置正式站点或版本清单地址，无法执行受信任版本检查。".to_string(),
-        };
-    }
-
-    let validated_url = match validate_trusted_https_url(
-        &cfg.update_manifest_url,
-        &cfg.trusted_update_origins,
-        allow_loopback_http_for_test,
+pub fn has_available_update(
+    current_pkg: &str,
+    current_build: Option<u64>,
+    remote_pkg: &str,
+    remote_build: Option<u64>,
+) -> bool {
+    match (
+        version_key(current_pkg, current_build),
+        version_key(remote_pkg, remote_build),
     ) {
-        Ok(u) => u,
-        Err(code) => {
-            return UpdateCheckResult {
-                checked_at,
-                status: "untrusted".to_string(),
-                current_version: cfg.installed_package_version.clone(),
-                current_desktop_version: cfg.desktop_shell_version.clone(),
-                latest_version: None,
-                latest_desktop_version: None,
-                manifest_url: cfg.update_manifest_url.clone(),
-                download_url: None,
-                download_sha256: None,
-                download_bytes: None,
-                notes: String::new(),
-                message: format!("已拦截不受信任的更新清单来源（{code}）。仅接受受信 HTTPS 同源清单。"),
-            };
-        }
-    };
+        (Some(current), Some(remote)) => remote > current,
+        _ => false,
+    }
+}
 
-    let trusted_for_redirect = cfg.trusted_update_origins.clone();
+const KEY: &str = include_str!("update-ed25519.pub");
+const BAD_SIGNATURE: &str = "更新清单签名无效，已拒绝升级。";
+
+fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
+    if s.len() != 2 * N || !s.is_ascii() {
+        return None;
+    }
+    let mut result = [0; N];
+    for (i, v) in result.iter_mut().enumerate() {
+        *v = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(result)
+}
+
+// Verify every field of the parsed object, then consume that same object.
+// The builder emits compact UTF-8 JSON sorted recursively, excluding signature.
+fn signed(mut value: serde_json::Value, public: &[u8]) -> bool {
+    let Some(sig) = value
+        .as_object_mut()
+        .and_then(|o| o.remove("signature"))
+        .and_then(|s| unhex::<64>(s.as_str()?))
+    else {
+        return false;
+    };
+    value.sort_all_objects();
+    signature::UnparsedPublicKey::new(&signature::ED25519, public)
+        .verify(value.to_string().as_bytes(), &sig)
+        .is_ok()
+}
+
+fn client(cfg: &ResolvedDesktopConfig, timeout: u64) -> Result<Client, reqwest::Error> {
     let mut builder = Client::builder()
-        .timeout(Duration::from_secs(6))
-        .redirect(Policy::custom(move |attempt| {
-            if attempt.previous().len() >= 3 {
-                return attempt.error("too many redirects");
-            }
-            if validate_trusted_https_url(
-                attempt.url().as_str(),
-                &trusted_for_redirect,
-                allow_loopback_http_for_test,
-            )
-            .is_ok()
-            {
-                attempt.follow()
-            } else {
-                attempt.error("untrusted redirect origin")
-            }
-        }));
-    let ca_trimmed = cfg.ca_cert_path.trim();
-    if !ca_trimmed.is_empty() && Path::new(ca_trimmed).is_file() {
-        if let Ok(pem) = fs::read(ca_trimmed) {
-            if let Ok(cert) = reqwest::Certificate::from_pem(&pem) {
-                builder = builder.add_root_certificate(cert);
-            }
+        .timeout(Duration::from_secs(timeout))
+        .connect_timeout(Duration::from_secs(6))
+        .redirect(Policy::none());
+    if let Ok(pem) = fs::read(&cfg.ca_cert_path) {
+        if let Ok(cert) = reqwest::Certificate::from_pem(&pem) {
+            builder = builder.add_root_certificate(cert);
         }
     }
-    let client = match builder.build() {
-        Ok(c) => c,
-        Err(_) => {
-            return UpdateCheckResult {
-                checked_at,
-                status: "offline".to_string(),
-                current_version: cfg.installed_package_version.clone(),
-                current_desktop_version: cfg.desktop_shell_version.clone(),
-                latest_version: None,
-                latest_desktop_version: None,
-                manifest_url: redact_url_for_log(&validated_url),
-                download_url: None,
-                download_sha256: None,
-                download_bytes: None,
-                notes: String::new(),
-                message: "无法初始化安全更新客户端。".to_string(),
-            };
-        }
-    };
+    builder.build()
+}
 
-    let safe_manifest_label = redact_url_for_log(&validated_url);
-    let resp = match client
-        .get(validated_url.clone())
-        .header("Accept", "application/json")
+fn evaluate(
+    cfg: &ResolvedDesktopConfig,
+    test: bool,
+    value: serde_json::Value,
+    public: &[u8],
+) -> UpdateCheckResult {
+    let reject = UpdateCheckResult::unavailable;
+    let Ok(manifest) = serde_json::from_value::<ReleaseManifest>(value.clone()) else {
+        return reject("invalid_manifest", "无法读取更新清单。");
+    };
+    if validate_manifest(&manifest, &cfg.trusted_update_origins, test).is_err() {
+        return reject("untrusted", "更新清单地址或文件信息不可信，已拒绝升级。");
+    }
+    let newer = has_available_update(
+        &cfg.installed_package_version,
+        cfg.installed_build_number,
+        &manifest.version,
+        manifest.build_number,
+    );
+    // The old public feed has no signature or installer. It can never enable an update.
+    if (newer || manifest.installer.is_some() || value.get("signature").is_some())
+        && !signed(value, public)
+    {
+        return reject("untrusted", BAD_SIGNATURE);
+    }
+    if !newer {
+        return reject("up_to_date", "没有更高的可用构建，已保留当前版本。");
+    }
+    let Some(file) = manifest.installer else {
+        return reject("untrusted", "缺少已签名的安装器。");
+    };
+    if validate_trusted_https_url(&file.url, &cfg.trusted_update_origins, test).is_err()
+        || !file.url.ends_with(".exe")
+        || !is_valid_sha256_hex(&file.sha256)
+        || !(1..=1024 * 1024 * 1024).contains(&file.bytes)
+    {
+        return reject("untrusted", "安装器来源或文件信息无效。");
+    }
+    UpdateCheckResult {
+        status: "update_available".into(),
+        latest_version: Some(manifest.version),
+        latest_build: manifest.build_number,
+        message: format!(
+            "已验证更新清单 · {:.1} MiB。更新将保留账号与工作目录，完成后自动重启。",
+            file.bytes as f64 / 1048576.0
+        ),
+        installer: Some(file),
+    }
+}
+
+pub async fn check_trusted_update(cfg: &ResolvedDesktopConfig, test: bool) -> UpdateCheckResult {
+    let reject = UpdateCheckResult::unavailable;
+    let Ok(url) =
+        validate_trusted_https_url(&cfg.update_manifest_url, &cfg.trusted_update_origins, test)
+    else {
+        return reject("untrusted", "更新来源不可信。");
+    };
+    let offline = || reject("offline", "暂时无法连接更新服务，请稍后重试。");
+    let Ok(http) = client(cfg, 8) else {
+        return offline();
+    };
+    let Ok(mut response) = http.get(url).send().await else {
+        return offline();
+    };
+    if response.status().as_u16() == 404 {
+        return reject("not_published", "尚未发布更新。");
+    }
+    if !response.status().is_success() {
+        return offline();
+    }
+    let mut bytes = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) if bytes.len() + chunk.len() <= 65536 => {
+                bytes.extend_from_slice(&chunk)
+            }
+            Ok(None) => break,
+            _ => return reject("invalid_manifest", "更新清单超限或传输中断。"),
+        }
+    }
+    let Ok(value) = serde_json::from_slice(&bytes) else {
+        return reject("invalid_manifest", "更新清单格式无效。");
+    };
+    evaluate(
+        cfg,
+        test,
+        value,
+        &unhex::<32>(KEY.trim()).expect("invalid embedded update public key"),
+    )
+}
+
+pub fn setup_path(cfg: &ResolvedDesktopConfig, build: u64) -> PathBuf {
+    std::env::temp_dir().join(format!("HappyUpdate-{}-{build}.exe", cfg.instance_key_hash))
+}
+
+const BAD_HASH: &str = "安装器 SHA-256 或长度不匹配，已拒绝执行。";
+const DOWNLOAD_ERROR: &str = "更新下载失败，请检查网络或可用磁盘空间后重试。";
+
+fn verify_file(path: &Path, meta: &ReleaseZipMeta) -> Result<fs::File, String> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(1); // FILE_SHARE_READ: deny writes/deletion through CreateProcess.
+    }
+    let mut file = options.open(path).map_err(|_| BAD_HASH)?;
+    let mut sha = Sha256::new();
+    let size = io::copy(&mut file, &mut sha).map_err(|_| BAD_HASH)?;
+    if size != meta.bytes || !format!("{:x}", sha.finalize()).eq_ignore_ascii_case(&meta.sha256) {
+        return Err(BAD_HASH.into());
+    }
+    Ok(file)
+}
+
+pub async fn install<F: Fn(&str)>(
+    cfg: &ResolvedDesktopConfig,
+    update: UpdateCheckResult,
+    test: bool,
+    progress: F,
+) -> Result<(), String> {
+    let meta = update.installer.ok_or(BAD_SIGNATURE)?;
+    let build = update.latest_build.ok_or(BAD_SIGNATURE)?;
+    let version = update.latest_version.ok_or(BAD_SIGNATURE)?;
+    if cfg.runtime_mode != "windows"
+        || !has_available_update(
+            &cfg.installed_package_version,
+            cfg.installed_build_number,
+            &version,
+            Some(build),
+        )
+    {
+        return Err("当前安装无需升级。".into());
+    }
+    let url = validate_trusted_https_url(&meta.url, &cfg.trusted_update_origins, test)?;
+    let mut resp = client(cfg, 600)
+        .map_err(|_| DOWNLOAD_ERROR)?
+        .get(url)
         .send()
         .await
-    {
-        Ok(r) => r,
-        Err(err) => {
-            let msg = if err.to_string().contains("untrusted redirect origin") {
-                "已拦截跨源更新重定向，拒绝非受信来源。".to_string()
-            } else {
-                "无法连接版本清单（当前离线或网络受限），已保留当前版本继续运行。".to_string()
-            };
-            let status = if err.to_string().contains("untrusted redirect origin") {
-                "untrusted"
-            } else {
-                "offline"
-            };
-            return UpdateCheckResult {
-                checked_at,
-                status: status.to_string(),
-                current_version: cfg.installed_package_version.clone(),
-                current_desktop_version: cfg.desktop_shell_version.clone(),
-                latest_version: None,
-                latest_desktop_version: None,
-                manifest_url: safe_manifest_label,
-                download_url: None,
-                download_sha256: None,
-                download_bytes: None,
-                notes: String::new(),
-                message: msg,
-            };
+        .map_err(|_| DOWNLOAD_ERROR)?;
+    if resp.status().as_u16() != 200 || resp.content_length().is_some_and(|n| n != meta.bytes) {
+        return Err(BAD_HASH.into());
+    }
+    let path = setup_path(cfg, build);
+    let dest = fs::File::create_new(&path).map_err(|_| "无法创建更新文件，请检查临时目录。")?;
+    let result = async {
+        let mut file = io::BufWriter::new(dest);
+        let mut size = 0;
+        let mut last = 0;
+        while let Some(chunk) = resp.chunk().await.map_err(|_| DOWNLOAD_ERROR)? {
+            size += chunk.len() as u64;
+            if size > meta.bytes {
+                return Err(BAD_HASH.to_string());
+            }
+            file.write_all(&chunk).map_err(|_| DOWNLOAD_ERROR)?;
+            let pct = size * 100 / meta.bytes;
+            if pct >= last + 5 {
+                progress(&format!("正在下载更新 · {pct}%"));
+                last = pct;
+            }
         }
-    };
-
-    if resp.status().as_u16() == 404 {
-        return UpdateCheckResult {
-            checked_at,
-            status: "not_published".to_string(),
-            current_version: cfg.installed_package_version.clone(),
-            current_desktop_version: cfg.desktop_shell_version.clone(),
-            latest_version: None,
-            latest_desktop_version: None,
-            manifest_url: safe_manifest_label,
-            download_url: None,
-            download_sha256: None,
-            download_bytes: None,
-            notes: String::new(),
-            message: "正式站点暂未发布桌面版本清单（HTTP 404），日常网页 UI 会随正式站点自动更新。".to_string(),
-        };
-    }
-
-    if !resp.status().is_success() {
-        return UpdateCheckResult {
-            checked_at,
-            status: "offline".to_string(),
-            current_version: cfg.installed_package_version.clone(),
-            current_desktop_version: cfg.desktop_shell_version.clone(),
-            latest_version: None,
-            latest_desktop_version: None,
-            manifest_url: safe_manifest_label,
-            download_url: None,
-            download_sha256: None,
-            download_bytes: None,
-            notes: String::new(),
-            message: format!("检查更新失败（远端返回 HTTP {}）。", resp.status().as_u16()),
-        };
-    }
-
-    // Bound manifest body to 64 KiB to prevent memory abuse
-    let bytes = match resp.bytes().await {
-        Ok(b) if b.len() <= 64 * 1024 => b,
-        _ => {
-            return UpdateCheckResult {
-                checked_at,
-                status: "invalid_manifest".to_string(),
-                current_version: cfg.installed_package_version.clone(),
-                current_desktop_version: cfg.desktop_shell_version.clone(),
-                latest_version: None,
-                latest_desktop_version: None,
-                manifest_url: safe_manifest_label,
-                download_url: None,
-                download_sha256: None,
-                download_bytes: None,
-                notes: String::new(),
-                message: "远端版本清单体量异常或读取失败，已拒绝解析。".to_string(),
-            };
+        file.flush().map_err(|_| DOWNLOAD_ERROR)?;
+        drop(file);
+        progress("正在校验安装器 SHA-256…");
+        let lock = verify_file(&path, &meta)?;
+        crate::service::append_desktop_log(
+            Path::new(&cfg.install_dir),
+            "INFO",
+            &format!("Update verified: Ed25519 + SHA-256, build={build} bytes={size}"),
+        );
+        progress("校验通过，正在安装。Happy 将自动重启…");
+        let mut child = std::process::Command::new(&path)
+            .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-"])
+            .arg(format!("/DIR={}", cfg.install_dir))
+            .current_dir(std::env::temp_dir())
+            .spawn()
+            .map_err(|_| "无法启动安装器。")?;
+        drop(lock);
+        // On success setup closes this instance via the existing maintenance signal.
+        while child
+            .try_wait()
+            .map_err(|_| "无法获取安装状态。")?
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
-    };
-
-    let manifest: ReleaseManifest = match serde_json::from_slice(&bytes) {
-        Ok(m) => m,
-        Err(_) => {
-            return UpdateCheckResult {
-                checked_at,
-                status: "invalid_manifest".to_string(),
-                current_version: cfg.installed_package_version.clone(),
-                current_desktop_version: cfg.desktop_shell_version.clone(),
-                latest_version: None,
-                latest_desktop_version: None,
-                manifest_url: safe_manifest_label,
-                download_url: None,
-                download_sha256: None,
-                download_bytes: None,
-                notes: String::new(),
-                message: "远端版本清单不是有效的 JSON 格式，已忽略。".to_string(),
-            };
-        }
-    };
-
-    if let Err(code) = validate_manifest(&manifest, &cfg.trusted_update_origins, allow_loopback_http_for_test) {
-        return UpdateCheckResult {
-            checked_at,
-            status: "untrusted".to_string(),
-            current_version: cfg.installed_package_version.clone(),
-            current_desktop_version: cfg.desktop_shell_version.clone(),
-            latest_version: None,
-            latest_desktop_version: None,
-            manifest_url: safe_manifest_label,
-            download_url: None,
-            download_sha256: None,
-            download_bytes: None,
-            notes: String::new(),
-            message: format!("版本清单校验未通过（{code}），已拒绝提供下载链接。"),
-        };
+        Err("升级未完成。请等待任务结束并检查文件占用后重试。".to_string())
     }
-
-    let update_available = has_available_update(
-        &cfg.installed_package_version,
-        &cfg.desktop_shell_version,
-        &manifest.version,
-        manifest.desktop_version.as_deref(),
-    );
-
-    let clean_notes = manifest
-        .notes
-        .unwrap_or_default()
-        .chars()
-        .filter(|c| !c.is_control() || *c == '\n')
-        .take(500)
-        .collect::<String>();
-
-    UpdateCheckResult {
-        checked_at,
-        status: if update_available {
-            "update_available".to_string()
-        } else {
-            "up_to_date".to_string()
-        },
-        current_version: cfg.installed_package_version.clone(),
-        current_desktop_version: cfg.desktop_shell_version.clone(),
-        latest_version: Some(manifest.version.clone()),
-        latest_desktop_version: manifest.desktop_version.clone(),
-        manifest_url: safe_manifest_label,
-        download_url: Some(manifest.zip.url),
-        download_sha256: Some(manifest.zip.sha256.to_ascii_lowercase()),
-        download_bytes: Some(manifest.zip.bytes),
-        notes: clean_notes,
-        message: if update_available {
-            format!(
-                "发现受信新版本 {}（当前 {}）。建议先点「安全停服准备升级」，再从受信源下载并原目录覆盖安装以保留数据与账号。",
-                manifest.version, cfg.installed_package_version
-            )
-        } else {
-            format!("当前已是最新受信任版本（{}）。", manifest.version)
-        },
-    }
+    .await;
+    let _ = fs::remove_file(path);
+    result
 }
 
 #[cfg(test)]
@@ -368,8 +363,9 @@ mod tests {
     fn sample_manifest(zip_url: &str, sha: &str) -> ReleaseManifest {
         ReleaseManifest {
             version: "0.5.0-win-native+abcdef123456".to_string(),
+            build_number: Some(2),
             desktop_version: Some("0.1.0".to_string()),
-            notes: Some("Security & stability fixes".to_string()),
+            installer: None,
             zip: ReleaseZipMeta {
                 url: zip_url.to_string(),
                 bytes: 253_200_856,
@@ -400,25 +396,75 @@ mod tests {
     }
 
     #[test]
+    fn signed_updates_bind_version_source_and_hash() {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let pair = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+        let public = pair.public_key().as_ref();
+        let mut cfg = crate::config::load_resolved_config(&std::env::temp_dir(), Some("signed"));
+        cfg.installed_package_version = "0.5.0".into();
+        cfg.installed_build_number = Some(1);
+        cfg.trusted_update_origins = vec!["https://example.org".into()];
+        let mut value = serde_json::json!({"version":"0.5.0","buildNumber":2,
+            "zip":{"url":"https://example.org/test.zip","sha256":"a".repeat(64),"bytes":10},
+            "installer":{"url":"https://example.org/setup.exe","sha256":"b".repeat(64),"bytes":20}});
+        value.sort_all_objects();
+        let signature = pair.sign(value.to_string().as_bytes());
+        value["signature"] = signature
+            .as_ref()
+            .iter()
+            .map(|v| format!("{v:02x}"))
+            .collect::<String>()
+            .into();
+        assert_eq!(
+            evaluate(&cfg, false, value.clone(), public).status,
+            "update_available"
+        );
+        for path in [
+            "/installer/url",
+            "/installer/sha256",
+            "/version",
+            "/signature",
+        ] {
+            let mut bad = value.clone();
+            *bad.pointer_mut(path).unwrap() = "tampered".into();
+            assert!(evaluate(&cfg, false, bad, public).installer.is_none());
+        }
+        value["buildNumber"] = 42.into();
+        assert_eq!(evaluate(&cfg, false, value, public).status, "untrusted");
+    }
+
+    #[test]
+    fn downloaded_executable_must_match_signed_size_and_hash() {
+        let path = std::env::temp_dir().join(format!("happy-check-{}", std::process::id()));
+        fs::write(&path, b"good").unwrap();
+        let mut meta = ReleaseZipMeta {
+            url: String::new(),
+            bytes: 4,
+            sha256: format!("{:x}", Sha256::digest(b"good")),
+        };
+        assert!(verify_file(&path, &meta).is_ok());
+        meta.bytes = 5;
+        assert!(verify_file(&path, &meta).is_err());
+        meta.bytes = 4;
+        fs::write(&path, b"evil").unwrap();
+        assert!(verify_file(&path, &meta).is_err());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn detects_version_upgrade_accurately() {
-        assert!(!has_available_update(
-            "0.5.0-win-native+3634416a67a0",
-            "0.1.0",
-            "0.5.0-win-native+3634416a67a0",
-            Some("0.1.0")
-        ));
-        assert!(has_available_update(
-            "0.5.0-win-native+3634416a67a0",
-            "0.1.0",
-            "0.5.0-win-native+999999999999",
-            Some("0.1.0")
-        ));
-        assert!(has_available_update(
-            "0.5.0-win-native+3634416a67a0",
-            "0.1.0",
-            "0.5.0-win-native+3634416a67a0",
-            Some("0.2.0")
-        ));
+        let current = "0.9.0-win-native+ffffffffffff";
+        let other = "0.9.0-win-native+000000000000";
+        assert!(has_available_update(current, Some(9), other, Some(10)));
+        assert!(has_available_update(current, Some(99), "0.10.0", Some(1)));
+        assert!(!has_available_update(current, Some(9), "0.8.99", Some(100)));
+        for build in [None, Some(0), Some(8), Some(9)] {
+            assert!(!has_available_update(current, Some(9), other, build));
+        }
+        assert!(!has_available_update(current, Some(9), "1.0.0", None));
+        assert!(!has_available_update(current, None, other, Some(10)));
+        assert!(!has_available_update("unknown", Some(2), other, Some(10)));
+        assert!(!has_available_update(current, Some(9), "1.2", Some(10)));
     }
 
     #[tokio::test]
@@ -444,6 +490,7 @@ mod tests {
                             serde_json::json!({
                                 "version": "0.5.0-win-native+999999999999",
                                 "desktopVersion": "0.2.0",
+                                "buildNumber": 11,
                                 "notes": "Updated release",
                                 "zip": {
                                     "url": format!("{origin_c}/happy/assets/windows/pkg.zip"),
@@ -458,7 +505,7 @@ mod tests {
                             "200 OK",
                             serde_json::json!({
                                 "version": "0.5.0-win-native+3634416a67a0",
-                                "desktopVersion": "0.1.0",
+                                "desktopVersion": "9.0.0",
                                 "zip": {
                                     "url": format!("{origin_c}/happy/assets/windows/pkg.zip"),
                                     "bytes": 1024,
@@ -494,9 +541,11 @@ mod tests {
             }
         });
 
-        let dir = std::env::temp_dir().join(format!("happy-desktop-upd-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("happy-desktop-upd-test-{}", std::process::id()));
         let mut cfg = crate::config::load_resolved_config(&dir, Some("upd"));
         cfg.installed_package_version = "0.5.0-win-native+3634416a67a0".to_string();
+        cfg.installed_build_number = Some(10);
         cfg.desktop_shell_version = "0.1.0".to_string();
         cfg.trusted_update_origins = vec![origin.clone()];
 
@@ -505,21 +554,22 @@ mod tests {
         let rejected_http = check_trusted_update(&cfg, false).await;
         assert_eq!(rejected_http.status, "untrusted");
 
-        // 2. Valid update available (with test loopback flag)
+        // 2. Test transport must not bypass signature verification.
         let upd = check_trusted_update(&cfg, true).await;
-        assert_eq!(upd.status, "update_available");
-        assert_eq!(upd.latest_version.as_deref(), Some("0.5.0-win-native+999999999999"));
+        assert_eq!(upd.status, "untrusted");
+        assert!(upd.installer.is_none());
 
         // 3. Up to date
         cfg.update_manifest_url = format!("{origin}/same.json");
         let same = check_trusted_update(&cfg, true).await;
         assert_eq!(same.status, "up_to_date");
+        assert!(same.installer.is_none());
 
         // 4. Tampered download URL pointing to foreign origin MUST be blocked
         cfg.update_manifest_url = format!("{origin}/tampered.json");
         let tampered = check_trusted_update(&cfg, true).await;
         assert_eq!(tampered.status, "untrusted");
-        assert!(tampered.download_url.is_none());
+        assert!(tampered.installer.is_none());
 
         // 5. Missing manifest (404) degrades gracefully
         cfg.update_manifest_url = format!("{origin}/missing.json");

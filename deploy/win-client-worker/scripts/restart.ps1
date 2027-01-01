@@ -28,13 +28,12 @@ if ($cfg.runtimeMode -eq "wsl2") {
 }
 
 if ($runtimeMode -eq 'windows') {
-    & "$PSScriptRoot\stop.ps1" -InstallDir $InstallDir -LauncherOnly:$LauncherOnly -WorkerOnly:$WorkerOnly -PreserveWorkerIntent -TasksConfirmed:$TasksConfirmed
+    & "$PSScriptRoot\stop.ps1" -InstallDir $InstallDir -LauncherOnly:$LauncherOnly -WorkerOnly:$WorkerOnly -TasksConfirmed:$TasksConfirmed
     if ($LASTEXITCODE -ne 0) { throw '停止失败，未继续重启。' }
     & "$PSScriptRoot\start.ps1" -InstallDir $InstallDir -LauncherOnly:$LauncherOnly -StartWorker:($WorkerOnly -or $StartWorker) -ResumePaired -OpenBrowser:$OpenBrowser -OpenConsole:$OpenConsole
     exit 0
 }
 
-$intentBefore = Get-LauncherIntentState $InstallDir
 $wasWorkerRunning = $false
 if ($cfg.wslDistro -and $cfg.wslStateDir) {
     $wslOpsPath = Join-Path $InstallDir "scripts\wsl-ops.sh"
@@ -44,12 +43,12 @@ if ($cfg.wslDistro -and $cfg.wslStateDir) {
 }
 
 if ($WorkerOnly) {
-    & (Join-Path $InstallDir "scripts\stop.ps1") -InstallDir $InstallDir -WorkerOnly -PreserveWorkerIntent
+    & (Join-Path $InstallDir "scripts\stop.ps1") -InstallDir $InstallDir -WorkerOnly
     & (Join-Path $InstallDir "scripts\start.ps1") -InstallDir $InstallDir -StartWorker
     exit 0
 }
 
-& (Join-Path $InstallDir "scripts\stop.ps1") -InstallDir $InstallDir -LauncherOnly:$LauncherOnly -PreserveWorkerIntent
+& (Join-Path $InstallDir "scripts\stop.ps1") -InstallDir $InstallDir -LauncherOnly:$LauncherOnly
 
 $deadline = (Get-Date).AddSeconds(6)
 while ((Get-Date) -lt $deadline) {
@@ -65,10 +64,6 @@ if ($LauncherOnly) {
     if ($shouldStartWorker) {
         & (Join-Path $InstallDir "scripts\start.ps1") -InstallDir $InstallDir -OpenBrowser:$OpenBrowser -OpenConsole:$OpenConsole -StartWorker
     } else {
-        # Respect explicit stop (or unpaired state) by restarting launcher without forcing worker start
-        if ($intentBefore.workerDesired -eq "stopped") {
-            Write-Host "Respecting previous explicit Worker stop; restarting Web Launcher only."
-        }
-        & (Join-Path $InstallDir "scripts\start.ps1") -InstallDir $InstallDir -OpenBrowser:$OpenBrowser -OpenConsole:$OpenConsole -NoAutoWorker
+        & (Join-Path $InstallDir "scripts\start.ps1") -InstallDir $InstallDir -OpenBrowser:$OpenBrowser -OpenConsole:$OpenConsole
     }
 }

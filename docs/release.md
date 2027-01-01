@@ -83,7 +83,7 @@ PROMOTE=("${ARGS[@]}" --request "$REQ" --confirm "$T")
 
 发布机须为本机 dev 用户，可读 Docker 挂载，TestLoop 使用已核验的 `scripts/dot-deploy.mjs`，记录其 Git SHA。只允许静态兼容更新。协议、存储、Worker 或宿主有联动时先走 TestLoop 对应的联合验证和备份流程。正式 Web 基址 `/happy/`，Relay 为公网同站 `/home-relay`。不要分别构建两个入口。
 
-「下载与访问」沿用 `/connect-mobile`。首次提供或更换 Windows 下载时，先按下文使用统一入口交付并回读 Windows 成品，复核内嵌 Web、清单和隐私。将该版版本号、两个文件的公网 HTTPS 地址、字节数和 SHA-256 同步到 `packages/happy-app/sources/sync/windowsRelease.json` 后提交。URL 使用 `/happy/assets/windows/` 和原文件名。再从新主线构建 Web，在 Web 的 plan 和 build 参数中追加 `--windows "$HOME/.local/share/happy-releases/windows/current/artifact"`。候选仅收取与记录一致的 ZIP 和可选 WSL2 tar.gz。常规 Web 更新省略此参数，发布前复核线上目录的两个文件，增量发布保留既有下载。禁止目录映射或覆盖旧版同名文件。发布后从页面完整下载两份文件，按原交付记录校验。
+「下载与访问」沿用 `/connect-mobile`。首次提供或更换 Windows 下载时，先按下文使用统一入口交付并回读 Windows 成品，复核内嵌 Web、清单和隐私。将该版版本号、`VERSION` 中的 `BuildNumber`（清单字段 `buildNumber`）、两个文件的公网 HTTPS 地址、字节数和 SHA-256 同步到 `packages/happy-app/sources/sync/windowsRelease.json` 后提交。URL 使用 `/happy/assets/windows/` 和原文件名。再从新主线构建 Web，在 Web 的 plan 和 build 参数中追加 `--windows "$HOME/.local/share/happy-releases/windows/current/artifact"`。候选仅收取与记录一致的 ZIP 和可选 WSL2 tar.gz。常规 Web 更新省略此参数，发布前复核线上目录的两个文件，增量发布保留既有下载。禁止目录映射或覆盖旧版同名文件。发布后从页面完整下载两份文件，按原交付记录校验。
 
 先用候选目录在隔离回环端口模拟挂载，获授权后用真实浏览器验证长报告上滚、历史提问和工作组、下载与访问入口、网页打开与复制、扫码下载和配对、网络和控制台。可用下列命令从另一个终端访问输出的随机端口加 `/happy/`，测试结束按 Ctrl+C。业务请求需使用获准的测试账号和环境。
 
@@ -134,6 +134,16 @@ OLD=$(basename "$(dirname "$(dirname "$D")")")
 
 只针对 `~/.local/share/happy-dev-8989/releases/<SHA>`。脚本复核私有副本、随机端口、原版本及恢复清单，按 Web、Owner/8989、TestLoop 顺序持锁，检查无在用连接，再添加用户单元覆盖文件并重启。验证进程、监听、实际入口修复与提交。运行时缓存 metro-8989 与 App .expo 不封存。回执在 `~/.local/state/happy-release/8989/$REQ.json`。异常尝试恢复原版本。公共 rollback 检查本次 InvocationID 和覆盖配置后撤销本次覆盖。锁忙、目录已存在、进程或入口变化时保留现场，不清理在用目录。浏览器另验历史、刷新、工作区与 Relay 收发。
 
+## Windows 单文件安装器与更新签名
+
+请在构建宿主的当前 Windows 用户下安装 Inno Setup 6.7（ISCC），Linux 构建环境需具备 Python cryptography。受管 Windows 构建同时生成 Inno 安装器、兼容 ZIP、可选组件、各文件 SHA-256 和已签名的 `release.json`。签名使用构建账号独占的 `~/.config/happy-windows/update-ed25519.pem`（0600），须与桌面代码中的 `update-ed25519.pub` 匹配。私钥不能入库、随包分发或传到测试机。保管好原密钥，不能在日常构建中临时替换。
+
+测试包仅签发回环地址。正式升级须另行授权并使用正式构建的完整签名清单，保持所有字段和字节摘要一致。首次迁移时将正式清单同步至 `windowsRelease.json` 并一同交付三件产物。当前线上旧版仍沿用双文件流程。首次安装应从可信渠道核对安装器 SHA-256，清单签名不等于 Windows Authenticode。
+
+## Windows 本地真机测试包
+
+需要在推送前验证 Windows 时，从个人 fork 的干净 main 检出执行 `scripts/happy-release windows test-package --request "$REQ" --out "$O"`。使用独立的新输出目录，保留 `test-package.json` 和 seal，按下方 Windows 步骤校验、安装。该动作隔离构建并检查产物，不生成正式发布回执，不可用于 publish。正式版本仍走公共构建流程。
+
 ## 本地交付 Windows、Android、iOS、TestFlight
 
 ```bash
@@ -144,7 +154,7 @@ ls "$DELIVERY"
 
 这四个目标只原子切换本机私有交付目录，live 复验交付字节。公共 rollback 恢复上一个指针，首次交付则撤下指针。已发送的文件、已安装应用、商店记录要另行处理。经授权再将同一文件交给接收方，收端复算 SHA-256。不能用重新打包的文件沿用回执。
 
-- Windows 先在交付目录执行 `sha256sum -c ARTIFACTS.sha256`。保留旧安装和数据。目标 Windows x64 用 PowerShell `Get-FileHash -Algorithm SHA256 .\*.zip` 对照原回执。解压进入 happy-win 执行 `.\scripts\install.ps1 -NonInteractive -NoOpenBrowser`，使用安装目录的 Status-Happy.cmd 核对运行状态，检查本地 Web、会话与 Worker。可选 WSL 组件按随包 README-WINDOWS.md 使用相同版 tar.gz。校验覆盖内外清单、运行文件、内嵌 Web 源码与补丁。没有自有 Authenticode 签名，哈希须经可信渠道获取。回退先停本实例，再按随包说明用旧版恢复，保留用户状态。
+- Windows 先在交付目录执行 `sha256sum -c ARTIFACTS.sha256`。保留旧安装和数据。目标 Windows x64 用 PowerShell `Get-FileHash -Algorithm SHA256 .\*.zip` 对照原回执。解压进入 happy-win 执行 `.\scripts\install.ps1 -NonInteractive -NoOpenBrowser`，使用安装目录的 `scripts\Status-Happy.cmd` 核对运行状态，检查本地 Web、会话与 Worker。可选 WSL 组件按随包 README-WINDOWS.md 使用相同版 tar.gz。校验覆盖内外清单、运行文件、内嵌 Web 源码与补丁。没有自有 Authenticode 签名，哈希须经可信渠道获取。回退先停本实例，再按随包说明用旧版恢复，保留用户状态。
 - Android 只使用 `HAPPY_ANDROID_SIGNING_ENV` 指定的受保护文件，默认 `~/.local/share/happy-android-signing/signing.env`。由签名管理员维护 HAPPY_ANDROID_KEYSTORE_FILE、HAPPY_ANDROID_STORE_PASSWORD、HAPPY_ANDROID_KEY_ALIAS、HAPPY_ANDROID_KEY_PASSWORD。JAVA_HOME、ANDROID_HOME 默认在 `~/.local/share/kid-talk-android/{jdk-17,sdk}`。核对所有已交付 versionCode，手工选择更高值。脚本核验正式证书、包名、中文名、版本、ABI、嵌入配置、Relay 和 Hermes。真机获准后执行 `adb install -r "$DELIVERY"/*.apk`，验证升级保留数据、语音、列表和扫码。已安装设备回退优先同签名更高版本修复，禁止自动卸载清数据。
 - 更换下载与访问页 APK 是另一次 Web 变更。先提交 `packages/happy-app/sources/sync/mobileConnect.ts` 中新的 sourceSHA、版本、code、字节数、完整 SHA-256、带摘要的 URL 及对应测试。再从新 main 以 `--apk` 指向已验 APK 构建 Web。旧 vc3 仅允许按原散列维持现有下载，不能当新包。换链接回退用 Web 原请求。
 - iOS 需 Mac、Xcode、CocoaPods、个人 Expo 登录和已有可用凭据。从个人 Apple Developer 核实并导出 HAPPY_APPLE_TEAM_ID，在 App Store Connect 核对 app ID、bundle、历史 build number。preview 和 preview-store 使用 EAS preview 环境，先确认远端没有冲突配置。build 调 EAS 本地构建，会联网读取凭据，profile 的 autoIncrement 可改变远端 build number。未获授权不要执行。核对 IPA 的版本、build number、签名团队、描述文件、Expo.plist 和 Hermes。内部包仅装到已登记设备。TestFlight 需要额外授权，由签名人用 Transporter 上传已验同一 IPA，记录 Apple 处理结果和可安装状态。回退时停止分发问题版本，恢复可用的旧测试构建，必要时以新 build number 修复。不得自动上架。

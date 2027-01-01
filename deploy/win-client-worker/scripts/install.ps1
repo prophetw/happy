@@ -23,6 +23,7 @@
     [switch]$NoOpenBrowser,
     [switch]$NoDesktopShortcut,
     [switch]$SkipStart,
+    [switch]$NativeSetup,
     [switch]$SimulateMissingWsl
 )
 
@@ -481,6 +482,22 @@ if ($hasExistingConfig) {
     }
 }
 
+if ($NativeSetup) {
+    if ($existingMode -eq 'wsl2') { throw 'The native installer cannot replace a WSL2 instance.' }
+    Assert-HappyPayload $PackageRoot
+    if (Test-Path -LiteralPath "$InstallDir\VERSION") {
+        $old = Get-Content -LiteralPath "$InstallDir\VERSION" -Encoding UTF8
+        $new = Get-Content -LiteralPath "$PackageRoot\VERSION" -Encoding UTF8
+        $oldBuild = [long](($old -match '^BuildNumber \d+$') -replace '^BuildNumber ','' | Select-Object -First 1)
+        $newBuild = [long](($new -match '^BuildNumber \d+$') -replace '^BuildNumber ','' | Select-Object -First 1)
+        $oldVersion = [version]($old[0] -split '-')[0]
+        $newVersion = [version]($new[0] -split '-')[0]
+        if ($oldVersion -gt $newVersion -or ($oldVersion -eq $newVersion -and $oldBuild -gt $newBuild)) {
+            throw 'A newer version of Happy is already installed.'
+        }
+    }
+}
+
 # Step 0: Resolve RuntimeMode (preserve upgrades, new installs default to native Windows)
 $resolvedRuntimeMode = ""
 if ($explicitRuntimeMode) {
@@ -816,7 +833,7 @@ if ($installDirExists) {
         $wasWorkerRunning = $procInfo.WorkerProcesses.Count -gt 0 -and $existingMode -eq $resolvedRuntimeMode
         # Use the new package's verified stop, even for 62249c8 upgrades.
         if ($procInfo.LauncherProcesses.Count -or $procInfo.WorkerProcesses.Count -or $procInfo.HostedDotProcesses.Count) {
-            & "$PSScriptRoot\stop.ps1" -InstallDir $InstallDir -PreserveWorkerIntent
+            & "$PSScriptRoot\stop.ps1" -InstallDir $InstallDir
             if ($LASTEXITCODE -ne 0) { throw '旧实例未停止，已取消覆盖。' }
         }
     } elseif ($existingMode -eq "wsl2" -and $existingConfig.wslDistro -and $existingConfig.wslStateDir) {
@@ -868,9 +885,7 @@ if (-not (Test-LoopbackPortAvailable $preferredPort)) {
         throw "Requested loopback port $preferredPort is already in use by another process."
     }
     $chosenPort = Find-FreeLoopbackPort ($preferredPort + 1)
-    Write-Host "  - Port $preferredPort is busy; auto-selected free loopback port: $chosenPort"
-} else {
-    Write-Host "  - Local loopback port: $chosenPort"
+    Write-Verbose "Auto-selected free loopback port: $chosenPort"
 }
 
 Write-Host "[2/6] Installing Happy Client files to $InstallDir..."
@@ -879,6 +894,17 @@ New-Item -ItemType Directory -Path $ProjectDir -Force | Out-Null
 
 $upgrade62249 = $existingMode -eq 'windows' -and [IO.File]::Exists("$InstallDir\VERSION") -and
     (Get-Content -LiteralPath "$InstallDir\VERSION" -TotalCount 1) -eq '0.5.0-win-native+62249c8d7dc7'
+$previousFiles = "$InstallDir\program-files.txt"
+if ($existingMode -eq 'windows' -and [IO.File]::Exists($previousFiles)) {
+    # Only retire program files owned by the previous package, never user state or the workspace.
+    $incoming = [Collections.Generic.HashSet[string]]::new([IO.File]::ReadAllLines("$PackageRoot\program-files.txt"),[StringComparer]::OrdinalIgnoreCase)
+    foreach ($file in [IO.File]::ReadAllLines($previousFiles)) {
+        if ($incoming.Contains($file) -or $file.EndsWith('/')) { continue }
+        if ($file -notmatch '^(worker-win|runtime-win|launcher|scripts)/' -or
+            $file -match '[:\\]|(^|/)\.{1,2}(/|$)|//|[ .](/|$)') { throw 'Invalid old program path' }
+        if ([IO.File]::Exists("$InstallDir\$file")) { [IO.File]::Delete("$InstallDir\$file") }
+    }
+}
 $foldersToCopy = @("launcher", "scripts", "runtime-win")
 $winWorkerTar = Join-Path $PackageRoot "worker-runtime-win-x64.tar.gz"
 $useWinWorkerTar = ($resolvedRuntimeMode -eq "windows") -and (Test-Path -LiteralPath $winWorkerTar -PathType Leaf)
@@ -1037,13 +1063,7 @@ if ($resolvedRuntimeMode -eq "windows") {
 
 Write-Host "[6/6] Creating Windows launch, CLI, and management entrypoints..."
 $cmdErrorTail = "set `"EXIT_CODE=%ERRORLEVEL%`"`r`nif not `"%EXIT_CODE%`"==`"0`" (`r`n  echo.`r`n  echo [ERROR] Command failed with exit code %EXIT_CODE%.`r`n  if `"%HAPPY_NON_INTERACTIVE%`"==`"`" pause`r`n)`r`nexit /b %EXIT_CODE%`r`n"
-$startCmd      = "@echo off`r`nsetlocal`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0scripts\start.ps1`" -InstallDir `"%~dp0.`" %*`r`n$cmdErrorTail"
-$stopCmd       = "@echo off`r`nsetlocal`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0scripts\stop.ps1`" -InstallDir `"%~dp0.`" %*`r`n$cmdErrorTail"
-$restartCmd    = "@echo off`r`nsetlocal`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0scripts\restart.ps1`" -InstallDir `"%~dp0.`" %*`r`n$cmdErrorTail"
-$statusCmd     = "@echo off`r`nsetlocal`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0scripts\status.ps1`" -InstallDir `"%~dp0.`" %*`r`nset `"EXIT_CODE=%ERRORLEVEL%`"`r`nif `"%HAPPY_NON_INTERACTIVE%`"==`"`" pause`r`nexit /b %EXIT_CODE%`r`n"
-$openWebCmd    = "@echo off`r`nsetlocal`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0scripts\start.ps1`" -InstallDir `"%~dp0.`" -OpenBrowser %*`r`n$cmdErrorTail"
-$openConsoleCmd = "@echo off`r`nsetlocal`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0scripts\start.ps1`" -InstallDir `"%~dp0.`" -OpenConsole -LauncherOnly %*`r`n$cmdErrorTail"
-$repairCmd     = "@echo off`r`nsetlocal`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0scripts\repair.ps1`" -InstallDir `"%~dp0.`" %*`r`nset `"EXIT_CODE=%ERRORLEVEL%`"`r`nif `"%HAPPY_NON_INTERACTIVE%`"==`"`" pause`r`nexit /b %EXIT_CODE%`r`n"
+$restartCmd = "@echo off`r`nsetlocal`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0scripts\restart.ps1`" %*`r`n$cmdErrorTail"
 # Leave the batch context before PowerShell removes this .cmd. Returning
 # with exit /b after self-deletion makes cmd report a missing batch file.
 $uninstallCmd = @'
@@ -1060,86 +1080,63 @@ if ($resolvedRuntimeMode -eq "windows") {
     $happyCliCmd = "@echo off`r`nsetlocal`r`nwsl.exe -d `"$resolvedWslDistro`" -- env `"HAPPY_HOME_DIR=$wslStateDir/happy`" `"$wslRuntimeDir/node/bin/node`" `"$wslRuntimeDir/packages/happy-cli/bin/happy.mjs`" %*`r`nexit /b %ERRORLEVEL%`r`n"
 }
 
+Remove-HappyLegacyCommands $InstallDir
+[IO.File]::Delete("$InstallDir\launcher-state.json")
+Write-Utf8NoBomAtomic "$InstallDir\happy.cmd" $happyCliCmd
+Write-Utf8NoBomAtomic "$InstallDir\重启服务.cmd" $restartCmd
 if ($resolvedRuntimeMode -eq 'windows') {
-    $startCmd = $startCmd.Replace(' %*', ' -ResumePaired %*')
-}
-Write-Utf8NoBomAtomic (Join-Path $InstallDir "Start-Happy.cmd") $startCmd
-Write-Utf8NoBomAtomic (Join-Path $InstallDir "Stop-Happy.cmd") $stopCmd
-Write-Utf8NoBomAtomic (Join-Path $InstallDir "Restart-Happy.cmd") $restartCmd
-Write-Utf8NoBomAtomic (Join-Path $InstallDir "Status-Happy.cmd") $statusCmd
-Write-Utf8NoBomAtomic (Join-Path $InstallDir "Open-Happy-Web.cmd") $openWebCmd
-Write-Utf8NoBomAtomic (Join-Path $InstallDir "Open-Happy-Console.cmd") $openConsoleCmd
-Write-Utf8NoBomAtomic (Join-Path $InstallDir "Repair-Happy.cmd") $repairCmd
-Write-Utf8NoBomAtomic (Join-Path $InstallDir "Uninstall-Happy.cmd") $uninstallCmd
-Write-Utf8NoBomAtomic (Join-Path $InstallDir "happy.cmd") $happyCliCmd
-
-if ($resolvedRuntimeMode -eq 'windows') {
-    $manageCmd = '@echo off' + [Environment]::NewLine + 'start "" "%~dp0HappyDesktop.exe" --install-dir "%~dp0." --open-control --no-auto-start-service'
-    Write-Utf8NoBomAtomic (Join-Path $InstallDir '本机服务管理.cmd') $manageCmd
-    $commands = @{ '查看服务状态' = 'status'; '启动服务' = 'start'; '停止服务' = 'stop'; '重启服务' = 'restart' }
-    foreach ($name in $commands.Keys) {
-        $script = $commands[$name]
-        $extra = if ($script -eq 'start') { ' -ResumePaired' } else { '' }
-        $cmd = @"
-@echo off
-setlocal
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\$script.ps1"$extra
-set "code=%errorlevel%"
-if not defined HAPPY_NON_INTERACTIVE pause
-exit /b %code%
-"@
-        Write-Utf8NoBomAtomic (Join-Path $InstallDir "$name.cmd") ($cmd -replace '\r?\n', [Environment]::NewLine)
-    }
-    Write-Utf8NoBomAtomic (Join-Path $InstallDir '卸载客户端.cmd') $uninstallCmd
+    Write-Utf8NoBomAtomic "$InstallDir\卸载客户端.cmd" $uninstallCmd
 }
 
 $installedDesktopExe = Join-Path $InstallDir "HappyDesktop.exe"
 $hasDesktopExe = Test-Path -LiteralPath $installedDesktopExe -PathType Leaf
-if (-not $NoDesktopShortcut) {
-    try {
-        $desktop = [Environment]::GetFolderPath("Desktop")
-        if ($desktop -and (Test-Path $desktop)) {
+try {
+    $desktop = [Environment]::GetFolderPath("Desktop")
+    if ($desktop -and [IO.Directory]::Exists($desktop)) {
+        Remove-HappyShortcuts $desktop $InstallDir $SafeInstance
+        if (-not $NoDesktopShortcut) {
+            $path = Join-Path $desktop (Get-HappyShortcutName $SafeInstance)
+            if ([IO.File]::Exists($path)) { throw '同名桌面快捷方式属于其他安装，已保留。' }
             $shell = New-Object -ComObject WScript.Shell
-            foreach ($linkName in @("Happy Client ($SafeInstance)", "Happy 本机配置 ($SafeInstance)", "Happy 本机服务管理 ($SafeInstance)")) {
-                $path = Join-Path $desktop "$linkName.lnk"
-                if ((Test-Path -LiteralPath $path) -and $shell.CreateShortcut($path).WorkingDirectory -ne $InstallDir) {
-                    throw '同名桌面快捷方式属于其他安装，已保留。'
-                }
-            }
-            $lnk = $shell.CreateShortcut((Join-Path $desktop "Happy Client ($SafeInstance).lnk"))
+            $lnk = $shell.CreateShortcut($path)
             if ($hasDesktopExe) {
                 $lnk.TargetPath = $installedDesktopExe
-                $lnk.Arguments = "--install-dir `"$InstallDir`""
+                $lnk.Arguments = '--install-dir "{0}"' -f $InstallDir
                 $lnk.IconLocation = "$installedDesktopExe,0"
-                $lnk.Description = "Open Happy Desktop ($SafeInstance)"
             } else {
-                $lnk.TargetPath = Join-Path $InstallDir "Open-Happy-Web.cmd"
-                $lnk.Description = "Open Happy Web Client ($SafeInstance)"
+                $lnk.TargetPath = "$InstallDir\scripts\Open-Happy-Web.cmd"
             }
             $lnk.WorkingDirectory = $InstallDir
             $lnk.Save()
-            $consoleLink = $shell.CreateShortcut((Join-Path $desktop "Happy 本机配置 ($SafeInstance).lnk"))
-            $consoleLink.TargetPath = Join-Path $InstallDir "Open-Happy-Console.cmd"
-            $consoleLink.WorkingDirectory = $InstallDir
-            $consoleLink.Save()
-            if ($hasDesktopExe -and $resolvedRuntimeMode -eq 'windows') {
-                $manage = $shell.CreateShortcut((Join-Path $desktop "Happy 本机服务管理 ($SafeInstance).lnk"))
-                $manage.TargetPath = $installedDesktopExe
-                $manage.Arguments = "--open-control --no-auto-start-service --install-dir `"$InstallDir`""
-                $manage.WorkingDirectory = $InstallDir
-                $manage.Save()
-            }
         }
-    } catch {
-        Write-Warning "Desktop shortcut skipped: $($_.Exception.Message)"
+        Update-HappyDesktopIcons $desktop
+    }
+} catch {
+    Write-Warning "Desktop shortcut skipped: $($_.Exception.Message)"
+}
+
+if ($NativeSetup) {
+    $key = Get-HappyUninstallKey $InstallDir
+    $uninstall = '"{0}\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "{1}\scripts\uninstall.ps1"' -f $PSHOME,$InstallDir
+    $appInfo = @{
+        DisplayName = if ($SafeInstance -eq 'default') { 'Happy' } else { "Happy ($SafeInstance)" }
+        DisplayVersion = (Get-Content "$InstallDir\VERSION" -Encoding UTF8 -First 1)
+        InstallLocation = $InstallDir
+        DisplayIcon = $installedDesktopExe
+        UninstallString = "$uninstall -ShowResult"
+        QuietUninstallString = "$uninstall -NonInteractive -Confirmed"
+    }
+    New-Item -Path $key -Force | Out-Null
+    foreach ($prop in $appInfo.Keys) {
+        New-ItemProperty -LiteralPath $key -Name $prop -Value $appInfo[$prop] -PropertyType String -Force | Out-Null
     }
 }
 
 if (-not $SkipStart) {
-    if ($wasWorkerRunning) {
-        & (Join-Path $InstallDir "scripts\start.ps1") -InstallDir $InstallDir -OpenBrowser:(-not $NoOpenBrowser) -StartWorker
+    if ($hasDesktopExe -and -not $isNonInteractive -and -not $NoOpenBrowser) {
+        Start-Process -FilePath $installedDesktopExe -WorkingDirectory $InstallDir -ArgumentList ('--install-dir "{0}"' -f $InstallDir)
     } else {
-        & (Join-Path $InstallDir "scripts\start.ps1") -InstallDir $InstallDir -OpenBrowser:(-not $NoOpenBrowser) -NoAutoWorker
+        & "$InstallDir\scripts\start.ps1" -InstallDir $InstallDir -ResumePaired -StartWorker:$wasWorkerRunning
     }
 }
 
@@ -1147,17 +1144,12 @@ Write-Host ""
 Write-Host "Installation complete!"
 Write-Host "  RuntimeMode : $resolvedRuntimeMode"
 Write-Host "  InstallDir  : $InstallDir"
-Write-Host "  Port        : $chosenPort"
-Write-Host "  Entry URL   : http://127.0.0.1:$chosenPort/"
-Write-Host "  Formal Web  : $(if ($resolvedFormalWebUrl) { $resolvedFormalWebUrl } else { '<unconfigured>' })"
-Write-Host "  Setup URL   : http://127.0.0.1:$chosenPort/setup"
-Write-Host "  Console URL : http://127.0.0.1:$chosenPort/client-setup"
-Write-Host "  Relay URL   : $(if ($cleanRelayUrl) { $cleanRelayUrl } else { '<unconfigured>' })"
+Write-Host "  Entry       : Happy Desktop"
 if ($hasDesktopExe) {
     Write-Host "  Desktop App : $installedDesktopExe"
 }
 Write-Host "  CLI Entry   : $(Join-Path $InstallDir 'happy.cmd')"
-Write-Host "  Daily Ops   : Open-Happy-Web.cmd | Open-Happy-Console.cmd | Start-Happy.cmd | Stop-Happy.cmd | Restart-Happy.cmd | Status-Happy.cmd | Repair-Happy.cmd"
+Write-Host "  Daily Ops   : 重启服务.cmd | scripts\Status-Happy.cmd | scripts\Repair-Happy.cmd"
 if ($resolvedRuntimeMode -eq "windows") {
     Write-Host "  ProjectDir  : $ProjectDir (Native Windows)"
     Write-Host "  StateDir    : $winStateDir (NTFS ACL protected)"

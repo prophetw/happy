@@ -22,7 +22,6 @@ if ($cfg.runtimeMode -eq "wsl2") {
 }
 
 $port = [int]$cfg.port
-$intent = Get-LauncherIntentState $InstallDir
 
 Write-Host "=== Happy 本机服务状态（关闭窗口不会停止服务）==="
 Write-Host "RuntimeMode : $runtimeMode"
@@ -62,7 +61,7 @@ try {
     if ($portOwner.inUse) {
         Write-Host "Web Launcher: PORT_CONFLICT (port $port occupied by PID $($portOwner.pid) / $($portOwner.processName))"
     } else {
-        Write-Host "本机启动器：已停止 STOPPED (run Open-Happy-Console.cmd or Start-Happy.cmd to start without reinstalling)"
+        Write-Host "本机启动器：已停止 STOPPED (run HappyDesktop.exe to start without reinstalling)"
     }
 }
 
@@ -74,10 +73,10 @@ if ($runtimeMode -eq "windows") {
         if ($aclCheck.ok) {
             Write-Host "State ACL   : OK ($($aclCheck.directoriesChecked) dir(s), $($aclCheck.filesChecked) file(s) readable by current user only)"
         } else {
-            Write-Host "State ACL   : DAMAGED ($($aclCheck.code), unreadable=$($aclCheck.unreadableFiles.Count), damagedFiles=$($aclCheck.damagedFiles.Count)) -> Run Repair-Happy.cmd"
+            Write-Host "State ACL   : DAMAGED ($($aclCheck.code), unreadable=$($aclCheck.unreadableFiles.Count), damagedFiles=$($aclCheck.damagedFiles.Count)) -> Run scripts\Repair-Happy.cmd"
         }
     } catch {
-        Write-Host "State ACL   : ERROR ($($_.Exception.Message)) -> Run Repair-Happy.cmd"
+        Write-Host "State ACL   : ERROR ($($_.Exception.Message)) -> Run scripts\Repair-Happy.cmd"
     }
 }
 
@@ -89,8 +88,7 @@ if ($runtimeMode -eq "windows") {
         $wStatus = (& $nodeExe --disable-warning=ExperimentalWarning $bootScript worker-status --config $configPath | Out-String).Trim()
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         if ($wStatus -like 'RUNNING:*') { Write-Host '本机 Worker 运行中' } else { Write-Host '本机 Worker 已停止' }
-        $intentNote = if ($intent.workerDesired -eq "stopped") { " (explicitly stopped)" } else { "" }
-        Write-Host "Win Worker  : $wStatus$intentNote"
+        Write-Host "Win Worker  : $wStatus"
     } else {
         Write-Host "Win Worker  : RUNTIME_MISSING"
     }
@@ -103,8 +101,6 @@ if ($runtimeMode -eq "windows") {
 
 Write-Host ""
 Write-Host "Quick Commands (no reinstall needed):"
-Write-Host "  Open Web     : Open-Happy-Web.cmd"
-Write-Host "  Open Console : Open-Happy-Console.cmd"
-Write-Host "  Restart      : Restart-Happy.cmd"
-Write-Host "  Stop All     : Stop-Happy.cmd  (or -WorkerOnly / -LauncherOnly)"
-Write-Host "  Repair ACL   : Repair-Happy.cmd"
+Write-Host "  Desktop      : HappyDesktop.exe"
+Write-Host "  Restart      : 重启服务.cmd"
+Write-Host "  Diagnostics  : scripts\Status-Happy.cmd | scripts\Repair-Happy.cmd"

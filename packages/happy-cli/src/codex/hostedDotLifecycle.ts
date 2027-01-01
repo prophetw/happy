@@ -276,6 +276,20 @@ function recoverLocked(b: HostedDotBinding) {
         if (!state || state.status !== 'blocked' || state.bootstrap?.stage === 'injecting'
             || state.inputs.some(row => uncertain.has(row.status))) return { recovered: false, reason: 'not_safe' };
         if (recoverable.has(state.error ?? '')) return beginRecovery(b, state);
+        // Old native Windows packages advertised no levels for custom models.
+        // Retry only the initial, pre-thread failure after the Worker fixed its catalog.
+        if (process.platform === 'win32' && state.error === 'hosted_model_effort_unsupported'
+            && !state.threadId && !state.creating && !state.inputs.length && !state.outputs.length
+            && config && 'codexHome' in config && config.effort === 'none') {
+            const catalog = join(dirname(config.happyHome), 'codex', 'models.json');
+            if (config.providerConfig.model_catalog_json === catalog && present(catalog)) {
+                const models = read(catalog).models;
+                if (Array.isArray(models) && models.some(m => m?.slug === config.model
+                    && m.default_reasoning_level === 'none' && m.supported_reasoning_levels?.[0]?.effort === 'none')) {
+                    return beginRecovery(b, state);
+                }
+            }
+        }
         // Allow one bounded startup reconciliation for a pre-existing sequence
         // regression block that has not already been evaluated and refused.
         if (state.error === 'hosted_relay_sequence_regressed' && !state.creating
