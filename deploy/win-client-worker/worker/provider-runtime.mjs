@@ -386,13 +386,8 @@ function safeReadJsonSync(filePath) {
  * so local Dot creation/editing reflects actual configured providers (incl. DeepSeek)
  * without fabricating models or reasoning efforts.
  */
-export function buildLocalDotModelCatalog(stateDir) {
-  const runtimeEnv = safeReadJsonSync(runtimeEnvFilePath(stateDir));
-  const codexEnv = runtimeEnv?.byAgent?.codex;
-  if (codexEnv?.authMode === 'api_key' && codexEnv.profileId) {
-    const providers = safeReadJsonSync(providersFilePath(stateDir));
-    const profile = providers?.profiles?.find((p) => p.id === codexEnv.profileId);
-    if (!profile) return [];
+export function buildLocalDotModelCatalog(stateDir, profile = safeReadJsonSync(runtimeEnvFilePath(stateDir))?.byAgent?.codex) {
+  if (profile?.authMode === 'api_key' && profile.profileId) {
     const rawModels = [
       ...(profile.defaultModel ? [profile.defaultModel] : []),
       ...(Array.isArray(profile.models) ? profile.models : []),
@@ -646,6 +641,9 @@ export async function applyProviderRuntimeToState(stateDir, cfg = {}, stateOverr
 
     byAgent.codex = {
       authMode: 'api_key',
+      baseUrl: baseCheck.normalizedUrl,
+      preset: profile.preset,
+      providerName: profile.name,
       profileId: profile.id,
       set: {
         CODEX_HOME: codexHome,

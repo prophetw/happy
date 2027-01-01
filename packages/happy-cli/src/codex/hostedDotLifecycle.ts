@@ -23,6 +23,8 @@ import { withLockedHostedAdmission } from './hostedDotAdmission';
 import { checkHostedAgyHome, hostedThreadHasDispatchedInput, isHostedDotRestart, isHostedDotUserStop } from './hostedDotState';
 import { attachHostedSessionHttp, createHttpHostedRelayReader, HostedRelayReadError, reconcileHostedRelaySequence, type HostedRelayExternalAnchor } from './hostedRelayReconcile';
 import { sanitizeSessionEnvironment } from '@/daemon/sessionEnvironment';
+import { homedir } from 'node:os';
+import { localProviderFile } from './hostedLocalProvider';
 
 export const HOSTED_DOT_LIFECYCLE_VERSION = 1 as const;
 export const HOSTED_DOT_REPORT_SUMMARIES = true;
@@ -41,7 +43,7 @@ const Clear = Binding.extend({
 }).refine(value => [value.codexHome, value.claudeHome, value.agyHome].filter(Boolean).length === 1, 'hosted_lifecycle_clear_home_invalid');
 type ClearRequest = z.infer<typeof Clear>;
 const settingsSchema = hostedDotSettingsSchema;
-const recoverable = new Set(['hosted_start_or_recovery_failed', 'hosted_mcp_refresh_failed', 'hosted_claude_initialization_timeout']);
+const recoverable = new Set(['hosted_provider_unavailable', 'hosted_start_or_recovery_failed', 'hosted_mcp_refresh_failed', 'hosted_claude_initialization_timeout']);
 const uncertain = new Set(['dispatching', 'accepted', 'unknown']);
 const settledInputs = new Set(['completed', 'interrupted', 'rejected', 'failed']);
 const backoff = [0, 30_000, 120_000, 600_000, 1_800_000];
@@ -141,6 +143,31 @@ export function prepareHostedCodexAuth(home: string, source: string) {
     }
     if (linkAuth) install(target, source);
     syncDirectory(home);
+}
+// Under runtime.lock, replace only the managed key copy or the two known
+// official-login links. Never follow a link when writing a provider key.
+export function prepareLocalCodexAuth(home: string, apiKey?: string) {
+    safePath(home);
+    const target = join(home, 'auth.json');
+    const official = join(homedir(), '.codex', 'auth.json');
+    const stat = lstatSync(target, { throwIfNoEntry: false });
+    if (stat?.isSymbolicLink()) {
+        if (readlinkSync(target) !== official) throw Error('hosted_auth_link_mismatch');
+        if (apiKey) {
+            const lock = join(home, 'auth.lock');
+            if (readlinkSync(lock) !== join(dirname(official), 'auth.lock')) throw Error('hosted_auth_link_mismatch');
+            rmSync(target);
+            rmSync(lock);
+        }
+    } else if (stat) {
+        const old = read(target, 1024 * 1024);
+        if (old.auth_mode === 'apikey' && !old.tokens) {
+            if (apiKey && old.OPENAI_API_KEY === apiKey) return;
+            if (!apiKey) rmSync(target);
+        } else if (apiKey) throw Error('hosted_auth_account_mismatch');
+    }
+    if (apiKey) write(target, { auth_mode: 'apikey', OPENAI_API_KEY: apiKey });
+    else if (present(official)) prepareHostedCodexAuth(home, official);
 }
 function lock(file: string, wait = 1000) {
     return acquireHostedFileLock(file, wait, 'hosted_lifecycle_lock_busy', 'hosted_lifecycle_lock_invalid', {
@@ -517,7 +544,7 @@ export function startHostedDot(raw: { config: HostedDotConfig; entrypoint: strin
             const runtimeHome = hostedDotRuntimeHome(config);
             safePath(runtimeHome); mkdirSync(runtimeHome, { recursive: true, mode: 0o700 });
             if ('agyHome' in config) checkHostedAgyHome(runtimeHome, config.dotId, config.directory, true);
-            if (raw.authFile) {
+            if (raw.authFile && !localProviderFile(config)) {
                 if (hostedDotRunner(config) === 'claude') {
                     const authTarget = join(runtimeHome, '.credentials.json');
                     if (!present(authTarget)) write(authTarget, read(raw.authFile, 1024 * 1024));
@@ -540,7 +567,12 @@ export function startHostedDot(raw: { config: HostedDotConfig; entrypoint: strin
         const log = openSync(logPath, hostedOpenWriteAppendFlags(), 0o600);
         if (!fstatSync(log).isFile() || fstatSync(log).nlink !== 1) { closeSync(log); throw Error('hosted_lifecycle_log_invalid'); }
         let child;
-        try { child = spawn(process.execPath, [raw.entrypoint, join(b.directory, 'config.json')], { detached: true, stdio: ['ignore', log, log], env: { ...sanitizeSessionEnvironment(process.env), HAPPY_HOME_DIR: config.happyHome } }); }
+        const env = sanitizeSessionEnvironment(process.env);
+        if (localProviderFile(config)) {
+            delete env.OPENAI_API_KEY;
+            delete env.OPENAI_BASE_URL;
+        }
+        try { child = spawn(process.execPath, [raw.entrypoint, join(b.directory, 'config.json')], { detached: true, stdio: ['ignore', log, log], env: { ...env, HAPPY_HOME_DIR: config.happyHome } }); }
         finally { closeSync(log); }
         child.on('error', () => { try { write(join(b.directory, 'launch-error.json'), { error: 'hosted_lifecycle_launch_failed' }); } catch {} }); child.unref();
         const owner = child.pid ? identity(child.pid, { fresh: true }) : null;

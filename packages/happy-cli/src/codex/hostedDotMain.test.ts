@@ -76,9 +76,10 @@ it.each([['agy', 'agy_hosted_acp_unverified'], ['unknown-runner', 'hosted_runner
 );
 function fixture(gateway = false, imported = false, seed?: (state: any) => void, _sqlite = false, options?: {
     token: string;
+    root?: string;
     config: Partial<ReturnType<typeof HostedDotConfig.parse>>;
 }) {
-    const dir = mkdtempSync(join(tmpdir(), 'hosted-loop-')), home = join(dir, 'happy'), data = join(dir, 'runtime');
+    const dir = options?.root ?? mkdtempSync(join(tmpdir(), 'hosted-loop-')), home = join(dir, 'happy'), data = join(dir, 'runtime');
     mkdirSync(home); mkdirSync(data, { mode: 0o700 });
     writeFileSync(join(home, 'credential-target.key'), JSON.stringify({ token: options?.token ?? 'fixture-token', serverUrl: 'http://127.0.0.1:1234' }));
     symlinkSync(join(home, 'credential-target.key'), join(home, 'access.key'));
@@ -165,6 +166,73 @@ function mockIdleTurns() {
         emit('turn/completed', { turn: { id, status: 'completed' } });
     });
 }
+
+it.each(['first', 'openai'])('refreshes local providers on a %s rollout without interrupting a turn or changing binding', async provider => {
+    const root = mkdtempSync(join(tmpdir(), 'hosted-provider-')), dotId = randomUUID();
+    const runtime = join(root, 'runtime-env.json'), codexHome = join(root, 'codex-dots', dotId);
+    const catalog = join(root, 'codex');
+    mkdirSync(codexHome, { recursive: true, mode: 0o700 });
+    mkdirSync(catalog);
+    writeFileSync(join(catalog, 'models.json'), '{}');
+    vi.stubEnv('HAPPY_PROVIDER_RUNTIME_ENV_FILE', runtime);
+    const save = (profileId: string, port: number, key: string, model = 'test', generation = 1) =>
+        writeFileSync(runtime, JSON.stringify({ version: 1, generation, updatedAt: 'now', byAgent: { codex: {
+            authMode: 'api_key', profileId, baseUrl: 'http://127.0.0.1:' + port, providerName: profileId,
+            defaultModel: model, models: [model], set: { CODEX_HOME: catalog, OPENAI_API_KEY: key },
+        } } }), { mode: 0o600 });
+    save('first', 8001, 'key-one');
+    let finish!: () => void;
+    const turn = new Promise<void>(resolve => { finish = resolve; });
+    h.send.mockImplementation(async (text: string) => {
+        emit('turn/started', { turn: { id: text } });
+        if (text === 'one') await turn;
+        emit('turn/completed', { turn: { id: text, status: 'completed' } });
+    });
+    const f = fixture(false, false, undefined, false, { root, token: 'fixture', config: { dotId, codexHome, provider } });
+    const urlKey = provider === 'openai' ? 'openai_base_url' : 'model_providers.first.base_url';
+    const send = async (seq: number) => {
+        h.rows.push(row(seq, String(seq)));
+        await vi.waitFor(() => expect(f.state().inputs[seq - 1]?.status).toBe('completed'), { timeout: 3000 });
+    };
+    try {
+        h.rows.push(row(1, 'one'));
+        await vi.waitFor(() => expect(h.send).toHaveBeenCalledTimes(1));
+        const binding = f.state().binding;
+        expect(h.options.config[urlKey]).toBe('http://127.0.0.1:8001');
+        save('first', 8002, 'key-two');
+        h.rows.push(row(2, 'two'));
+        await vi.waitFor(() => expect(f.state().inputs[1]?.status).toBe('queued'));
+        expect(h.disconnect).not.toHaveBeenCalled();
+        finish();
+        await vi.waitFor(() => expect(f.state().inputs[1]?.status).toBe('completed'));
+        expect(h.options.config[urlKey]).toBe('http://127.0.0.1:8002');
+        expect(h.options.env.OPENAI_API_KEY).toBe('key-two');
+        save('second', 8003, 'key-three', 'alternate');
+        await send(3);
+        expect(h.options.config.model_provider).toBe(provider);
+        expect(h.options.config[urlKey]).toBe('http://127.0.0.1:8003');
+        expect(h.send.mock.calls.at(-1)?.[1]).toMatchObject({ model: 'alternate', effort: 'high' });
+        save('second', 8003, 'key-four', 'alternate');
+        await send(4);
+        expect(h.options.env.OPENAI_API_KEY).toBe('key-four');
+        expect(readPrivate(join(codexHome, 'auth.json')).OPENAI_API_KEY).toBe('key-four');
+        save('second', 8003, 'key-four', 'alternate', 2);
+        await send(5);
+        expect(h.clients).toHaveLength(4);
+        expect(h.resume).toHaveBeenCalledTimes(3);
+        expect(h.attach).toHaveBeenCalledTimes(1);
+        expect(f.state().binding).toBe(binding);
+        expect(JSON.stringify(f.state())).not.toContain('key-four');
+        writeFileSync(runtime, '{}');
+        h.rows.push(row(6, 'six'));
+        await vi.waitFor(() => expect(f.state().error).toBe('hosted_provider_unavailable'), { timeout: 2000 });
+        expect(h.send).toHaveBeenCalledTimes(5);
+        save('first', 8001, 'key-one');
+        await vi.waitFor(() => expect(f.state().inputs[5]?.status).toBe('completed'), { timeout: 2500 });
+        expect(h.options.config[urlKey]).toBe('http://127.0.0.1:8001');
+        expect(f.state().error).toBeNull();
+    } finally { finish(); await f.stop(); vi.unstubAllEnvs(); }
+});
 
 function idleFixture(options?: Parameters<typeof fixture>[4]) {
     mockIdleTurns();

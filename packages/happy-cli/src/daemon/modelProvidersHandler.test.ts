@@ -243,6 +243,9 @@ describe('modelProvidersHandler over E2E-encrypted machineRPC', () => {
 
             // 5. Simulate an already-running session capturing v1 env BEFORE key rotation
             const runtimeEnvPath = join(stateDir, 'runtime-env.json');
+            expect(readProviderRuntimeEnvFile(runtimeEnvPath)?.byAgent.codex).toMatchObject({
+                baseUrl: fixture.baseUrl, providerName: 'DeepSeek (Codex)',
+            });
             const bootAmbient = { PATH: '/usr/bin:/bin', OPENAI_API_KEY: 'sk-old-boot' };
             const inFlightEnv = applyDynamicProviderRuntimeEnv(
                 'codex',

@@ -962,7 +962,7 @@ export class CodexAppServerClient {
         if (this.turnSpeedProtocol) {
             const provider = this.host?.config?.model_provider;
             if (provider) {
-                this.providerSupportsSpeed = provider === 'openai' && !this.host?.config?.['model_providers.openai.base_url'];
+                this.providerSupportsSpeed = provider === 'openai' && !this.host?.config?.openai_base_url && !this.host?.config?.['model_providers.openai.base_url'];
             } else {
                 // Read only the effective provider once per connection, including profile overrides.
                 const reply = await this.request('config/read', {}, 5000).catch(() => null) as

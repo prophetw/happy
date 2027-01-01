@@ -4,7 +4,8 @@ import { disabledTaskFeatures } from './restrictedTaskFeatures';
 import { checkpointHostedTaskInputs, checkpointHostedUserInputs, hostedInputCheckpointDue, hostedUnboundRecoveryTurns } from './hostedInputCheckpoint';
 import { createHostedAuthorityPublisher } from './hostedDotAuthorityPublisher';
 import { createHostedAdmission } from './hostedDotAdmission';
-import { prepareHostedCodexAuth } from './hostedDotLifecycle';
+import { localProviderFile, readLocalProvider } from './hostedLocalProvider';
+import { prepareHostedCodexAuth, prepareLocalCodexAuth } from './hostedDotLifecycle';
 import { hostedThreadHasDispatchedInput, isHostedDotRestart, isHostedDotUserStop } from './hostedDotState';
 import { HostedTaskInbox } from './hostedTaskInbox';
 import { HostedOutputDelivery } from './hostedOutputDelivery';
@@ -131,13 +132,15 @@ function describeInputFailure(error: unknown, phase: 'start' | 'steer' | 'model'
     if (phase === 'steer') return { code: 'hosted_steer_rejected', reason: 'Codex 无法将这条消息加入当前轮次。请等当前回复结束后重新发送。' };
     return { code: 'hosted_model_failed', reason: '模型未能完成这轮回复。请重试，或在新的对话中重新发送。' };
 }
-function validateHostedProviderConfig(provider: string, providerConfig: Record<string, string | boolean>): void {
+function validateHostedProviderConfig(provider: string, providerConfig: Record<string, string | boolean>, local = false): void {
     for (const [name, value] of Object.entries(providerConfig)) {
-        if (name.endsWith('.base_url')) {
+        const localBase = local && provider === 'openai' && name === 'openai_base_url';
+        if (localBase || name.endsWith('.base_url')) {
             const url = new URL(String(value));
             if (url.username || url.password || url.search || url.hash || (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)))) {
                 throw new Error('hosted_provider_origin_invalid');
             }
+            if (localBase) continue;
         }
         if (name === 'model_catalog_json') {
             if (typeof value !== 'string' || !isHostedAbsolutePath(value)) throw new Error('hosted_provider_setting_forbidden');
@@ -168,6 +171,7 @@ function codexThreadProviderConfig(providerConfig: Record<string, string | boole
 function createCodexHostedBackend(
     host: HostedDotBackendHost,
     config: CodexHostedDotConfig,
+    localProvider: () => ReturnType<typeof readLocalProvider> | undefined,
     callbacks: {
         shouldStop: () => boolean;
         onTransportLost: () => void;
@@ -222,7 +226,6 @@ function createCodexHostedBackend(
     };
 
     if (existsSync(join(config.codexHome, 'config.toml'))) throw new Error('hosted_requires_isolated_codex_home');
-    validateHostedProviderConfig(config.provider, config.providerConfig);
     const env: Record<string, string> = { CODEX_HOME: config.codexHome };
     for (const name of config.environment) if (process.env[name]) env[name] = process.env[name]!;
     env.CODEX_HOME = config.codexHome;
@@ -230,10 +233,9 @@ function createCodexHostedBackend(
     env.RUST_LOG = hostedRetryTraceFilter;
     const features = Object.fromEntries(disabledTaskFeatures.map(name => [name, false]));
     features.skip_host_skill_discovery = true;
-    const threadProviderConfig = codexThreadProviderConfig(config.providerConfig);
 
     const nativeOptions: NonNullable<ConstructorParameters<typeof CodexAppServerClient>[1]> = {
-        executable: config.executable, args: [...config.args, ...codexProviderCliArgs(config.providerConfig)], notificationTransaction: host.notificationTransaction, excludeResumeTurns: true,
+        executable: config.executable, notificationTransaction: host.notificationTransaction, excludeResumeTurns: true,
         cwd: join(dir, 'workspace'), env,
         onStderrLine: line => {
             try { observeModelRetry(line); } catch { callbacks.onEventError(true); }
@@ -314,10 +316,16 @@ function createCodexHostedBackend(
         }
     });
     const createNativeClient = (servers: Record<string, unknown>, onCandidateExit?: () => void) => {
+        const local = localProvider();
+        const { provider, providerConfig } = local ?? config;
+        validateHostedProviderConfig(provider, providerConfig, Boolean(local));
+        if (local) prepareLocalCodexAuth(config.codexHome, local.apiKey);
         const native = new CodexAppServerClient(undefined, { ...nativeOptions,
+            args: [...config.args, ...codexProviderCliArgs(providerConfig)],
+            env: local?.apiKey ? { ...env, OPENAI_API_KEY: local.apiKey } : env,
             config: {
-                ...threadProviderConfig,
-                model_provider: config.provider,
+                ...codexThreadProviderConfig(providerConfig),
+                model_provider: provider,
                 features,
                 web_search: 'disabled',
                 mcp_servers: servers,
@@ -1203,6 +1211,9 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
             admissionPermits: activeTurn => admission.permits(activeTurn),
             readPreparedImages: items => readPreparedHostedImages(items),
         };
+        const providerFile = localProviderFile(config);
+        let provider = providerFile ? readLocalProvider(providerFile, config.provider) : undefined;
+        const providerChanged = () => providerFile && readLocalProvider(providerFile, config.provider).digest !== provider?.digest;
         if ('agyHome' in config) {
             const { createAgyHostedBackend } = await import('../agyStream/hostedAgyRunner');
             backend = createAgyHostedBackend(backendHost, config, taskGateway);
@@ -1210,7 +1221,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
             const { createClaudeHostedBackend } = await import('../claude/hostedClaudeRunner');
             backend = createClaudeHostedBackend(backendHost, config as Extract<HostedDotConfig, { runner: 'claude' }>);
         } else {
-            backend = createCodexHostedBackend(backendHost, config as CodexHostedDotConfig, {
+            backend = createCodexHostedBackend(backendHost, config as CodexHostedDotConfig, () => provider, {
                 shouldStop: () => stop,
                 onTransportLost: () => { transportLost = true; },
                 onEventError: (shouldStop = false) => { eventError = true; if (shouldStop) stop = true; },
@@ -1220,7 +1231,20 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
         const startupSettings = { ...settings };
         const settingsFile = join(dir, 'settings.json');
         const settingsSchema = hostedDotSettingsSchema.strict();
-        if (existsSync(settingsFile)) settings = settingsSchema.parse(readPrivate(settingsFile));
+        const readSettings = (): HostedDotSettings => {
+            const selected = existsSync(settingsFile) ? settingsSchema.parse(readPrivate(settingsFile)) : startupSettings;
+            if (!provider) return selected;
+            // Preserve an explicit compatible choice. If the previous model has
+            // disappeared, use the bound provider's default without editing the ledger.
+            const model = provider.models && !provider.models.includes(selected.model)
+                ? provider.defaultModel : selected.model;
+            const option = models.find(m => m.code === model) ?? models.find(m => m.code === provider?.defaultModel) ?? models[0];
+            if (!option) return { ...selected, model: model ?? selected.model };
+            if (option.code === selected.model && option.thinkingLevels.includes(selected.effort)
+                && (selected.speed !== 'fast' || option.serviceTiers?.includes('priority'))) return selected;
+            return settingsSchema.parse({ model: option.code, effort: option.defaultThinkingLevel });
+        };
+        settings = readSettings();
         const supports = (value: typeof settings) => models.some(m => m.code === value.model && m.thinkingLevels.includes(value.effort)
             && (value.speed !== 'fast' || m.serviceTiers?.includes('priority')));
         const validateSettings = (value: typeof settings) => {
@@ -1236,13 +1260,14 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
         }
         // Reuse the local catalog across a sleeping producer restart. A new
         // model still needs the normal native capability check.
-        if (state.nativeUnloaded && supports(settings)) taskServersDigest = undefined;
+        if (!provider && state.nativeUnloaded && supports(settings)) taskServersDigest = undefined;
         else {
             // Keep the sleeping Claude checkpoint until the original session
             // and its uncached model catalog have both been confirmed.
             if (runner !== 'claude' || !hostedThreadHasDispatchedInput(state)) delete state.nativeUnloaded;
             await backend.connect(taskServers);
             models = await backend.readModels();
+            if (provider) settings = readSettings();
             validateSettings(settings);
             if (runner !== 'agy' && (settings.model !== startupSettings.model || settings.effort !== startupSettings.effort || settings.speed !== startupSettings.speed)) {
                 await backend.applySettings(settings);
@@ -1410,6 +1435,12 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                     // A failed resume can leave no writer, even if the policy then reverts.
                     if (runner === 'codex') taskServersDigest = undefined;
                     if (await backend!.applyTaskServers(next, taskServers)) pendingThreadMetadata = true;
+                    if (provider) {
+                        models = await backend!.readModels();
+                        settings = readSettings();
+                        validateSettings(settings);
+                        pendingThreadMetadata = true;
+                    }
                     if (state.nativeUnloaded) {
                         if (backendHost.isStopping()) return false;
                         delete state.nativeUnloaded;
@@ -1505,13 +1536,13 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
             }
             if (stop) break;
             if (!active && taskServersDigest !== undefined && existsSync(settingsFile)) {
-                const next = settingsSchema.parse(readPrivate(settingsFile));
+                const next = readSettings();
                 if (next.model !== settings.model || next.effort !== settings.effort || next.speed !== settings.speed) {
                     if (!supports(next)) {
                         models = await backend.readModels();
                         // A second edit or stop may have arrived while the native runtime was listing models.
                         if (stop || signal?.aborted || controlPending()) continue;
-                        const latest = settingsSchema.parse(readPrivate(settingsFile));
+                        const latest = readSettings();
                         if (latest.model !== next.model || latest.effort !== next.effort || latest.speed !== next.speed) continue;
                     }
                     validateSettings(next);
@@ -1554,7 +1585,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                         refreshInputStatus();
                     } else if (row && running?.turnId && backend.steerTurn) {
                         // Never interrupt an accepted turn. Defer steering until its tools are current.
-                        if (hash(taskGateway()) !== taskServersDigest) {
+                        if (hash(taskGateway()) !== taskServersDigest || providerChanged()) {
                             session.keepAlive(true, 'remote');
                             await waitLoop(150);
                             continue;
@@ -1566,7 +1597,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                             continue;
                         }
                         const currentRunning = state.inputs.find(r => r.status === 'accepted');
-                        if (!currentRunning?.turnId || row.status !== 'queued' || hash(taskGateway()) !== taskServersDigest) {
+                        if (!currentRunning?.turnId || row.status !== 'queued' || hash(taskGateway()) !== taskServersDigest || providerChanged()) {
                             persist();
                             continue;
                         }
@@ -1626,6 +1657,16 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                         // A binding RPC can publish while flush() awaits Relay delivery.
                         // Refresh again at dispatch, then recheck after the async resume.
                         if (stop || signal?.aborted || transportLost || controlPending()) continue;
+                        // Only replace the native Codex client at a turn boundary.
+                        // The producer, Relay session and input journal remain live.
+                        if (providerFile) {
+                            const next = readLocalProvider(providerFile, config.provider);
+                            if (next.digest !== provider?.digest) {
+                                provider = next;
+                                taskServersDigest = undefined;
+                                refreshRetryAt = 0;
+                            }
+                        }
                         const waking = state.nativeUnloaded;
                         const latest = taskGateway();
                         const latestDigest = hash(latest);
@@ -1654,11 +1695,11 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                         // A stop, admission pause, or transport exit can arrive during the read.
                         if (stop || signal?.aborted || transportLost || !admission.permits(false)
                             || controlPending()) continue;
-                        if (hash(taskGateway()) !== taskServersDigest) continue;
+                        if (hash(taskGateway()) !== taskServersDigest || providerChanged()) continue;
                         if (existsSync(settingsFile)) {
                             let changed = false;
                             try {
-                                const latest = settingsSchema.parse(readPrivate(settingsFile));
+                                const latest = readSettings();
                                 changed = latest.model !== settings.model || latest.effort !== settings.effort || latest.speed !== settings.speed;
                             } catch { changed = true; }
                             if (changed) continue;
@@ -1676,14 +1717,14 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                         if (stop || signal?.aborted || transportLost || !admission.permits(false)
                             || controlPending()
                             || currentInstructions(global) !== instructions
-                            || hash(taskGateway()) !== taskServersDigest) {
+                            || hash(taskGateway()) !== taskServersDigest || providerChanged()) {
                             persist();
                             continue;
                         }
                         if (existsSync(settingsFile)) {
                             let changed = false;
                             try {
-                                const latest = settingsSchema.parse(readPrivate(settingsFile));
+                                const latest = readSettings();
                                 changed = latest.model !== settings.model || latest.effort !== settings.effort || latest.speed !== settings.speed;
                             } catch { changed = true; }
                             if (changed) {
@@ -1691,6 +1732,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                                 continue;
                             }
                         }
+                        if (state.error === 'hosted_provider_unavailable') state.error = null;
                         preferResult = row === user && !!result;
                         runningInput = row;
                         refreshInputStatus();

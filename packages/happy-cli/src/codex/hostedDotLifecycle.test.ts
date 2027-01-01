@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { prepareHostedStorage, readHostedStorage, saveHostedStorage } from './hostedDotStorage';
-import { prepareHostedCodexAuth, recoverHostedDot, statusHostedDot, startHostedDot, prepareHostedDotClear, clearHostedDot, readHostedDotEventReceipt, createHostedDotEventReceiptReader, readHostedDotEpoch } from './hostedDotLifecycle';
+import { prepareLocalCodexAuth, prepareHostedCodexAuth, recoverHostedDot, statusHostedDot, startHostedDot, prepareHostedDotClear, clearHostedDot, readHostedDotEventReceipt, createHostedDotEventReceiptReader, readHostedDotEpoch } from './hostedDotLifecycle';
 import { AgyHostedDotConfig, checkHostedAgyHome, HOSTED_STATE_MAX_BYTES, hostedProducerIdentity, hash } from './hostedDotState';
 
 const hooks = vi.hoisted(() => ({
@@ -40,6 +40,26 @@ function replace(file: string, value: unknown, mode = 0o600) {
     const tmp = file + '.' + randomUUID(); writeFileSync(tmp, JSON.stringify(value), { mode }); chmodSync(tmp, mode); renameSync(tmp, file);
 }
 const login = (refresh_token: string, account_id = 'same') => ({ auth_mode: 'chatgpt', tokens: { refresh_token, account_id } });
+it('switches the managed Dot between login and rotated keys without overwriting official auth', () => {
+    const { directory, config } = fixture();
+    try {
+        vi.stubEnv('HOME', directory);
+        vi.stubEnv('USERPROFILE', directory);
+        mkdirSync(config.codexHome);
+        mkdirSync(join(directory, '.codex'));
+        const source = join(directory, '.codex', 'auth.json');
+        const target = join(config.codexHome, 'auth.json');
+        replace(source, login('original'));
+        prepareLocalCodexAuth(config.codexHome);
+        expect(readlinkSync(target)).toBe(source);
+        prepareLocalCodexAuth(config.codexHome, 'first');
+        prepareLocalCodexAuth(config.codexHome, 'second');
+        expect(JSON.parse(readFileSync(target, 'utf8')).OPENAI_API_KEY).toBe('second');
+        expect(JSON.parse(readFileSync(source, 'utf8'))).toEqual(login('original'));
+        prepareLocalCodexAuth(config.codexHome);
+        expect(readlinkSync(target)).toBe(source);
+    } finally { vi.unstubAllEnvs(); rmSync(directory, { recursive: true }); }
+});
 it('migrates an old login and shares atomic token replacements and the native refresh lock across homes', () => {
     const { directory, config } = fixture();
     try {

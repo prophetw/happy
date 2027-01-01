@@ -116,7 +116,7 @@ function resolveReasoningCatalog(model: string, context: { preset?: string; base
     }
     return {
         default_reasoning_level: 'none',
-        supported_reasoning_levels: [],
+        supported_reasoning_levels: [{ effort: 'none', description: 'No reasoning effort' }],
     };
 }
 
@@ -377,6 +377,9 @@ export async function applyDaemonProviderRuntime(
 
         byAgent.codex = {
             authMode: 'api_key',
+            baseUrl: baseCheck.normalizedUrl,
+            preset: profile.preset,
+            providerName: profile.name,
             profileId: profile.id,
             set: {
                 CODEX_HOME: codexHome,

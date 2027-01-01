@@ -44,6 +44,9 @@ const MODEL_KEY_REGEX = /^[A-Za-z0-9_.:\[\]() -]{1,256}$/;
 
 const agentEnvEntrySchema = z.object({
     authMode: z.enum(['api_key', 'official_login']),
+    baseUrl: z.string().optional(),
+    preset: z.string().optional(),
+    providerName: z.string().optional(),
     profileId: z.string().max(64).nullable().optional(),
     set: z.record(z.string(), z.string()).default({}),
     unset: z.array(z.string()).default([]),

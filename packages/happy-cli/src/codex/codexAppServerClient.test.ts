@@ -278,14 +278,15 @@ describe('CodexAppServerClient sandbox integration', () => {
         await client.disconnect();
     });
 
-    it.each([['0.177.3', 'openai'], ['0.177.4', 'custom']])('blocks unsupported Fast in %s on %s', async (version, provider) => {
+    it.each([['0.177.3', 'openai', ''], ['0.177.4', 'custom', ''], ['0.177.4', 'openai', 'https://example.com/v1']])(
+        'blocks unsupported Fast in %s on %s %s', async (version, provider, baseUrl) => {
         const { CodexAppServerClient } = await import('./codexAppServerClient');
         const requests: string[] = [];
         mockSpawn.mockReturnValue(createMockProcess({ userAgent: 'happy/' + version, onRequest(msg, stdout) {
             if (msg.method === 'thread/start') pushJsonLine(stdout, { id: msg.id, result: { thread: { id: 'parent' }, modelProvider: provider } });
             if (msg.method === 'turn/start') requests.push(msg.method);
         } }));
-        const client = new CodexAppServerClient(undefined, { config: { model_provider: provider } });
+        const client = new CodexAppServerClient(undefined, { config: { model_provider: provider, openai_base_url: baseUrl } });
         await client.connect();
         await client.startThread({ cwd: '/fixture' });
         await expect(client.sendTurn('one', { speed: 'fast' })).rejects.toThrow(/不支持|未确认/);

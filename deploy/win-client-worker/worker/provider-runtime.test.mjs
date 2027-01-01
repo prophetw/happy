@@ -122,7 +122,9 @@ describe('provider-runtime.mjs', () => {
         bindToHarness: 'codex',
       });
       expect(savedCodex.state.bindings.codex).toBe('deepseek-codex');
-      expect(savedCodex.runtimeEnv.byAgent.codex.authMode).toBe('api_key');
+      expect(savedCodex.runtimeEnv.byAgent.codex).toMatchObject({
+        authMode: 'api_key', baseUrl: 'https://api.deepseek.com', providerName: 'DeepSeek Codex',
+      });
       expect(savedCodex.runtimeEnv.byAgent.codex.models).toEqual(['deepseek-flash', 'deepseek-v4-pro']);
 
       // 2. Changing origin without providing a new key MUST be rejected
