@@ -250,11 +250,15 @@ scripts/happy-release containers gc
 
 - 建议每日盘点一次 E2E 与容器，每周盘点 Web 缓存。可以由现有调度器在已授权范围内执行，不自动安装定时任务。
 - Web 网关对 _expo 和 assets 使用一年 immutable 缓存。只考虑 TestLoop 已正式退役超过保留期、文件也超过保留期（`DOT_WEB_ASSET_RETENTION_DAYS` 默认 30 天，最少 7 天）、无未退役或近期清单引用的 _expo/static/js/web 哈希 JS。再核对实际首页和连续两份冷备。保留其它静态资源、下载和未知文件。历史退役凭据矛盾会停止整批。
-- Happy 和 TestLoop 的 `.e2e-artifacts/happy-test-*` 仅供可丢弃的测试输出。测试负责人先把有效证据归档到独立保留位置。确认任务结束、无引用且不再需要目录内任何文件后，才在私有目录登记下列 finish。保留 **30 天**，内容变化后停止。其它历史目录没有自动过期权限。
+- Happy 和 TestLoop 的 `.e2e-artifacts/happy-test-*` 用 start 独占创建。报告、截图、日志等放在运行目录，只有 `runtime/` 用于可再生的缓存、临时编译产物和隔离 PGlite 测试库。测试成功、证据落盘且进程退出后才执行 finish。满 7 天后复核登记、内容、活动任务、挂载和打开文件，仅回收未变化的 runtime。根目录、运行目录或 runtime 的 `.keep` 会阻止回收。未知文件、未结束现场和旧的 `.discard.json` 均保留。用 TestLoop 的 `node scripts/dot-lifecycle.mjs preview --e2e` 只读估算大文件重复量。
 - 一次性测试容器在创建时指定 `--label com.prophetw.happy.disposable=e2e-v1` 和 `--name happy-test-唯一小写编号`。仅回收退出码 0、已退出 **7 天**、无挂载、无重启策略、无活动任务引用的容器，按完整 ID 再次核对并普通 rm。失败容器、未标记 Compose 项目、镜像、卷和网络保留。不要把标签加到业务容器上。
 
 ```bash
-scripts/happy-release e2e finish --out "$HOME/code/happy/.e2e-artifacts/happy-test-$REQ" --confirm e2e
+run="$HOME/code/happy/.e2e-artifacts/happy-test-${REQ:?}"  # 第二仓将 happy 换为 testLoop
+scripts/happy-release e2e start --out "$run" --confirm e2e
+# 运行测试，例如将 NODE_COMPILE_CACHE 指向 "$run/runtime/node-compile-cache"
+scripts/happy-release e2e finish --out "$run" --confirm e2e
+scripts/happy-release e2e gc
 ```
 
 执行已授权的周期回收时，用同一次预览的 plan。下例可用于已获授权的定期任务，SCOPE 每次只选 e2e、containers 或 web-assets。禁止绕过预览。无计划则不执行，计划变化时重新评审。

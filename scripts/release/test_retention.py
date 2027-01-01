@@ -592,22 +592,61 @@ class Rotation(unittest.TestCase):
 
     def test_expiry_and_stale_plan(self):
         parent = s.E2E[0]
-        path = parent/'happy-test-demo'
-        path.mkdir(parents=True, mode=0o700)
-        (path/'out.log').write_bytes(b'x')
-        s.finish(path)
+        run = parent/'happy-test-demo'
+        s.start_test(run)
+        path = run/'runtime'
+        (path/'out.cache').write_bytes(b'x')
+        (run/'report.json').write_bytes(b'{}')
+        (run/'proof.png').write_bytes(b'image')
+        s.finish(run)
         (parent / 'unmarked').mkdir()
-        (parent / 'happy-test-active').mkdir()
+        s.start_test(parent/'happy-test-active')
         skipped = []
         self.assertFalse(s.tests(skipped=skipped))
         self.assertEqual([row['count'] for row in skipped], [1, 1, 1])
         with patch.object(s, 'DAY', 0):
+            (run/'.keep').touch()
+            self.assertFalse(s.tests())
+            (run/'.keep').unlink()
             s.collect(s.tests)
             token = json.loads(self.log.getvalue().splitlines()[-1])['plan']
-            (path/'out.log').chmod(0o400)
+            self.assertEqual(list(s.tests()), [path])
+            self.assertTrue(path.exists())
+            with patch.object(s, 'idle', side_effect=ValueError('active')):
+                with self.assertRaisesRegex(ValueError, 'active'):
+                    s.collect(s.tests, token)
+            self.assertGreater(s.collect(s.tests, token), 0)
+            self.assertFalse(path.exists())
+            self.assertFalse(s.tests())
+            self.assertEqual((run/'report.json').read_bytes(), b'{}')
+            self.assertEqual((run/'proof.png').read_bytes(), b'image')
+
+    def test_e2e_never_enrol_history_or_remove_unknown_output(self):
+        parent = s.E2E[0]
+        old = parent/'happy-test-old'
+        old.mkdir(parents=True, mode=0o700)
+        (old/'.discard.json').write_text('{}')
+        with self.assertRaises(FileExistsError):
+            s.start_test(old)
+        with patch.object(s, 'DAY', 0):
+            self.assertFalse(s.tests())
+        run = parent/'happy-test-new'
+        s.start_test(run)
+        path = run/'runtime'
+        for name in ['report.json','proof.png','trace.zip','unknown','auth.tmp']:
+            (path/name).touch()
+            with self.assertRaisesRegex(ValueError, '证据'):
+                s.finish(run)
+            (path/name).unlink()
+        (path/'out.cache').write_bytes(b'x')
+        s.finish(run)
+        with patch.object(s, 'DAY', 0):
+            s.collect(s.tests)
+            token = json.loads(self.log.getvalue().splitlines()[-1])['plan']
+            (path/'out.cache').chmod(0o400)
             with self.assertRaisesRegex(ValueError, '过时'):
                 s.collect(s.tests, token)
-            os.link(path/'out.log', parent/'ref')
+            os.link(path/'out.cache', parent/'ref')
             with self.assertRaisesRegex(ValueError, '共享'):
                 s.collect(s.tests, automatic=True)
             (parent/'ref').unlink()
@@ -615,8 +654,15 @@ class Rotation(unittest.TestCase):
             with self.assertRaises(ValueError):
                 s.collect(s.tests, automatic=True)
             (path/'escape').unlink()
-            self.assertGreater(s.collect(s.tests, automatic=True), 0)
-            self.assertFalse(path.exists())
+            self.assertTrue(path.exists())
+            self.assertTrue((old/'.discard.json').exists())
+            other = parent/'happy-test-good'
+            s.start_test(other)
+            (other/'runtime'/'ok.tmp').touch()
+            s.finish(other)
+            held = []
+            self.assertEqual(list(s.tests(held)), [other/'runtime'])
+            self.assertTrue(any(row['path']==str(run) and '过时' in row['reason'] for row in held))
 
     def test_accepted_web_duplicate_requires_bound_proof_and_preserves_stage(self):
         a = self.make(1, 'web')

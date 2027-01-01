@@ -287,7 +287,8 @@ def _lsof_mentions(lsof_bytes, target_str):
 def idle(paths):
     """Recheck live references. Report only a boolean for private task data."""
     require(sys.platform == 'linux', '当前平台缺少 Linux 挂载和任务检查，保留候选')
-    paths = [str(p) for p in paths]
+    # A task can refer to the report directory without mentioning its runtime.
+    paths = [str(p.parent if p.name == 'runtime' and p.parent.parent in E2E else p) for p in map(Path, paths)]
     mounts = output('findmnt', '-rn', '-o', 'TARGET,FSROOT', timeout=10)
     for row in mounts.splitlines():
         for field in row.split():
@@ -813,15 +814,41 @@ def failed_builds(targets, now=None, record_interrupted=False, only=None, quick_
     return jobs, skipped
 
 
-def finish(path):
+def start_test(path):
     require(path.parent in E2E and path.name.startswith('happy-test-'), '仅支持专用 happy-test-* 测试目录')
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    identity(path.parent)
+    path.mkdir(mode=0o700)  # Exclusive creation. Never enrol a historical run.
+    runtime = path / 'runtime'
+    runtime.mkdir(mode=0o700)
+    write(path / '.runtime-start.json', dict(run=identity(path), runtime=identity(runtime), path=str(path)))
+    emit(runtime=str(runtime), evidence=str(path))
+
+
+def test_runtime(path):
+    require(path.parent in E2E and path.name.startswith('happy-test-'), '非专用测试目录')
     private(path)
-    snapshot(path)
-    files = inventory(path)
-    require(all(re.fullmatch(r'[\w./-]+\.(png|jpe?g|webm|log|txt|json|zip|har)', f['path'])
-                and not re.search(r'(credentials|secret|auth|accept|evidence|receipt|manifest|storageState)', f['path'], re.I)
-                for f in files), '含非临时产物')
-    write(path / '.discard.json', dict(owner=identity(path), ended=time.time(), files=fingerprint(files)))
+    runtime = private(path / 'runtime')
+    start = path / '.runtime-start.json'
+    identity(start)
+    require(read(start) == dict(run=identity(path), runtime=identity(runtime), path=str(path)), '测试登记变化')
+    records, _, _ = snapshot(runtime)
+    files = inventory(runtime)
+    # Restrict disposable output even if the caller accidentally writes evidence here.
+    allowed = re.compile(r'[\w-]+\.(?:cache|tmp|tsbuildinfo|bundle)|'
+                         r'node-compile-cache/[\w.-]+/[a-f0-9]{8,64}|'
+                         r'pglite/(?:PG_VERSION|pg_hba\.conf|pg_ident\.conf|postgresql(?:\.auto)?\.conf|postmaster\.pid|'
+                         r'pg_logical/replorigin_checkpoint|pg_multixact/(?:members|offsets)/[0-9A-F]+|'
+                         r'(?:base/\d+|global|pg_wal|pg_xact|pg_subtrans)/'
+                         r'(?:[0-9A-F]+(?:_fsm|_vm|_init)?|pg_control|pg_filenode\.map|pg_internal\.init|PG_VERSION))')
+    require(all(allowed.fullmatch(f['path']) and not re.search('report|evidence|receipt|secret|auth', f['path'], re.I)
+                for f in files), '含未知文件或验收证据')
+    return fingerprint([sha(start), records, files])
+
+
+def finish(path):
+    proof = test_runtime(path)
+    write(path / '.runtime-finish.json', dict(proof=proof, ended=time.time()))
 
 
 def tests(skipped=None):
@@ -832,29 +859,42 @@ def tests(skipped=None):
         identity(parent)
         unowned = unfinished = protected = 0
         for path in sorted(parent.iterdir()):
-            if not path.name.startswith('happy-test-') or not path.is_dir() or path.is_symlink():
+            if (not path.name.startswith('happy-test-') or path.is_symlink() or not path.is_dir()
+                    or not (path / '.runtime-start.json').is_file()):
                 unowned += 1
                 continue
-            marker = path / '.discard.json'
+            marker = path / '.runtime-finish.json'
+            runtime = path / 'runtime'
+            if any(os.path.lexists(d / '.keep') for d in (parent, path, runtime)):
+                emit(path=str(path), retained='主动保留')
+                continue
             if not marker.exists():
                 unfinished += 1
-                emit(path=str(path), retained='未结束或未登记')
+                emit(path=str(path), retained='未确认结束')
                 continue
-            private(path)
-            identity(marker)
-            rec = read(marker)
-            if max(marker.stat().st_mtime, rec['ended']) + 30 * DAY > time.time():
-                protected += 1
-                emit(path=str(path), retained='测试保留期 30 天')
+            if not os.path.lexists(runtime):
+                # Report and receipts survive collection.
                 continue
-            files = [f for f in inventory(path) if f['path'] != marker.name]
-            require(identity(path) == rec['owner'] and fingerprint(files) == rec['files'], '测试目录变化')
-            jobs[path] = (sha(marker), False)
+            try:
+                private(path)
+                identity(marker)
+                require(marker.is_file() and marker.stat().st_nlink == 1, '结束凭据变化')
+                rec = read(marker)
+                if max(marker.stat().st_mtime, rec['ended']) + 7 * DAY > time.time():
+                    protected += 1
+                    emit(path=str(path), retained='临时产物保留期 7 天')
+                    continue
+                require(test_runtime(path) == rec['proof'], '测试目录变化，计划过时')
+                jobs[runtime] = (sha(marker), False)
+            except (ValueError, OSError, KeyError, TypeError) as exc:
+                if skipped is None:
+                    raise
+                skipped.append(dict(category='e2e', path=str(path), reason=str(exc)))
         if unowned:
             emit(path=str(parent), retained='非专用临时测试目录', count=unowned)
         if skipped is not None:
             for count, reason in ((unowned, '未登记为可丢弃的验收产物'), (unfinished, '缺少测试结束凭据'),
-                                  (protected, '测试保留期 30 天')):
+                                  (protected, '临时产物保留期 7 天')):
                 if count:
                     skipped.append(dict(category='e2e', path=str(parent), count=count, reason=reason))
     return jobs

@@ -283,7 +283,7 @@ def main():
     p = argparse.ArgumentParser(description='Happy personal releases. See docs/release.md.')
     p.add_argument('target', choices=TARGETS + ('disk', 'e2e', 'containers', 'web-assets', 'maintain'))
     p.add_argument('action', nargs='?', default='plan',
-                   choices=['plan', 'apply', 'build', 'test-package', 'check', 'rehearse', 'remote', 'publish', 'rollback', 'live', 'accept', 'gc', 'gc-copies', 'finish'])
+                   choices=['plan', 'apply', 'build', 'test-package', 'check', 'rehearse', 'remote', 'publish', 'rollback', 'live', 'accept', 'gc', 'gc-copies', 'start', 'finish'])
     p.add_argument('--apply', metavar='PLAN_SHA256')
     for name in ['out', 'apk', 'windows', 'evidence']:
         p.add_argument('--' + name, type=lambda s: Path(os.path.abspath(s)))
@@ -319,9 +319,9 @@ def main():
         result = retention.maintain(apply=args.action == 'apply')
         st.emit(maintain=result)
         return
-    if args.action == 'finish':
-        require(target == args.confirm == 'e2e' and args.out, 'e2e finish --confirm e2e --out PATH')
-        st.finish(args.out)
+    if args.action in ('start', 'finish'):
+        require(target == args.confirm == 'e2e' and args.out and not args.apply, 'e2e start|finish --confirm e2e --out PATH')
+        (st.start_test if args.action == 'start' else st.finish)(args.out)
         return
     if args.request:
         managed = retention.directory(target, args.request)
