@@ -1297,13 +1297,13 @@ it('mounts the dedicated memory gateway on an existing thread without replacing 
         expect(instructions).toMatch(/dot_dispatch_context.*勿复制.*按需用 dot_plan_read/);
         expect(instructions).toMatch(/重新派一次.*原用户消息.*新的稳定 requestID.*不继承.*同一请求重放保留原 ID 与载荷/);
         expect(instructions).toMatch(/普通派活和持续授权.*省略 options.permissionMode.*不为权限追问.*只讨论、调研.*评审.*firstMessage.*happy_send.text.*不推断 read-only.*明确要求只读权限才填 read-only.*不得覆盖/);
-        expect(instructions).toMatch(/持续授权（仅当.*纯文本答复.*textOnly=true.*不改变权限.*验证改动.*quotes/);
+        expect(instructions).toMatch(/持续授权（仅当[\s\S]*纯文本答复.*textOnly=true.*不改变权限.*验证改动[\s\S]*quotes/);
         expect(instructions).not.toContain('必须使用实际 read-only 权限');
-        expect(instructions).toMatch(/happy_host_task、happy_create_task.*happy_send.*title.*用户明确指定.*本次交办.*重新派.*本轮目标.*标题不授权.*可省略/);
+        expect(instructions).toMatch(/首派.*happy_send.*title.*用户明确指定.*本次交办.*重新派.*本轮目标.*标题不授权.*可省略/);
         expect(instructions).toMatch(/data.receipt.stage.*retryable=false.*原会话运行不能证明本次送达.*不能从回执推断配置是否改变/);
         expect(instructions).toMatch(/首派用父请求号.*happy_send 用本次 callerRequestID.*happy_request_status.*happy_host_task_follow/);
         expect(instructions).toMatch(/自然语言分轮选择.*分组点名.*\/dispatch/);
-        expect(instructions).toMatch(/userLaunchRequest 可选，不要求逐字引用/);
+        expect(instructions).toMatch(/happy_host_project.*connectionID.*tool.*args.*原 projectID/);
         expect(instructions).toMatch(/已获用户授权.*绝对目录明确.*执行机无歧义.*已核对本轮派活模式和可用目录.*一次 happy_host_task.*稳定 requestID 和完整 firstMessage/);
         expect(instructions).toMatch(/机器名待解析.*happy_host_machines.*happy_host_task_options.*automaticDispatch.*fixedAgent.*两类都缺.*实时校验授权和配置.*禁止试派探权/);
         expect(instructions).not.toContain('用 happy_host_machines 确认机器和快捷路径，happy_host_task_options 查执行器');
@@ -1491,18 +1491,16 @@ it('restores plan guidance on existing Dot threads without a memory gateway or a
         h.rows.push(row(1, 'seed history'));
         await vi.waitFor(() => expect(f.state().inputs[0]?.status).toBe('completed'));
         await f.restart(); await vi.waitFor(() => expect(f.state().status).toBe('ready'));
-        expect(h.inject).toHaveBeenCalledTimes(1);
-        const policy = h.inject.mock.calls[0][0].items[0];
-        expect(policy.role).toBe('developer');
-        expect(policy.content[0].text).toContain('dot_plan_update');
-        expect(policy.content[0].text).toContain('绝不派活');
-        expect(policy.content[0].text).not.toContain('planStep');
-        expect(policy.content[0].text).not.toContain('dot_memory_write');
+        expect(h.inject).not.toHaveBeenCalled();
+        const policy = h.start.mock.calls[0][0].developerInstructions;
+        expect(policy.match(/dot_plan_update/g)).toHaveLength(1);
+        expect(policy).toContain('绝不派活');
+        expect(policy).not.toContain('planStep');
         expect(h.send).toHaveBeenCalledTimes(1);
     } finally { await f.stop(); }
 });
 
-it('refreshes memory policy as a trusted developer item after cold resume without inventing user input', async () => {
+it('does not inject existing developer policies twice on cold resume', async () => {
     h.send.mockImplementation(async () => { emit('turn/started', { turn: { id: 'seed' } }); emit('turn/completed', { turn: { id: 'seed', status: 'completed' } }); return { aborted: false }; });
     const f = fixture(true); f.policy({ dot_memory: f.servers.happy_fixture });
     try {
@@ -1510,13 +1508,11 @@ it('refreshes memory policy as a trusted developer item after cold resume withou
         h.rows.push(row(1, 'seed history')); await vi.waitFor(() => expect(f.state().inputs[0]?.status).toBe('completed'));
         const prior = f.state().inputs;
         await f.restart(); await vi.waitFor(() => expect(f.state().status).toBe('ready'));
-        expect(h.inject).toHaveBeenCalledTimes(1);
-        expect(h.inject.mock.calls[0][0].items[0].content[0].text).toContain('当前Dot记忆优先于用户级偏好');
-        expect(h.inject.mock.calls[0][0].items[0].content[0].text).toContain('忘记只影响选定scope');
-        expect(h.inject.mock.calls[0][0]).toMatchObject({ threadId: 'native-thread', items: [{ type: 'message', role: 'developer', content: [{ type: 'input_text', text: expect.stringContaining('dot_memory_write') }] }] });
+        expect(f.state().threadInstructionsDigest).toBeTruthy();
+        expect(h.inject).not.toHaveBeenCalled();
         expect(f.state().inputs).toEqual(prior); expect(h.send).toHaveBeenCalledTimes(1);
         await f.restart(); await vi.waitFor(() => expect(f.state().status).toBe('ready'));
-        expect(h.inject).toHaveBeenCalledTimes(2); expect(f.state().inputs).toEqual(prior);
+        expect(h.inject).not.toHaveBeenCalled(); expect(f.state().inputs).toEqual(prior);
     } finally { await f.stop(); }
 });
 
@@ -2228,10 +2224,10 @@ it('forwards mandate wakeup events as task-result turns without status-notice su
             developerInstructions: expect.stringMatching(/持续授权和普通派活.*逐字段优先级.*autoOptions.*执行机器与权限.*retryable=false.*不建空会话或自动重试/),
         }));
         expect(h.start).toHaveBeenCalledWith(expect.objectContaining({
-            developerInstructions: expect.stringMatching(/按目标一次授权.*省略 budget.*不得复活.*发送未决.*自主排障.*交互桌面.*重连原通道.*核实目标窗口.*不空转/),
+            developerInstructions: expect.stringMatching(/按目标一次授权[\s\S]*省略 budget.*不得复活.*发送未决[\s\S]*自主排障.*交互桌面.*重连原通道.*核实目标窗口.*不空转/),
         }));
         expect(h.start).toHaveBeenCalledWith(expect.objectContaining({
-            developerInstructions: expect.stringMatching(/普通非授权后台结果作为宿主只读事件回来[\s\S]*outputImages[\s\S]*sessions\/<sessionID>\/attachments\/<uuid>\.enc[\s\S]*无需图床[\s\S]*dot_mandate_start[\s\S]*分别用各自 mandateId[\s\S]*等待依赖保持 active[\s\S]*dot_mandate_finish.*evidenceTaskId/),
+            developerInstructions: expect.stringMatching(/普通非授权后台结果作为宿主只读事件回来[\s\S]*outputImages[\s\S]*sessions\/<sessionID>\/attachments\/<uuid>\.enc[\s\S]*无需图床[\s\S]*dot_mandate_start[\s\S]*分别用各自 mandateId[\s\S]*等待依赖保持 active[\s\S]*dot_host_mandate_finish.*evidenceTaskId/),
         }));
     } finally { await f.stop(); }
 });
