@@ -213,47 +213,58 @@ pub async fn check_launcher_health(cfg: &ResolvedDesktopConfig) -> LauncherHealt
     }
 }
 
-/// Inspect local state files and daemon HTTP `/list` to count active tasks accurately.
+impl ActiveTasksSnapshot {
+    pub fn needs_confirmation(&self) -> bool {
+        self.active_count > 0 || self.daemon_session_count > 0
+    }
+}
+
+fn local_task_count(path: &Path) -> Option<usize> {
+    let state: serde_json::Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    let pid = u32::try_from(state.get("pid")?.as_u64()?).ok()?;
+    if !is_pid_alive(pid) {
+        return Some(0);
+    }
+    state.get("inFlightCount").and_then(|v| v.as_u64()).map(|n| n as usize)
+        .or_else(|| state.get("executions")?.as_object().map(|links| links.len()))
+}
+
+// The host replaces dot-status.json atomically and only on change. In between
+// full probes, check only its timestamp. No launcher/daemon traffic on idle ticks.
+pub async fn wait_for_task_change(path: &Path, count: usize) {
+    let mut seen = None;
+    loop {
+        let stamp = fs::metadata(path).and_then(|m| m.modified()).ok();
+        if seen != stamp {
+            if let Some(next) = local_task_count(path) {
+                if next != count {
+                    return;
+                }
+                seen = stamp;
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
 pub async fn detect_active_tasks(
     cfg: &ResolvedDesktopConfig,
     status_json: Option<&serde_json::Value>,
 ) -> ActiveTasksSnapshot {
-    let mut dot_in_flight = 0usize;
     let mut daemon_sessions = 0usize;
     let mut details: Vec<String> = Vec::new();
-
-    // 1. From launcher /api/local/status localHost.inFlightCount
-    if let Some(st) = status_json {
-        if let Some(n) = st
-            .pointer("/localHost/inFlightCount")
-            .and_then(|v| v.as_u64())
-        {
-            dot_in_flight = dot_in_flight.max(n as usize);
-        }
-    }
-
-    // 2. Direct fallback read of <stateDir>/dot-status.json (works even if launcher is stopped)
     let state_dir = Path::new(&cfg.state_dir);
-    let dot_status_path = state_dir.join("dot-status.json");
-    if let Ok(raw) = fs::read_to_string(&dot_status_path) {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-            let pid_alive = val
-                .get("pid")
-                .and_then(|v| v.as_u64())
-                .map(|p| is_pid_alive(p as u32))
-                .unwrap_or(false);
-            if pid_alive {
-                if let Some(obj) = val.get("executions").and_then(|v| v.as_object()) {
-                    dot_in_flight = dot_in_flight.max(obj.len());
-                }
-            }
-        }
-    }
+    // The launcher validates the worker PID and machine. Read the same projection
+    // directly only when the launcher is unavailable (e.g. during a stop).
+    let dot_in_flight = status_json.and_then(|s| s.pointer("/localHost/inFlightCount"))
+        .and_then(|v| v.as_u64()).map(|n| n as usize)
+        .or_else(|| local_task_count(&state_dir.join("dot-status.json")))
+        .unwrap_or(0);
     if dot_in_flight > 0 {
-        details.push(format!("本机 Dot 正在执行 {dot_in_flight} 个在途任务"));
+        details.push(format!("本机 Dot 有 {dot_in_flight} 个任务正在执行或排队"));
     }
 
-    // 3. Query local Happy daemon `/list` via daemon.state.json if alive
+    // Daemon children may remain idle after completion. Protect them on shutdown only.
     let daemon_state_path = state_dir.join("happy").join("daemon.state.json");
     if let Ok(raw) = fs::read_to_string(&daemon_state_path) {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
@@ -285,12 +296,11 @@ pub async fn detect_active_tasks(
         }
     }
     if daemon_sessions > 0 {
-        details.push(format!("本机 Worker 托管 {daemon_sessions} 个活动执行会话"));
+        details.push(format!("本机 Worker 托管 {daemon_sessions} 个保活会话"));
     }
 
-    let active_count = dot_in_flight.max(daemon_sessions);
     ActiveTasksSnapshot {
-        active_count,
+        active_count: dot_in_flight,
         dot_in_flight_count: dot_in_flight,
         daemon_session_count: daemon_sessions,
         details,
@@ -664,21 +674,20 @@ pub async fn stop_service_safe(
     let _guard = SERVICE_ACTION.lock().await;
     let cfg = load_resolved_config(install_dir, fallback_instance);
     let active = detect_active_tasks(&cfg, None).await;
-    if active.active_count > 0 && !force_despite_active_tasks {
+    if active.needs_confirmation() && !force_despite_active_tasks {
         append_desktop_log(
             install_dir,
             "WARN",
             &format!(
-                "Blocked unconfirmed stop because {} active task(s) are running",
-                active.active_count
+                "Blocked unconfirmed stop: {}",
+                active.details.join(", ")
             ),
         );
         return ServiceActionResult {
             ok: false,
             code: "ACTIVE_TASKS_RUNNING".to_string(),
             message: format!(
-                "检测到 {} 个进行中的任务（{}）。已暂停停止本机服务以保护在途任务；请待完成或明确二次确认后再停止。",
-                active.active_count,
+                "{}。停止本机服务可能中断会话，请确认后继续。",
                 active.details.join("；")
             ),
             requires_confirmation: true,
@@ -733,13 +742,12 @@ pub async fn restart_service_safe(
     let _guard = SERVICE_ACTION.lock().await;
     let cfg = load_resolved_config(install_dir, fallback_instance);
     let active = detect_active_tasks(&cfg, None).await;
-    if active.active_count > 0 && !force_despite_active_tasks {
+    if active.needs_confirmation() && !force_despite_active_tasks {
         return ServiceActionResult {
             ok: false,
             code: "ACTIVE_TASKS_RUNNING".to_string(),
             message: format!(
-                "检测到 {} 个进行中的任务（{}）。重启可能短时中断连接，请确认后继续。",
-                active.active_count,
+                "{}。重启可能短时中断连接，请确认后继续。",
                 active.details.join("；")
             ),
             requires_confirmation: true,
@@ -1061,6 +1069,36 @@ mod tests {
             }
         });
         port
+    }
+
+    #[tokio::test]
+    async fn completion_wakes_the_monitor_and_idle_children_only_guard_shutdown() {
+        let dir = std::env::temp_dir().join(format!("happy-task-count-{}", std::process::id()));
+        let state = dir.join("state");
+        fs::create_dir_all(state.join("happy")).unwrap();
+        let mut cfg = load_resolved_config(&dir, None);
+        cfg.state_dir = state.to_string_lossy().into_owned();
+        let path = state.join("dot-status.json");
+        let pid = std::process::id();
+        let write_count = |count| fs::write(&path, serde_json::json!({
+            "pid": pid, "inFlightCount": count, "executions": {"dot": "kept-alive"}
+        }).to_string()).unwrap();
+        write_count(2);
+        assert_eq!(detect_active_tasks(&cfg, None).await.active_count, 2);
+        let port = spawn_http_once_server(vec![("200 OK", r#"{"children":[{"pid":1}]}"#.into())]).await;
+        fs::write(state.join("happy/daemon.state.json"),
+            serde_json::json!({"pid": pid, "httpPort": port}).to_string()).unwrap();
+        let status = serde_json::json!({"localHost":{"inFlightCount":0}});
+        let idle = detect_active_tasks(&cfg, Some(&status)).await;
+        assert_eq!((idle.active_count, idle.daemon_session_count), (0, 1));
+        assert!(idle.needs_confirmation());
+        let change = wait_for_task_change(&path, 2);
+        tokio::pin!(change);
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut change).await.is_err());
+        write_count(0);
+        tokio::time::timeout(Duration::from_secs(4), change).await.unwrap();
+        assert_eq!(local_task_count(&path), Some(0));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

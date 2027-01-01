@@ -825,6 +825,29 @@ it.each(['web', 'ios'])('replaces old hosted fragments with one static report af
     await act(async () => renderer.unmount());
 });
 
+it('checks the bound Dot only, skips offline history on direct links and fails closed for a real timeout', async () => {
+    const workspaceId = '11111111-1111-4111-8111-111111111111';
+    const metadata = { testloopDots: { schemaVersion: 1, kind: 'workspace', workspaceId } };
+    mocks.sessions.old = { id: 'old', active: false, metadata };
+    mocks.sessions.live = { id: 'live', active: true, metadata };
+    mocks.sessions.dot = { metadata: { testloopDots: { schemaVersion: 1, kind: 'dot', workspaceId, workspaceSessionId: 'live',
+        dotId: '22222222-2222-4222-8222-222222222222' } } };
+    const input = { composer: { current: null }, send: { current: null }, hasImages: false };
+    const props = { active: true, sessionId: 'done', input };
+    const check = (dotSessionId?: string) => React.createElement(DotExecutionSupplement, { ...props, dotSessionId });
+    mocks.rpc.mockImplementation(async (_id, _method, req) => ({ ...req, ok: true, work: null }));
+    let renderer: any;
+    await act(async () => { renderer = create(check()); });
+    expect(mocks.rpc.mock.calls.map(([id]) => id)).toEqual(['live']);
+    expect(renderer.toJSON()).toBeNull();
+    mocks.sessions.old = { id: 'old', active: true, metadata };
+    mocks.rpc.mockRejectedValueOnce(Error('dots_read_timeout'));
+    await act(async () => renderer.update(check('dot')));
+    expect(mocks.rpc.mock.calls.map(([id]) => id)).toEqual(['live', 'live']);
+    expect(JSON.stringify(renderer.toJSON())).toContain('原任务核对失败');
+    await act(async () => renderer.unmount());
+});
+
 it('binds execution composer to the original work and reconciles a lost acknowledgement without resending', async () => {
     const dotId = '22222222-2222-4222-8222-222222222222', workspaceId = '11111111-1111-4111-8111-111111111111';
     const dotSessionId = 'dot-session', workspaceSessionId = 'workspace-session', turnID = 'turnA', sendRequestID = 'original-send';

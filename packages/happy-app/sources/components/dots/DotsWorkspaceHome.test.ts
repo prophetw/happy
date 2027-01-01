@@ -1167,6 +1167,25 @@ it('displays progress and review counts without counting dismissed work', async 
     act(() => renderer.unmount());
 });
 
+it('skips offline history but reports failures from an online manager', async () => {
+    const { readDotsWorkspace } = await import('@/sync/dotsWorkspaceRead');
+    const read = vi.mocked(readDotsWorkspace);
+    read.mockClear();
+    const props = { session: { id: 'primary' } as any, workspaceId: 'current', active: true };
+    const extra = { sessionId: 'old', workspaceId: 'history', active: false };
+    let renderer: any;
+    await act(async () => { renderer = create(React.createElement(DotsWorkspacePanel, { ...props, additional: [extra] })); });
+    expect(read).not.toHaveBeenCalled();
+    expect(texts(renderer).join(' ')).not.toContain('部分助理的工作项暂时无法读取');
+    read.mockRejectedValueOnce(Error('dots_read_timeout'));
+    await act(async () => renderer.update(React.createElement(DotsWorkspacePanel, { ...props, additional: [{ ...extra, active: true }] })));
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(texts(renderer).join(' ')).toContain('部分助理的工作项暂时无法读取');
+    await act(async () => renderer.update(React.createElement(DotsWorkspacePanel, { ...props, additional: [] })));
+    expect(texts(renderer).join(' ')).not.toContain('部分助理的工作项暂时无法读取');
+    act(() => renderer.unmount());
+});
+
 it('keeps legacy Dot progress visible without routing management writes to another host', async () => {
     const { readDotsWorkspace } = await import('@/sync/dotsWorkspaceRead');
     const extra = { workspaceId: 'legacy', sessionId: 'old-manager' };

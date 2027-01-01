@@ -184,7 +184,7 @@ function DotRow({ dot, work, projects, machineLabel, onOpen, onEdit, onClone, di
 }
 
 export function DotsWorkspacePanel({ session, workspaceId, additional, active, topInset = 0 }: {
-    additional?: readonly OutputWorkspace[];
+    additional?: readonly (OutputWorkspace & { active?: boolean })[];
     session: Session; workspaceId: string; active: boolean; topInset?: number;
 }) {
     const { theme } = useUnistyles();
@@ -526,10 +526,15 @@ export function DotsWorkspacePanel({ session, workspaceId, additional, active, t
     const [other, setOther] = React.useState<{ source: OutputWorkspace; snapshot?: TestloopDotsSnapshot }[]>([]);
     const [refreshKey, reloadOthers] = React.useReducer(n => n + 1, 0);
     React.useEffect(() => {
-        if (!active || !additional?.length) return;
+        if (!active) return;
+        if (!additional?.length) { setOther([]); return; }
         let current = true;
         const encryption = sync.encryption;
-        void Promise.all(additional.map(async source => {
+        // Old independent hosts remain in account history after shutdown. A
+        // missing RPC handler there is expected. Recheck presence on refresh.
+        const sessions = storage.getState().sessions;
+        const online = additional.filter(source => (sessions[source.sessionId]?.active ?? source.active) !== false);
+        void Promise.all(online.map(async source => {
             try {
                 const snapshot = await readDotsWorkspace(source.sessionId, {
                     schemaVersion: 1, action: 'list', workspaceId: source.workspaceId, requestId: randomUUID(),
@@ -631,6 +636,7 @@ export function DotsWorkspacePanel({ session, workspaceId, additional, active, t
                             onEdit={source ? undefined : () => openEdit(dot)} />))}
                 </View>
                 <View style={[s.attention, { width: compact ? '100%' : 280 }]}><Text style={s.heading}>需要你处理</Text>
+                    {additional && additional.length > other.length && <Text style={s.muted}>仅汇总在线工作台的工作项。</Text>}
                     {unavailable && <Text accessibilityRole="alert" style={s.muted}>部分助理的工作项暂时无法读取，请进入对应对话核对或刷新重试。</Text>}
                     {!snapshot?.workbench ? <Text style={s.muted}>{snapshot ? '当前宿主尚未提供任务概览，请升级宿主后刷新。'
                         : workspaceError ? '工作进展暂不可用' : '正在读取工作进展…'}</Text>

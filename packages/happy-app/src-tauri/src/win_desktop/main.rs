@@ -363,19 +363,29 @@ async fn monitor_status(app: AppHandle) {
     let st = app.state::<DesktopState>();
     let mut attempts = 0;
     while !st.is_quitting() {
-        let seconds = {
+        let (seconds, watch) = {
             let status = st.status.lock().await;
             let Some(s) = status.as_ref() else { return };
             let recovering = s.restarting || (s.worker_running &&
                 (!s.relay_connected || s.hosted_dot_error == "local_connecting" ||
                  (s.dot_enabled && s.hosted_dot_workspace_id.is_empty())));
-            s.connection.poll_seconds(recovering, attempts)
+            let watch = (s.connection == Connection::Online && s.dot_enabled).then(|| {
+                (PathBuf::from(&s.config.state_dir).join("dot-status.json"), s.active_tasks.active_count)
+            });
+            (s.connection.poll_seconds(recovering, attempts), watch)
         };
         // Recalculate immediately when a command changes the snapshot, without
         // another HTTP request. Sleep after the last probe, avoiding catch-up bursts.
-        if tokio::time::timeout(Duration::from_secs(seconds), st.schedule_changed.notified()).await.is_ok() {
-            attempts = 0;
-            continue;
+        tokio::select! {
+            _ = st.schedule_changed.notified() => { attempts = 0; continue; }
+            _ = tokio::time::sleep(Duration::from_secs(seconds)) => {}
+            _ = async {
+                if let Some((path, count)) = watch {
+                    service::wait_for_task_change(&path, count).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
         }
         let snap = refresh_status(&app, &st, false).await;
         if snap.connection == Connection::Connecting { attempts += 1; }
@@ -649,8 +659,8 @@ async fn install_update(
         .filter(|u| u.status == "update_available" && u.latest_build == Some(build))
         .ok_or("版本信息已变更，请重新检查更新。")?;
     let snap = refresh_status(&app, &state, false).await;
-    if snap.restarting || snap.active_tasks.active_count > 0 {
-        return Err("请等待本机服务就绪且任务结束后再更新。".into());
+    if snap.restarting || snap.active_tasks.needs_confirmation() {
+        return Err("请等待服务就绪、任务结束且执行会话休眠后再更新。".into());
     }
     let result = updater::install(&cfg, update, state.allow_insecure_test_manifest, |message| {
         let _ = app.emit_to(CONTROL_WINDOW_LABEL, "desktop:update-progress", message);

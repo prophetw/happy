@@ -386,19 +386,37 @@ export function DotExecutionSupplement({ dotSessionId, taskId, sendRequestID, tu
         let valid = true;
         let timer: ReturnType<typeof setTimeout>;
         let attempts = 0;
-        const workspaces = () => Object.values(storage.getState().sessions).flatMap(session => {
-            const meta = readTestloopDotsMetadata(session.metadata);
-            if (meta?.kind === 'workspace') return [{ id:session.id, workspaceId:meta.workspaceId }];
-            if (dotSessionId && meta?.kind === 'dot' && session === storage.getState().sessions[dotSessionId])
-                return [{ id: meta.workspaceSessionId, workspaceId:meta.workspaceId }];
-            return [];
-        });
+        // A work card names its authoritative Dot. For unscoped session links
+        // only live managers can answer the encrypted workspace RPC.
+        const workspaces = () => {
+            const sessions = storage.getState().sessions;
+            if (dotSessionId) {
+                const binding = readTestloopDotsMetadata(sessions[dotSessionId]?.metadata);
+                if (binding?.kind !== 'dot') return [];
+                const manager = readTestloopDotsMetadata(sessions[binding.workspaceSessionId]?.metadata);
+                if (manager && (manager.kind !== 'workspace' || manager.workspaceId !== binding.workspaceId))
+                    throw new Error('dots_execution_binding_changed');
+                return [{ id: binding.workspaceSessionId, workspaceId: binding.workspaceId }];
+            }
+            return Object.values(sessions).flatMap(session => {
+                const meta = readTestloopDotsMetadata(session.metadata);
+                if (meta?.kind !== 'workspace' || session.active === false
+                    || ['archived', 'archiving', 'archiveRequested'].includes(session.metadata?.lifecycleState ?? '')) return [];
+                return [{ id: session.id, workspaceId: meta.workspaceId }];
+            });
+        };
         const load = async () => {
             try {
-                if (!workspaces().length) await sync.refreshDotsSessions();
+                let targets = workspaces();
+                if (!targets.length) {
+                    await sync.refreshDotsSessions();
+                    targets = workspaces();
+                }
                 if (!valid || !current()) return;
-                const targets = new Map(workspaces().map(ws => [ws.id,ws]));
-                const { local, work: selected } = await resolveExecutionWork([...targets.values()].map(ws =>
+                if (!targets.length && (dotSessionId || taskId || sendRequestID || Object.values(storage.getState().sessions)
+                    .some(s => readTestloopDotsMetadata(s.metadata)?.kind === 'workspace')))
+                    throw new Error('dots_execution_unconfirmed');
+                const { local, work: selected } = await resolveExecutionWork(targets.map(ws =>
                     readDotExecutionWork(ws.id, ws.workspaceId, sessionId, randomUUID(), taskId, sendRequestID)), dotSessionId);
                 if (!valid || !current()) return;
                 if (local) {

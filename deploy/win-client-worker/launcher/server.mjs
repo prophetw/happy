@@ -1755,24 +1755,40 @@ function renderSetupHtml(cfg, localOrigin) {
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Happy Windows 客户端与 Worker 控制台</title>
 <style>
-  body { font-family: "Segoe UI", system-ui, sans-serif; margin: 0; background: #0f172a; color: #e2e8f0; }
-  .wrap { max-width: 920px; margin: 24px auto; padding: 0 20px 44px; }
-  h1 { font-size: 22px; margin: 0 0 6px; }
-  .sub { color: #94a3b8; font-size: 13px; margin-bottom: 18px; }
-  .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 18px; margin-bottom: 16px; }
-  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
-  .check { display: flex; justify-content: space-between; align-items: center; padding: 10px 12px; border-radius: 8px; background: #0f172a; border: 1px solid #334155; margin-bottom: 8px; gap: 12px; }
-  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; margin-left: 6px; }
-  .ok { background: #166534; color: #dcfce7; }
-  .warn { background: #854d0e; color: #fef9c3; }
-  .err { background: #991b1b; color: #fee2e2; }
-  label { display: block; font-size: 13px; color: #cbd5e1; margin: 10px 0 4px; }
-  input, select { width: 100%; box-sizing: border-box; padding: 8px 10px; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; font-size: 14px; }
-  button, a.btn { display: inline-block; padding: 8px 13px; border-radius: 6px; border: 0; background: #2563eb; color: #fff; text-decoration: none; font-size: 13px; cursor: pointer; }
-  a.btn.secondary, button.secondary { background: #334155; }
-  button.danger { background: #b91c1c; }
-  pre { background: #020617; color: #cbd5e1; padding: 12px; border-radius: 6px; overflow: auto; font-size: 12px; max-height: 240px; }
-  .msg { font-size: 13px; color: #93c5fd; margin-top: 8px; }
+  :root { color-scheme: light dark; --bg:#f3f4f6; --card:#fff; --ink:#191b20; --sub:#60656e; --line:#dde0e5; --soft:#eff1f5; --accent:#1768cd; --good:#187a42; --error:#be3232; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#111214; --card:#1e2024; --ink:#f5f5f6; --sub:#afb4bf; --line:#41444e; --soft:#2b2e34; --accent:#75aeff; --good:#6bd695; --error:#ff8b84; } }
+  body { font: 15px/1.5 "Segoe UI",system-ui,sans-serif; margin:0; background:var(--bg); color:var(--ink); overflow-wrap:anywhere; }
+  .wrap { max-width:760px; margin:24px auto; padding:0 16px 44px; }
+  h1 { font-size:22px; margin:0 0 6px; }
+  .sub { color:var(--sub); font-size:13px; margin-bottom:18px; }
+  .card { background:var(--card); border-radius:16px; padding:18px; margin-bottom:16px; }
+  .row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+  .row > * { min-width:0 !important; max-width:100%; }
+  .check,.provider-head { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; padding:12px 0; border-bottom:1px solid var(--line); }
+  .badge { display:inline-block; padding:3px 9px; border-radius:999px; font-size:12px; font-weight:600; margin-left:6px; }
+  .ok { background:#198c4f1a; color:var(--good); }
+  .warn { background:var(--soft); color:var(--sub); }
+  .err { background:#e546461a; color:var(--error); }
+  label,summary { display:block; font-size:14px; font-weight:500; margin:12px 0 5px; }
+  input,select { width:100%; min-width:0; text-overflow:ellipsis; box-sizing:border-box; padding:10px 12px; border-radius:10px; border:1px solid var(--line); background:var(--card); color:var(--ink); font-size:15px; min-height:44px; }
+  button,a.btn { display:inline-flex; align-items:center; justify-content:center; padding:9px 16px; min-height:42px; box-sizing:border-box; border-radius:10px; border:0; background:var(--ink); color:var(--card); text-decoration:none; font:inherit; font-size:14px; font-weight:500; cursor:pointer; }
+  a.btn.secondary,button.secondary { color:var(--ink); background:var(--soft); }
+  button.danger { color:var(--error); background:var(--soft); }
+  button:disabled,fieldset:disabled { opacity:.6; cursor:wait; }
+  :focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  pre { background:var(--soft); padding:12px; border-radius:8px; overflow:auto; font-size:12px; max-height:240px; }
+  .msg,small { display:block; font-size:13px; color:var(--sub); margin-top:6px; }
+  #providerForm { border:0; margin:0; padding:0; min-width:0; }
+  .provider-head { padding:0 0 14px; }
+  .provider-head a { color:var(--accent); font-size:14px; text-decoration:none; }
+  .provider-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr)); gap:0 14px; }
+  .provider-grid > * { min-width:0; }
+  summary { display:list-item; cursor:pointer; padding:9px 0; }
+  .provider-actions { padding-top:14px; border-top:1px solid var(--line); }
+  #modelMsg:empty { display:none; }
+  #modelMsg[data-tone="error"],#providerSummary[data-tone="error"] { color:var(--error); }
+  #modelMsg[data-tone="ok"] { color:var(--good); }
+  @media (max-width:540px) { .wrap { padding:0 12px 24px; } .card { padding:16px; } .row > div { flex-basis:100% !important; } }
 </style>
 </head>
 <body>
@@ -1851,64 +1867,70 @@ function renderSetupHtml(cfg, localOrigin) {
     </div>
   </div>
 
-  <div class="card">
-    <div class="row" style="justify-content:space-between;">
-      <strong>大模型供应商与凭证（复用 Happy Web「设置 → 大模型供应商」；Key 仅存 ${esc(storageDisplay)}，绝不打包）</strong>
-      <a class="btn secondary" href="/settings/providers">在 Happy Web 管理完整供应商设置</a>
+  <section class="card" id="providers" aria-label="大模型供应商与凭证">
+    <div class="provider-head">
+      <strong>大模型供应商与凭证</strong>
+      <a href="/settings/providers">在 Happy 中管理全部配置 ›</a>
     </div>
-    <div id="providerSummary" class="msg" style="margin-bottom:8px;">正在加载供应商配置...</div>
-    <div class="row">
-      <div style="flex:2;min-width:220px;">
-        <label>供应商预设（DeepSeek 选预设后仅需填 API Key）</label>
-        <select id="providerPreset" onchange="applyProviderPreset()">
-          <option value="deepseek-codex">DeepSeek (Codex / OpenAI Responses · Windows 内置开箱即用)</option>
-          <option value="deepseek-claude">DeepSeek (Claude Code / Anthropic Messages · 需已装 claude)</option>
-          <option value="openai">OpenAI (Codex / OpenAI Responses)</option>
-          <option value="anthropic">Anthropic (Claude Code / Messages)</option>
-          <option value="custom">自定义供应商 / 兼容网关</option>
-        </select>
+    <div id="providerSummary" role="status" class="msg">正在读取配置…</div>
+    <fieldset id="providerForm" oninput="document.getElementById('modelMsg').textContent=''">
+      <div class="provider-grid">
+        <div>
+          <label for="providerPreset">供应商</label>
+          <select id="providerPreset" onchange="applyProviderPreset()">
+            <option value="deepseek-codex">DeepSeek · Codex</option>
+            <option value="deepseek-claude">DeepSeek · Claude Code</option>
+            <option value="openai">OpenAI · Codex</option>
+            <option value="anthropic">Anthropic · Claude Code</option>
+            <option value="custom">自定义网关 / LiteLLM</option>
+          </select>
+        </div>
+        <div>
+          <label for="providerBindHarness">保存后使用</label>
+          <select id="providerBindHarness">
+            <option value="codex">Codex CLI</option>
+            <option value="claude">Claude Code</option>
+            <option value="none">仅保存，暂不绑定</option>
+          </select>
+        </div>
       </div>
-      <div style="flex:1;min-width:180px;">
-        <label>协议类型（按执行器真实能力匹配）</label>
-        <select id="providerProtocol" onchange="updateProviderCompatNote()">
-          <option value="openai-responses">OpenAI Responses (/v1/responses · 驱动 Codex)</option>
-          <option value="anthropic-messages">Anthropic Messages (/v1/messages · 驱动 Claude Code)</option>
-          <option value="openai-chat">OpenAI Chat Completions (/v1/chat/completions · 仅测试/需转换网关)</option>
-        </select>
+      <label for="modelId">模型 ID</label>
+      <input id="modelId" placeholder="deepseek-flash" spellcheck="false" />
+      <small>多个模型用逗号分隔，第一个为默认模型。</small>
+      <label for="modelApiBase">服务地址</label>
+      <input id="modelApiBase" placeholder="https://api.example.com/v1" spellcheck="false" />
+      <label for="apiKey">API Key</label>
+      <input id="apiKey" type="password" autocomplete="new-password" placeholder="输入 API Key" />
+      <small>密钥仅保存在${esc(storageDisplay)}。新配置用于后续任务。</small>
+      <details id="providerAdvanced">
+        <summary>高级设置</summary>
+        <div class="provider-grid">
+          <div>
+            <label for="providerProtocol">协议</label>
+            <select id="providerProtocol" onchange="updateProviderCompatNote()">
+              <option value="openai-responses">OpenAI Responses</option>
+              <option value="anthropic-messages">Anthropic Messages</option>
+              <option value="openai-chat">OpenAI Chat Completions</option>
+            </select>
+          </div>
+          <div id="providerAuth">
+            <label for="providerHeaderStyle">认证头</label>
+            <select id="providerHeaderStyle">
+              <option value="bearer">Authorization: Bearer</option>
+              <option value="x-api-key">x-api-key</option>
+            </select>
+          </div>
+        </div>
+        <div id="providerCompatNote" class="msg"></div>
+        <small>ChatGPT 和 Claude 订阅可通过 codex login 和 claude auth login 使用。API 用量另行计费，DeepSeek 使用 API 余额。</small>
+      </details>
+      <div class="row provider-actions">
+        <button class="secondary" onclick="testProviderSetup()">测试连接</button>
+        <button onclick="saveProviderSetup()">保存配置</button>
       </div>
-    </div>
-    <div id="providerCompatNote" class="msg"></div>
-    <div class="row">
-      <div style="flex:2;min-width:220px;"><label>Base URL</label><input id="modelApiBase" value="https://api.deepseek.com" placeholder="https://api.deepseek.com" /></div>
-      <div style="flex:1;min-width:180px;"><label>默认模型 ID（多个可用逗号分隔）</label><input id="modelId" value="deepseek-flash,deepseek-v4-pro" placeholder="deepseek-flash" /></div>
-      <div style="flex:2;min-width:220px;"><label>API Key（编辑同域名配置留空则保留已保存密钥）</label><input id="apiKey" type="password" placeholder="sk-..." /></div>
-    </div>
-    <div class="row" style="margin-top:8px;">
-      <div style="flex:1;min-width:220px;">
-        <label>保存后绑定到执行器</label>
-        <select id="providerBindHarness">
-          <option value="codex">绑定到 Codex（需 OpenAI Responses 协议）</option>
-          <option value="claude">绑定到 Claude Code（需 Anthropic Messages 协议）</option>
-          <option value="none">仅保存配置，暂不切换执行器绑定</option>
-        </select>
-      </div>
-      <div style="flex:1;min-width:220px;">
-        <label>Anthropic 鉴权头（仅 Anthropic Messages 生效）</label>
-        <select id="providerHeaderStyle">
-          <option value="bearer">Authorization: Bearer（DeepSeek / 网关推荐）</option>
-          <option value="x-api-key">x-api-key（Anthropic 官方 API）</option>
-        </select>
-      </div>
-    </div>
-    <div style="margin-top:12px;" class="row">
-      <button class="secondary" onclick="testProviderSetup()">测试连接</button>
-      <button onclick="saveProviderSetup()">保存到私有凭证</button>
-      <span id="modelMsg" class="msg" style="margin:0;"></span>
-    </div>
-    <div class="msg" style="color:#94a3b8;font-size:12px;">
-      订阅说明：ChatGPT Plus/Pro（当前环境运行 <code>codex login</code>）与 Claude Pro/Max（运行 <code>claude auth login</code>）均不包含 API 用量，且不能配合自定义 Base URL 使用；DeepSeek 无消费付费订阅，仅通过 <code>platform.deepseek.com</code> 预付余额 API Key 使用。不会跨 Windows/WSL 搬运或读取明文密钥。
-    </div>
-  </div>
+    </fieldset>
+    <div id="modelMsg" role="status" class="msg"></div>
+  </section>
 
   <div class="card">
     <strong>详细信息与静态登记回退片段（仅当远端 Control 未启用动态登记时手动使用）</strong>
@@ -2289,36 +2311,41 @@ const SETUP_PRESETS = {
   'custom': { name: '自定义供应商', protocol: 'openai-responses', baseUrl: '', models: '', headerStyle: 'bearer', bind: 'codex', disableServerWebSearch: false },
 };
 let loadedProvidersPayload = null;
+function setupProfile(preset) {
+  const id = preset === 'custom' ? 'custom-setup' : preset;
+  return loadedProvidersPayload?.state?.profiles.find(p => p.id === id);
+}
 function applyProviderPreset() {
   const id = document.getElementById('providerPreset').value;
-  const p = SETUP_PRESETS[id] || SETUP_PRESETS.custom;
+  const saved = setupProfile(id);
+  const p = saved || SETUP_PRESETS[id];
+  document.getElementById('apiKey').value = '';
+  document.getElementById('apiKey').placeholder = saved?.hasApiKey ? '同一地址留空保留已存密钥' : '输入 API Key';
   document.getElementById('providerProtocol').value = p.protocol;
   document.getElementById('modelApiBase').value = p.baseUrl;
-  document.getElementById('modelId').value = p.models;
-  document.getElementById('providerHeaderStyle').value = p.headerStyle;
-  document.getElementById('providerBindHarness').value = p.bind;
+  document.getElementById('modelId').value = saved ? [saved.defaultModel, ...saved.models.filter(m => m !== saved.defaultModel)].join(', ') : p.models;
+  document.getElementById('providerHeaderStyle').value = p.headerStyle || 'bearer';
+  const bindings = loadedProvidersPayload?.state?.bindings;
+  document.getElementById('providerBindHarness').value = saved
+    ? (bindings.codex === saved.id ? 'codex' : bindings.claude === saved.id ? 'claude' : 'none') : p.bind;
+  document.getElementById('providerAdvanced').open = id === 'custom';
   updateProviderCompatNote();
 }
 function updateProviderCompatNote() {
   const proto = document.getElementById('providerProtocol').value;
-  const note = document.getElementById('providerCompatNote');
-  const ex = loadedProvidersPayload?.executors || {};
-  if (proto === 'openai-responses') {
-    note.textContent = ex.codex?.installed
-      ? '协议匹配：可直连本机 Codex CLI（' + (ex.codex.version || '已内置') + '）；Claude Code 无法直连此协议。'
-      : '协议匹配：仅可直连 Codex CLI（当前未探测到 codex）。';
-  } else if (proto === 'anthropic-messages') {
-    note.textContent = ex.claude?.installed
-      ? '协议匹配：可直连本机 Claude Code；Codex CLI 无法直连此协议。'
-      : '协议匹配：仅可直连 Claude Code，但当前环境未检测到 claude。可先安装 Claude Code，或改用 DeepSeek (Codex / OpenAI Responses) 立即使用内置 Codex。';
-  } else {
-    note.textContent = '警告：OpenAI Chat Completions (/v1/chat/completions) 无法直连 Codex 或 Claude Code（不做静默降级）；仅用于连通测试或前置外部转换网关。';
-    document.getElementById('providerBindHarness').value = 'none';
-  }
+  const harness = document.getElementById('providerBindHarness');
+  const compatible = proto === 'openai-responses' ? 'codex' : proto === 'anthropic-messages' ? 'claude' : 'none';
+  document.getElementById('providerAuth').hidden = compatible !== 'claude';
+  for (const opt of harness.options) opt.disabled = opt.value !== 'none' && opt.value !== compatible;
+  if (harness.value !== 'none') harness.value = compatible;
+  const installed = loadedProvidersPayload?.executors?.[compatible]?.installed;
+  document.getElementById('providerCompatNote').textContent = compatible === 'none'
+    ? '此协议仅支持测试连接。如需绑定，请使用兼容网关。'
+    : (compatible === 'codex' ? '适用于 Codex CLI' : '适用于 Claude Code') + (installed === false ? ' · 本机未检测到此执行器' : '');
 }
 function collectProviderDraft() {
   const preset = document.getElementById('providerPreset').value;
-  const p = SETUP_PRESETS[preset] || SETUP_PRESETS.custom;
+  const p = setupProfile(preset) || SETUP_PRESETS[preset];
   const rawModels = document.getElementById('modelId').value.split(',').map(s => s.trim()).filter(Boolean);
   return {
     id: preset === 'custom' ? 'custom-setup' : preset,
@@ -2339,63 +2366,68 @@ async function loadProvidersSummary() {
   try {
     const res = await fetch('/api/local/providers');
     const data = await res.json();
-    if (!res.ok || !data.ok) { el.textContent = '供应商状态读取失败：' + (data.error || res.status); return; }
+    if (!res.ok || !data.ok) { el.dataset.tone = 'error'; el.textContent = '供应商状态读取失败：' + (data.error || res.status); return; }
+    const firstLoad = !loadedProvidersPayload;
     loadedProvidersPayload = data;
-    const profiles = data.state?.profiles || [];
-    const bindings = data.state?.bindings || {};
-    const codexBind = profiles.find(p => p.id === bindings.codex);
-    const claudeBind = profiles.find(p => p.id === bindings.claude);
-    el.textContent = '已保存 ' + profiles.length + ' 个供应商配置 · Codex: '
-      + (codexBind ? (codexBind.name + ' (' + codexBind.defaultModel + ', ' + (codexBind.apiKeyHint || '已配置') + ')') : '本机官方登录/未绑定 Key')
-      + ' · Claude: '
-      + (claudeBind ? (claudeBind.name + ' (' + claudeBind.defaultModel + ', ' + (claudeBind.apiKeyHint || '已配置') + ')') : '本机官方登录/未绑定 Key');
-    updateProviderCompatNote();
-  } catch (e) {
-    el.textContent = '供应商状态读取失败：' + e.message;
+    const { profiles, bindings } = data.state;
+    const current = profiles.find(p => p.id === bindings.codex) || profiles.find(p => p.id === bindings.claude);
+    el.textContent = profiles.length ? '已保存 ' + profiles.length + ' 个配置' + ['codex','claude'].map(key => {
+      const bound = profiles.find(p => p.id === bindings[key]);
+      return bound ? ' · ' + (key === 'codex' ? 'Codex' : 'Claude') + ' 使用 ' + bound.defaultModel : '';
+    }).join('') : '尚未保存供应商。选择预设后填入 API Key 即可测试连接。';
+    el.dataset.tone = '';
+    if (firstLoad) {
+      if (current && setupProfile(current.preset) === current) document.getElementById('providerPreset').value = current.preset;
+      applyProviderPreset();
+    }
+  } catch {
+    el.dataset.tone = 'error';
+    el.textContent = '供应商状态读取失败，请检查本机服务后重新加载。';
   }
 }
-async function testProviderSetup() {
+async function runProviderAction(save) {
+  const form = document.getElementById('providerForm');
+  if (form.disabled) return;
   const msg = document.getElementById('modelMsg');
   const draft = collectProviderDraft();
-  msg.textContent = '正在从当前 Worker 执行环境按协议发起连接测试...';
-  const res = await fetch('/api/local/providers/test', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      profileId: draft.id,
-      preset: draft.preset,
-      protocol: draft.protocol,
-      baseUrl: draft.baseUrl,
-      defaultModel: draft.defaultModel,
-      headerStyle: draft.headerStyle,
-      apiKey: draft.apiKey || undefined,
-      checkCodexCompat: draft.protocol === 'openai-responses' && draft.bindToHarness === 'codex',
-    }),
-  });
-  const data = await res.json();
-  msg.textContent = (data.ok ? '✅ ' : '❌ ') + (data.message || data.error || ('HTTP ' + res.status));
-}
-async function saveProviderSetup() {
-  const msg = document.getElementById('modelMsg');
-  const draft = collectProviderDraft();
-  msg.textContent = '正在写入本机私有凭证目录...';
-  const res = await fetch('/api/local/providers', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(draft),
-  });
-  const data = await res.json();
-  if (res.ok && data.ok) {
-    document.getElementById('apiKey').value = '';
-    msg.textContent = '✅ ' + (data.effectStatus?.message || '已保存至本机私有凭证目录。');
-    loadProvidersSummary();
-    refreshStatus(true);
-  } else {
-    msg.textContent = '❌ 保存失败: ' + (data.error || res.status);
+  form.disabled = true;
+  msg.dataset.tone = '';
+  msg.textContent = save ? '保存中…' : '正在测试连接…';
+  try {
+    const res = await fetch(save ? '/api/local/providers' : '/api/local/providers/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Happy-Local': '1' },
+      body: JSON.stringify(save ? draft : {
+        profileId: draft.id, preset: draft.preset, protocol: draft.protocol, baseUrl: draft.baseUrl,
+        defaultModel: draft.defaultModel, headerStyle: draft.headerStyle, apiKey: draft.apiKey || undefined,
+        checkCodexCompat: draft.protocol === 'openai-responses' && draft.bindToHarness === 'codex',
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      msg.dataset.tone = 'error';
+      msg.textContent = (save ? '保存失败 · ' : '连接测试失败 · ') + (data.message || data.error || ('HTTP ' + res.status));
+      return;
+    }
+    msg.dataset.tone = 'ok';
+    msg.textContent = save ? '配置已保存，新任务将使用更新后的设置。' : '连接测试通过 · ' + (data.message || draft.defaultModel);
+    if (save) {
+      document.getElementById('apiKey').value = '';
+      await loadProvidersSummary();
+      refreshStatus(true);
+    }
+  } catch {
+    msg.dataset.tone = 'error';
+    msg.textContent = '无法确认' + (save ? '保存' : '测试') + '结果，请检查本机服务后重试。';
+  } finally {
+    form.disabled = false;
   }
 }
+function testProviderSetup() { return runProviderAction(false); }
+function saveProviderSetup() { return runProviderAction(true); }
 applyProviderPreset();
-loadProvidersSummary();
+document.getElementById('providerForm').disabled = true;
+loadProvidersSummary().finally(() => { document.getElementById('providerForm').disabled = false; });
 refreshStatus(true);
 </script>
 </body>
@@ -2707,7 +2739,8 @@ function localHostStatus(cfg, worker, dotSession) {
       sessionId: state.sessionId,
       error: state.error,
       count: state.count,
-      inFlightCount: state.executions && typeof state.executions === 'object' ? Object.keys(state.executions).length : 0,
+      inFlightCount: Number.isSafeInteger(state.inFlightCount) && state.inFlightCount >= 0
+        ? state.inFlightCount : Object.keys(state.executions || {}).length,
       ...(state.dispatchHint ? { dispatchHint: state.dispatchHint } : {}),
       ...(state.lastPlanError ? { lastPlanError: state.lastPlanError } : {}),
     };

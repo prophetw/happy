@@ -7,7 +7,9 @@ import { Text } from '@/components/StyledText';
 import { Typography } from '@/constants/Typography';
 import { ItemList } from '@/components/ItemList';
 import { ItemGroup } from '@/components/ItemGroup';
-import { layout } from '@/components/layout';
+import { Item } from '@/components/Item';
+import { DotChoicePicker } from '@/components/dots/DotDispatchDefaultsFields';
+import { Ionicons } from '@expo/vector-icons';
 import { Modal } from '@/modal';
 import { collectMachineChoices } from '@/sync/machineChoices';
 import { useAllMachines } from '@/sync/storage';
@@ -117,7 +119,7 @@ function createDraftFromProfile(profile: ModelProviderProfile, bindings: { codex
         protocol: profile.protocol,
         baseUrl: profile.baseUrl,
         headerStyle: profile.headerStyle ?? 'bearer',
-        modelsText: profile.models.join(', '),
+        modelsText: [profile.defaultModel, ...profile.models.filter(model => model !== profile.defaultModel)].join(', '),
         disableServerWebSearch: Boolean(profile.disableServerWebSearch),
         apiKey: '',
         bindToHarness: boundHarness,
@@ -128,175 +130,27 @@ function createDraftFromProfile(profile: ModelProviderProfile, bindings: { codex
 }
 
 const styles = StyleSheet.create((theme) => ({
-    card: {
-        backgroundColor: Platform.select({ web: theme.colors.surface, default: theme.colors.surfaceHigh }),
-        paddingHorizontal: 16,
-        paddingVertical: 16,
-        width: '100%',
-        maxWidth: layout.maxWidth,
-        alignSelf: 'center',
-        gap: 12,
-    },
-    sectionTitle: {
-        ...Typography.default('semiBold'),
-        fontSize: 16,
-        color: theme.colors.text,
-    },
-    subTitle: {
-        ...Typography.default('semiBold'),
-        fontSize: 14,
-        color: theme.colors.text,
-    },
-    bodyText: {
-        ...Typography.default(),
-        fontSize: 13,
-        lineHeight: 19,
-        color: theme.colors.textSecondary,
-    },
-    monoText: {
-        ...Typography.mono(),
-        fontSize: 12,
-        lineHeight: 18,
-        color: theme.colors.text,
-    },
-    row: {
-        flexDirection: 'row',
-        flexWrap: 'wrap',
-        gap: 8,
-        alignItems: 'center',
-    },
-    rowBetween: {
-        flexDirection: 'row',
-        flexWrap: 'wrap',
-        justifyContent: 'space-between',
-        alignItems: 'center',
-        gap: 8,
-    },
-    box: {
-        borderWidth: StyleSheet.hairlineWidth,
-        borderColor: theme.colors.divider,
-        borderRadius: 10,
-        padding: 12,
-        gap: 8,
-        backgroundColor: Platform.select({ web: theme.colors.groupped.background, default: theme.colors.surface }),
-    },
-    noticeBox: {
-        borderWidth: 1,
-        borderColor: theme.colors.divider,
-        borderRadius: 10,
-        padding: 12,
-        gap: 6,
-        backgroundColor: theme.colors.surfaceHighest,
-    },
-    warningBox: {
-        borderWidth: 1,
-        borderColor: '#D97706',
-        borderRadius: 10,
-        padding: 12,
-        gap: 6,
-        backgroundColor: 'rgba(217, 119, 6, 0.10)',
-    },
-    errorBox: {
-        borderWidth: 1,
-        borderColor: '#DC2626',
-        borderRadius: 10,
-        padding: 12,
-        gap: 6,
-        backgroundColor: 'rgba(220, 38, 38, 0.10)',
-    },
-    okBox: {
-        borderWidth: 1,
-        borderColor: '#16A34A',
-        borderRadius: 10,
-        padding: 12,
-        gap: 6,
-        backgroundColor: 'rgba(22, 163, 74, 0.10)',
-    },
-    chip: {
-        paddingHorizontal: 10,
-        paddingVertical: 7,
-        borderRadius: 8,
-        borderWidth: 1,
-        borderColor: theme.colors.divider,
-        backgroundColor: theme.colors.surface,
-    },
-    chipActive: {
-        borderColor: theme.colors.button.primary.background,
-        backgroundColor: theme.colors.button.primary.background,
-    },
-    chipText: {
-        ...Typography.default('semiBold'),
-        fontSize: 12,
-        color: theme.colors.text,
-    },
-    chipTextActive: {
-        color: theme.colors.button.primary.tint,
-    },
-    badge: {
-        paddingHorizontal: 8,
-        paddingVertical: 3,
-        borderRadius: 999,
-        backgroundColor: theme.colors.surfaceHighest,
-    },
-    badgeText: {
-        ...Typography.default('semiBold'),
-        fontSize: 11,
-        color: theme.colors.text,
-    },
-    label: {
-        ...Typography.default('semiBold'),
-        fontSize: 13,
-        color: theme.colors.text,
-    },
+    card: { padding: 16, gap: 14 },
+    row: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 10 },
+    line: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10 },
+    field: { gap: 6, minWidth: 0 },
+    column: { flexGrow: 1, flexBasis: 245, minWidth: 0, gap: 6 },
+    label: { ...Typography.default('semiBold'), color: theme.colors.text, fontSize: 14, lineHeight: 20 },
+    hint: { ...Typography.default(), fontSize: 13, lineHeight: 19, color: theme.colors.textSecondary },
     input: {
-        borderWidth: 1,
-        borderColor: theme.colors.divider,
-        borderRadius: 8,
-        paddingHorizontal: 12,
-        paddingVertical: 10,
-        fontSize: 14,
-        color: theme.colors.text,
-        backgroundColor: theme.colors.input.background,
+        justifyContent: 'center', minWidth: 0, minHeight: 44, borderWidth: 1, borderColor: theme.colors.divider,
+        borderRadius: 10, paddingHorizontal: 12, paddingVertical: 10, fontSize: 15,
+        color: theme.colors.text, backgroundColor: theme.colors.input.background,
     },
-    primaryBtn: {
-        paddingHorizontal: 14,
-        paddingVertical: 10,
-        borderRadius: 8,
-        backgroundColor: theme.colors.button.primary.background,
+    button: {
+        minHeight: 42, justifyContent: 'center', alignItems: 'center', paddingHorizontal: 16, paddingVertical: 8,
+        borderRadius: 10, backgroundColor: theme.colors.surfaceHighest,
     },
-    primaryBtnText: {
-        ...Typography.default('semiBold'),
-        fontSize: 13,
-        color: theme.colors.button.primary.tint,
-    },
-    secondaryBtn: {
-        paddingHorizontal: 14,
-        paddingVertical: 10,
-        borderRadius: 8,
-        borderWidth: 1,
-        borderColor: theme.colors.divider,
-        backgroundColor: theme.colors.surface,
-    },
-    secondaryBtnText: {
-        ...Typography.default('semiBold'),
-        fontSize: 13,
-        color: theme.colors.text,
-    },
-    dangerBtn: {
-        paddingHorizontal: 12,
-        paddingVertical: 8,
-        borderRadius: 8,
-        borderWidth: 1,
-        borderColor: '#DC2626',
-    },
-    dangerBtnText: {
-        ...Typography.default('semiBold'),
-        fontSize: 12,
-        color: '#DC2626',
-    },
-    dimmed: {
-        opacity: 0.5,
-    },
+    primary: { backgroundColor: theme.colors.button.primary.background },
+    primaryText: { color: theme.colors.button.primary.tint },
+    danger: { color: theme.colors.textDestructive },
+    divider: { height: StyleSheet.hairlineWidth, backgroundColor: theme.colors.divider },
+    disclosure: { flexDirection: 'row', alignItems: 'center', gap: 8, minHeight: 40 },
     statusBadge: {
         flexDirection: 'row',
         alignItems: 'center',
@@ -316,14 +170,6 @@ const styles = StyleSheet.create((theme) => ({
         ...Typography.default('semiBold'),
         fontSize: 11,
         lineHeight: 14,
-    },
-    titleWrap: {
-        flexShrink: 1,
-        flexDirection: 'row',
-        flexWrap: 'wrap',
-        alignItems: 'center',
-        gap: 6,
-        minWidth: 0,
     },
 }));
 
@@ -370,7 +216,7 @@ function describeExecutorStatus(
     if (exec.executable === false) return { tone: 'warning', label: '已认证 · 暂不可执行' };
     if (boundProfileId) return { tone: 'success', label: '已绑定 · 可执行' };
     if (exec.authSource === 'env') return { tone: 'success', label: '已认证 · 环境变量' };
-    if (exec.authSource && exec.authSource !== 'missing') return { tone: 'success', label: '已认证 · 本机账号' };
+    if (exec.authSource && exec.authSource !== 'missing') return { tone: 'success', label: '已认证 · 官方账号' };
     return { tone: 'success', label: '已认证 · 可执行' };
 }
 
@@ -480,6 +326,12 @@ export default function ModelProvidersSettingsScreen() {
     const [testResult, setTestResult] = React.useState<ModelProviderTestResult | null>(null);
     const [actionMessage, setActionMessage] = React.useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
 
+    const [editing, setEditing] = React.useState(false);
+    const [advanced, setAdvanced] = React.useState(false);
+    const [details, setDetails] = React.useState(false);
+    const [billing, setBilling] = React.useState(false);
+    const [binding, setBinding] = React.useState(false);
+    const busy = saving || testing || binding;
     const requestSeqRef = React.useRef(0);
 
     const reload = React.useCallback(async () => {
@@ -508,6 +360,10 @@ export default function ModelProvidersSettingsScreen() {
     }, [activeTarget]);
 
     React.useLayoutEffect(() => {
+        setDraft(createDraftFromPreset('deepseek-codex'));
+        setEditing(false);
+        setAdvanced(false);
+        setLoginFallbackUrl('');
         setPayload(null);
         setLoadError('');
         setTestResult(null);
@@ -586,6 +442,7 @@ export default function ModelProvidersSettingsScreen() {
     }, [draft.hasExistingKey, draft.originalBaseUrl, draft.protocol, baseUrlCheck]);
 
     const selectPreset = (presetId: ModelProviderPresetId) => {
+        setAdvanced(presetId === 'custom');
         const next = createDraftFromPreset(presetId);
         const existing = payload?.state.profiles.find((p) => p.id === presetId);
         if (existing && payload) {
@@ -623,6 +480,10 @@ export default function ModelProvidersSettingsScreen() {
             setActionMessage({ kind: 'error', text: modelsCheck.error });
             return;
         }
+        if (originChanged && !draft.apiKey.trim()) {
+            setActionMessage({ kind: 'error', text: '地址已变更，请输入新地址的 API Key 后再测试。' });
+            return;
+        }
         setTesting(true);
         try {
             const res = await testProviderForTarget(activeTarget, {
@@ -645,7 +506,8 @@ export default function ModelProvidersSettingsScreen() {
     };
 
     const handleSave = async (clearApiKey = false) => {
-        if (!activeTarget) return;
+        if (!activeTarget || busy) return;
+        setTestResult(null);
         setActionMessage(null);
         const urlCheck = validateProviderBaseUrl(draft.baseUrl, draft.protocol);
         if (!urlCheck.ok) {
@@ -703,6 +565,8 @@ export default function ModelProvidersSettingsScreen() {
     const handleBind = async (harness: ProviderManagedHarness, profileId: string | null) => {
         if (!activeTarget) return;
         setActionMessage(null);
+        setTestResult(null);
+        setBinding(true);
         try {
             const res = await bindProviderForTarget(activeTarget, harness, profileId);
             setPayload(res);
@@ -713,7 +577,7 @@ export default function ModelProvidersSettingsScreen() {
             });
         } catch (err) {
             setActionMessage({ kind: 'error', text: err instanceof Error ? err.message : '切换绑定失败。' });
-        }
+        } finally { setBinding(false); }
     };
 
     const handleDelete = async (profile: ModelProviderProfile) => {
@@ -724,604 +588,239 @@ export default function ModelProvidersSettingsScreen() {
             { confirmText: '删除', destructive: true },
         );
         if (!confirmed) return;
+        setSaving(true);
+        setTestResult(null);
         setActionMessage(null);
         try {
             const res = await deleteProviderForTarget(activeTarget, profile.id);
             setPayload(res);
             if (draft.id === profile.id) {
+                setEditing(false);
                 setDraft(createDraftFromPreset('deepseek-codex'));
             }
             setActionMessage({ kind: 'ok', text: `已删除「${profile.name}」并清除目标执行机上的私有密钥。` });
         } catch (err) {
             setActionMessage({ kind: 'error', text: err instanceof Error ? err.message : '删除失败。' });
-        }
+        } finally { setSaving(false); }
     };
 
     const profiles = payload?.state.profiles ?? [];
     const bindings = payload?.state.bindings ?? { codex: null, claude: null };
-    const codexExec = payload?.executors.codex;
     const claudeExec = payload?.executors.claude;
-    const agyExec = payload?.executors.agy;
-    const codebuddyExec = payload?.executors.codebuddy;
 
-    return (
-        <>
-            <Stack.Screen options={{ headerTitle: '大模型供应商' }} />
-            <ItemList>
-                <ItemGroup title="当前配置目标（已授权执行机 / Worker）">
-                    <View style={styles.card}>
-                        {!auth.isAuthenticated && !localLauncherSupported ? (
-                            <View style={styles.warningBox} testID="provider-auth-required">
-                                <Text style={styles.subTitle}>请先登录 Happy 账号</Text>
-                                <Text style={styles.bodyText}>
-                                    常规 Happy Web 通过已登录账号的端到端加密通道直接管理你名下已授权执行机（Happy CLI / Worker）的大模型供应商与 API Key，不会连接浏览器本机 localhost。请先登录账号后再配置。
-                                </Text>
-                            </View>
-                        ) : targetOptions.length === 0 ? (
-                            <View style={styles.warningBox} testID="provider-no-machines">
-                                <Text style={styles.subTitle}>当前账号下还没有已连接的执行机（Worker / Happy CLI）</Text>
-                                <Text style={styles.bodyText}>
-                                    大模型供应商配置和 API Key 私有存储在你的执行机上（0600 权限，Relay 不可见明文）。请先在执行机上运行 `happy daemon start` 或完成 Windows 安装包配对登录后，回到此页面刷新即可配置。
-                                </Text>
-                            </View>
-                        ) : (
-                            <>
-                                <Text style={styles.bodyText}>
-                                    选择要配置大模型供应商和 API Key 的目标执行机。API Key 通过既有端到端加密通道传输并仅写入目标执行机私有文件（0600），Relay 与同步设置均不保存明文。
-                                </Text>
-                                <View style={styles.row} testID="provider-target-list">
-                                    {targetOptions.map((opt) => {
-                                        const active = selectedOption?.key === opt.key;
-                                        return (
-                                            <Pressable
-                                                key={opt.key}
-                                                accessibilityRole="button"
-                                                testID={`provider-target-${opt.key}`}
-                                                style={[styles.chip, active && styles.chipActive]}
-                                                onPress={() => setSelectedTargetKey(opt.key)}
-                                            >
-                                                <Text style={[styles.chipText, active && styles.chipTextActive]}>
-                                                    {opt.label} · {opt.online ? '在线' : '离线'}
-                                                </Text>
-                                            </Pressable>
-                                        );
-                                    })}
-                                </View>
-                                {selectedOption && (
-                                    <View style={styles.noticeBox} testID="provider-target-summary">
-                                        <View style={styles.rowBetween}>
-                                            <Text style={styles.subTitle}>
-                                                当前目标：{selectedOption.label}
-                                            </Text>
-                                            <ProviderStatusBadge
-                                                tone={selectedOption.online ? 'success' : 'neutral'}
-                                                label={selectedOption.online
-                                                    ? (selectedOption.target.kind === 'machine' ? '在线 · 端到端加密 RPC' : '本机启动器 127.0.0.1')
-                                                    : '执行机离线'}
-                                            />
-                                        </View>
-                                        <Text style={styles.monoText}>
-                                            主机：{selectedOption.host} · 平台：{selectedOption.platform} · 版本：{selectedOption.version}
-                                            {selectedOption.target.kind === 'machine' ? ` · 机器 ID：${selectedOption.target.machineId.slice(0, 12)}` : ''}
-                                        </Text>
-                                    </View>
-                                )}
-                                {selectedOption && !selectedOption.online && (
-                                    <View style={styles.warningBox} testID="provider-target-offline">
-                                        <Text style={styles.subTitle}>所选执行机当前离线</Text>
-                                        <Text style={styles.bodyText}>
-                                            请在「{selectedOption.label}」上启动 Happy Daemon / Worker 后等待上线，或切换上方其他在线执行机。为保证密钥归属与安全，常规 Web 不会回退到浏览器本机 localhost。
-                                        </Text>
-                                    </View>
-                                )}
-                            </>
-                        )}
-                    </View>
-                </ItemGroup>
 
-                {activeTarget && (
-                    <>
-                        <ItemGroup title="执行器当前认证与绑定（新派活立即生效）">
-                            <View style={styles.card}>
-                                {!payload && !loadError ? (
-                                    <View style={styles.row}>
-                                        <ActivityIndicator color={theme.colors.textSecondary} />
-                                        <ProviderStatusBadge tone="neutral" label="读取中" />
-                                    </View>
-                                ) : loadError ? (
-                                    <View style={styles.errorBox} testID="provider-load-error">
-                                        <View style={styles.row}>
-                                            <ProviderStatusBadge tone="danger" label="读取失败" />
-                                            <Text style={styles.subTitle}>读取目标执行机供应商配置失败</Text>
-                                        </View>
-                                        <Text style={styles.bodyText}>{loadError}</Text>
-                                        <Pressable style={styles.secondaryBtn} disabled={loading} onPress={() => void reload()}>
-                                            <Text style={styles.secondaryBtnText}>重试连接</Text>
-                                        </Pressable>
-                                    </View>
-                                ) : (
-                                    <>
-                                        {payload?.effectStatus && (
-                                            <View style={styles.noticeBox} testID="provider-effect-status">
-                                                <Text style={styles.subTitle}>
-                                                    生效状态：{payload.effectStatus.workerRunning ? `执行机运行中 (PID ${payload.effectStatus.pid ?? '-'})` : 'Worker 未运行'}
-                                                    {typeof payload.effectStatus.runningSessionCount === 'number'
-                                                        ? ` · 当前运行中会话 ${payload.effectStatus.runningSessionCount} 个`
-                                                        : ''}
-                                                </Text>
-                                                <Text style={styles.bodyText}>{payload.effectStatus.message}</Text>
-                                            </View>
-                                        )}
-                                        {payload?.state.migratedFromLegacy && (
-                                            <View style={styles.okBox} testID="provider-legacy-migrated">
-                                                <Text style={styles.bodyText}>
-                                                    已自动迁移旧版模型凭证（model.env.json）到统一供应商配置格式，原有 Codex 配置保持兼容。
-                                                </Text>
-                                            </View>
-                                        )}
-
-                                        {(['codex', 'claude'] as const).map((harness) => {
-                                            const exec = harness === 'codex' ? codexExec : claudeExec;
-                                            const boundId = bindings[harness];
-                                            const boundProfile = profiles.find((p) => p.id === boundId) ?? null;
-                                            const executorStatus = describeExecutorStatus(exec, boundId);
-                                            const compatibleProfiles = profiles.filter(
-                                                (p) => p.hasApiKey && isProtocolCompatibleWithHarness(p.protocol, harness),
-                                            );
-                                            return (
-                                                <View key={harness} style={styles.box}>
-                                                    <View style={styles.rowBetween}>
-                                                        <View style={styles.titleWrap}>
-                                                            <Text style={styles.subTitle}>
-                                                                {HARNESS_LABELS[harness]}
-                                                                {harness === 'codex' ? ' · 仅支持 OpenAI Responses' : ' · 仅支持 Anthropic Messages'}
-                                                            </Text>
-                                                        </View>
-                                                        <View style={styles.row}>
-                                                            {exec?.installed && (
-                                                                <ProviderStatusBadge
-                                                                    tone="neutral"
-                                                                    label={exec.bundled ? '已内置' : `已安装 ${exec.version ?? ''}`.trim()}
-                                                                />
-                                                            )}
-                                                            <ProviderStatusBadge
-                                                                tone={executorStatus.tone}
-                                                                label={executorStatus.label}
-                                                                testID={`provider-executor-status-${harness}`}
-                                                            />
-                                                        </View>
-                                                    </View>
-                                                    <Text style={styles.bodyText}>
-                                                        当前方式：
-                                                        {boundProfile
-                                                            ? `自带 API Key → ${boundProfile.name}（模型 ${boundProfile.defaultModel}，密钥 ${boundProfile.apiKeyHint ?? '已配置'}）`
-                                                            : `本机官方账号登录 / 环境默认（状态：${exec?.authenticated ? `已认证 ${exec.authSource ?? ''}` : '未认证'}）${exec?.authenticated ? '，无需自带 Key' : '，可在目标机登录或绑定下方 API Key 配置'}`}
-                                                    </Text>
-                                                    <Text style={styles.monoText}>
-                                                        能力分层：CLI {exec?.installed ? '已发现' : '未发现'} · 认证 {exec?.authenticated ? '已通过' : '未认证'} · 模型目录 {describeModelCatalogSummary(exec)} · 执行 {exec?.executable ? '就绪' : '不可用'}
-                                                    </Text>
-                                                    {exec?.unavailableReason && (
-                                                        <Text style={styles.bodyText}>不可用原因：{exec.unavailableReason}</Text>
-                                                    )}
-                                                    {!exec?.installed && harness === 'claude' && (
-                                                        <View style={styles.warningBox}>
-                                                            <Text style={styles.bodyText}>
-                                                                当前执行机尚未探测到 Claude Code（claude）。最短操作：
-                                                            </Text>
-                                                            <Text style={styles.monoText}>
-                                                                1) 立即使用：若已安装 Codex，可直接选择「DeepSeek (Codex / OpenAI Responses)」填 Key 即用。{'\n'}
-                                                                2) 若需使用 Claude Code：在目标执行机终端执行 npm install -g @anthropic-ai/claude-code 后点击下方「刷新探测」。
-                                                            </Text>
-                                                        </View>
-                                                    )}
-                                                    <View style={styles.row}>
-                                                        {activeTarget.kind === 'local-launcher' && exec?.installed && !exec.authenticated && !boundId && (
-                                                            <Pressable
-                                                                accessibilityRole="button"
-                                                                testID={`provider-official-login-${harness}`}
-                                                                disabled={!!loginBusyExecutor}
-                                                                style={[styles.primaryBtn, !!loginBusyExecutor && styles.dimmed]}
-                                                                onPress={() => void handleLocalOfficialLogin(harness)}
-                                                            >
-                                                                <Text style={styles.primaryBtnText}>
-                                                                    {loginBusyExecutor === harness ? '等待浏览器授权…' : `启动 ${HARNESS_LABELS[harness]} 官方登录`}
-                                                                </Text>
-                                                            </Pressable>
-                                                        )}
-                                                        <Pressable
-                                                            accessibilityRole="button"
-                                                            style={[styles.chip, !boundId && styles.chipActive]}
-                                                            onPress={() => void handleBind(harness, null)}
-                                                        >
-                                                            <Text style={[styles.chipText, !boundId && styles.chipTextActive]}>
-                                                                本机官方账号登录（订阅）
-                                                            </Text>
-                                                        </Pressable>
-                                                        {compatibleProfiles.map((p) => (
-                                                            <Pressable
-                                                                key={p.id}
-                                                                accessibilityRole="button"
-                                                                style={[styles.chip, boundId === p.id && styles.chipActive]}
-                                                                onPress={() => void handleBind(harness, p.id)}
-                                                            >
-                                                                <Text style={[styles.chipText, boundId === p.id && styles.chipTextActive]}>
-                                                                    {p.name} ({p.defaultModel})
-                                                                </Text>
-                                                            </Pressable>
-                                                        ))}
-                                                    </View>
-                                                </View>
-                                            );
-                                        })}
-                                        {(agyExec || codebuddyExec) && (
-                                            <View style={styles.box} testID="provider-extra-executors">
-                                                <Text style={styles.subTitle}>其他自动发现执行器（复用本机登录态，不读取明文密钥）</Text>
-                                                {([
-                                                    ['agy', 'AGY (Antigravity CLI)', agyExec],
-                                                    ['codebuddy', 'CodeBuddy CLI', codebuddyExec],
-                                                ] as const).map(([key, title, exec]) => {
-                                                    if (!exec) return null;
-                                                    const st = describeExecutorStatus(exec, null);
-                                                    return (
-                                                        <View key={key} style={styles.rowBetween}>
-                                                            <View style={styles.titleWrap}>
-                                                                <Text style={styles.bodyText}>
-                                                                    {title}：{exec.installed ? `已发现${exec.version ? ` (${exec.version})` : ''}` : '未发现'}
-                                                                    {` · 模型目录：${describeModelCatalogSummary(exec)}`}
-                                                                    {exec.unavailableReason ? ` · ${exec.unavailableReason}` : ''}
-                                                                </Text>
-                                                            </View>
-                                                            <View style={styles.row}>
-                                                                {activeTarget.kind === 'local-launcher' && key === 'agy' && exec.installed && !exec.authenticated && (
-                                                                    <Pressable
-                                                                        accessibilityRole="button"
-                                                                        testID="provider-official-login-agy"
-                                                                        disabled={!!loginBusyExecutor}
-                                                                        style={[styles.primaryBtn, !!loginBusyExecutor && styles.dimmed]}
-                                                                        onPress={() => void handleLocalOfficialLogin('agy')}
-                                                                    >
-                                                                        <Text style={styles.primaryBtnText}>
-                                                                            {loginBusyExecutor === 'agy' ? '等待授权…' : '启动 AGY 登录'}
-                                                                        </Text>
-                                                                    </Pressable>
-                                                                )}
-                                                                <ProviderStatusBadge tone={st.tone} label={st.label} testID={`provider-executor-status-${key}`} />
-                                                            </View>
-                                                        </View>
-                                                    );
-                                                })}
-                                            </View>
-                                        )}
-                                        {!!loginFallbackUrl && (
-                                            <View style={styles.noticeBox}>
-                                                <Text style={styles.bodyText}>
-                                                    如浏览器未自动弹出，请点击：
-                                                    <Text
-                                                        style={{ color: '#2563eb', textDecorationLine: 'underline' }}
-                                                        onPress={() => window.open(loginFallbackUrl, '_blank', 'noopener')}
-                                                    >
-                                                        打开官方登录授权页
-                                                    </Text>
-                                                </Text>
-                                            </View>
-                                        )}
-                                        <View style={styles.row}>
-                                            <Pressable style={styles.secondaryBtn} disabled={loading} onPress={() => void reload()}>
-                                                <Text style={styles.secondaryBtnText}>刷新执行器与配置探测</Text>
-                                            </Pressable>
-                                        </View>
-                                    </>
-                                )}
-                            </View>
-                        </ItemGroup>
-
-                        {payload && !loadError && (
-                            <>
-                                <ItemGroup title="已保存的供应商配置">
-                                    <View style={styles.card}>
-                                        {profiles.length === 0 ? (
-                                            <Text style={styles.bodyText}>
-                                                当前执行机尚未保存自带 API Key 的供应商配置。可在下方直接选择 DeepSeek 等预设并填入 API Key。
-                                            </Text>
-                                        ) : (
-                                            profiles.map((p) => {
-                                                const isBoundCodex = bindings.codex === p.id;
-                                                const isBoundClaude = bindings.claude === p.id;
-                                                const savedStatus = describeSavedProfileStatus(p, bindings);
-                                                return (
-                                                    <View key={p.id} style={styles.box} testID={`provider-saved-${p.id}`}>
-                                                        <View style={styles.rowBetween}>
-                                                            <View style={styles.titleWrap}>
-                                                                <Text style={styles.subTitle}>{p.name}</Text>
-                                                            </View>
-                                                            <View style={styles.row}>
-                                                                <View style={styles.badge}>
-                                                                    <Text style={styles.badgeText}>{p.protocol}</Text>
-                                                                </View>
-                                                                <ProviderStatusBadge
-                                                                    tone={savedStatus.tone}
-                                                                    label={savedStatus.label}
-                                                                    testID={`provider-saved-status-${p.id}`}
-                                                                />
-                                                            </View>
-                                                        </View>
-                                                        {p.hasApiKey && !isBoundCodex && !isBoundClaude && (
-                                                            <Text style={styles.bodyText} testID={`provider-unbound-${p.id}`}>
-                                                                已保存但尚未绑定到 Codex / Claude，新派活不会使用此配置；需要时在上方执行器卡片中绑定。
-                                                            </Text>
-                                                        )}
-                                                        <Text style={styles.monoText}>
-                                                            Base URL: {p.baseUrl}{'\n'}
-                                                            模型: {p.models.join(', ')}（默认 {p.defaultModel}）{'\n'}
-                                                            API Key: {p.hasApiKey ? `已配置 (${p.apiKeyHint ?? '****'})` : '未配置'}
-                                                        </Text>
-                                                        <View style={styles.row}>
-                                                            <Pressable
-                                                                testID={`provider-edit-${p.id}`}
-                                                                style={styles.secondaryBtn}
-                                                                onPress={() => {
-                                                                    setDraft(createDraftFromProfile(p, bindings));
-                                                                    setTestResult(null);
-                                                                    setActionMessage(null);
-                                                                }}
-                                                            >
-                                                                <Text style={styles.secondaryBtnText}>编辑 / 替换 Key</Text>
-                                                            </Pressable>
-                                                            <Pressable style={styles.dangerBtn} onPress={() => void handleDelete(p)}>
-                                                                <Text style={styles.dangerBtnText}>删除</Text>
-                                                            </Pressable>
-                                                        </View>
-                                                    </View>
-                                                );
-                                            })
-                                        )}
-                                    </View>
-                                </ItemGroup>
-
-                                <ItemGroup title={draft.id && profiles.some((p) => p.id === draft.id) ? '编辑供应商 / 替换 Key' : '新增自带 API Key 供应商'}>
-                                    <View style={styles.card}>
-                                        <Text style={styles.label}>1. 选择预设（选 DeepSeek 后仅需填 API Key）</Text>
-                                        <View style={styles.row}>
-                                            {MODEL_PROVIDER_PRESETS.map((preset) => (
-                                                <Pressable
-                                                    key={preset.id}
-                                                    accessibilityRole="button"
-                                                    testID={`provider-preset-${preset.id}`}
-                                                    style={[styles.chip, draft.preset === preset.id && styles.chipActive]}
-                                                    onPress={() => selectPreset(preset.id)}
-                                                >
-                                                    <Text style={[styles.chipText, draft.preset === preset.id && styles.chipTextActive]}>
-                                                        {preset.label}
-                                                    </Text>
-                                                </Pressable>
-                                            ))}
-                                        </View>
-
-                                        <Text style={styles.label}>2. 协议类型（按执行器真实协议能力匹配）</Text>
-                                        <View style={styles.row}>
-                                            {MODEL_PROVIDER_PROTOCOLS.map((proto) => (
-                                                <Pressable
-                                                    key={proto}
-                                                    accessibilityRole="button"
-                                                    testID={`provider-protocol-${proto}`}
-                                                    style={[styles.chip, draft.protocol === proto && styles.chipActive]}
-                                                    onPress={() => selectProtocol(proto)}
-                                                >
-                                                    <Text style={[styles.chipText, draft.protocol === proto && styles.chipTextActive]}>
-                                                        {PROTOCOL_LABELS[proto]}
-                                                    </Text>
-                                                </Pressable>
-                                            ))}
-                                        </View>
-
-                                        <View
-                                            testID="provider-protocol-compat"
-                                            style={protocolCompat.compatibleHarnesses.length === 0 ? styles.warningBox : styles.noticeBox}
-                                        >
-                                            <Text style={styles.bodyText}>{protocolCompat.summary}</Text>
-                                            {draft.protocol === 'anthropic-messages' && claudeExec && !claudeExec.installed && (
-                                                <Text style={styles.bodyText}>
-                                                    提示：当前执行机未探测到 claude。可先安装 Claude Code，或改选「DeepSeek (Codex / OpenAI Responses)」直接复用 Codex。
-                                                </Text>
-                                            )}
-                                        </View>
-
-                                        <Text style={styles.label}>显示名称</Text>
-                                        <TextInput
-                                            testID="provider-name-input"
-                                            style={styles.input}
-                                            value={draft.name}
-                                            onChangeText={(text) => setDraft((prev) => ({ ...prev, name: text }))}
-                                            placeholder="例如 DeepSeek (Codex)"
-                                            placeholderTextColor={theme.colors.textSecondary}
-                                        />
-
-                                        <Text style={styles.label}>Base URL（仅允许 https:// 或目标机本机 http://127.0.0.1，不含 /v1/messages 等后缀）</Text>
-                                        <TextInput
-                                            testID="provider-baseurl-input"
-                                            style={styles.input}
-                                            value={draft.baseUrl}
-                                            onChangeText={(text) => setDraft((prev) => ({ ...prev, baseUrl: text }))}
-                                            placeholder="https://api.deepseek.com"
-                                            autoCapitalize="none"
-                                            autoCorrect={false}
-                                            placeholderTextColor={theme.colors.textSecondary}
-                                        />
-                                        {baseUrlCheck && !baseUrlCheck.ok && (
-                                            <Text style={[styles.bodyText, { color: '#DC2626' }]}>{baseUrlCheck.error}</Text>
-                                        )}
-                                        {baseUrlCheck && baseUrlCheck.ok && baseUrlCheck.warning && (
-                                            <Text style={[styles.bodyText, { color: '#D97706' }]}>{baseUrlCheck.warning}</Text>
-                                        )}
-                                        {originChanged && (
-                                            <View style={styles.warningBox}>
-                                                <Text style={styles.bodyText}>
-                                                    安全校验：Base URL 域名已变更，为防止旧供应商密钥被发送到新主机，必须重新输入新主机的 API Key。
-                                                </Text>
-                                            </View>
-                                        )}
-
-                                        <Text style={styles.label}>模型 ID（第一个为默认模型，多个用逗号分隔，不含 /）</Text>
-                                        <TextInput
-                                            testID="provider-models-input"
-                                            style={styles.input}
-                                            value={draft.modelsText}
-                                            onChangeText={(text) => setDraft((prev) => ({ ...prev, modelsText: text }))}
-                                            placeholder="deepseek-flash, deepseek-v4-pro"
-                                            autoCapitalize="none"
-                                            autoCorrect={false}
-                                            placeholderTextColor={theme.colors.textSecondary}
-                                        />
-
-                                        <Text style={styles.label}>
-                                            API Key（端到端加密传至目标执行机，仅写 0600 私有文件，不上传 Relay 明文或同步设置）
-                                            {draft.hasExistingKey ? ` · 已配置 ${draft.existingKeyHint ?? '****'}，同域名留空则保留` : ''}
-                                        </Text>
-                                        <TextInput
-                                            testID="provider-apikey-input"
-                                            style={styles.input}
-                                            value={draft.apiKey}
-                                            onChangeText={(text) => setDraft((prev) => ({ ...prev, apiKey: text }))}
-                                            placeholder={draft.hasExistingKey ? '留空保留已保存密钥，或输入新 Key 替换' : 'sk-...'}
-                                            secureTextEntry
-                                            autoCapitalize="none"
-                                            autoCorrect={false}
-                                            placeholderTextColor={theme.colors.textSecondary}
-                                        />
-
-                                        {draft.protocol === 'anthropic-messages' && (
-                                            <>
-                                                <Text style={styles.label}>Anthropic 认证头</Text>
-                                                <View style={styles.row}>
-                                                    <Pressable
-                                                        style={[styles.chip, draft.headerStyle === 'bearer' && styles.chipActive]}
-                                                        onPress={() => setDraft((prev) => ({ ...prev, headerStyle: 'bearer' }))}
-                                                    >
-                                                        <Text style={[styles.chipText, draft.headerStyle === 'bearer' && styles.chipTextActive]}>
-                                                            Authorization: Bearer（DeepSeek / 网关推荐）
-                                                        </Text>
-                                                    </Pressable>
-                                                    <Pressable
-                                                        style={[styles.chip, draft.headerStyle === 'x-api-key' && styles.chipActive]}
-                                                        onPress={() => setDraft((prev) => ({ ...prev, headerStyle: 'x-api-key' }))}
-                                                    >
-                                                        <Text style={[styles.chipText, draft.headerStyle === 'x-api-key' && styles.chipTextActive]}>
-                                                            x-api-key（Anthropic 官方）
-                                                        </Text>
-                                                    </Pressable>
-                                                </View>
-                                            </>
-                                        )}
-
-                                        <Text style={styles.label}>保存后绑定到执行器</Text>
-                                        <View style={styles.row}>
-                                            {(['codex', 'claude'] as const).map((harness) => {
-                                                const compatible = isProtocolCompatibleWithHarness(draft.protocol, harness);
-                                                return (
-                                                    <Pressable
-                                                        key={harness}
-                                                        disabled={!compatible}
-                                                        style={[
-                                                            styles.chip,
-                                                            draft.bindToHarness === harness && styles.chipActive,
-                                                            !compatible && styles.dimmed,
-                                                        ]}
-                                                        onPress={() => compatible && setDraft((prev) => ({ ...prev, bindToHarness: harness }))}
-                                                    >
-                                                        <Text style={[styles.chipText, draft.bindToHarness === harness && styles.chipTextActive]}>
-                                                            绑定 {HARNESS_LABELS[harness]}{compatible ? '' : '（协议不兼容）'}
-                                                        </Text>
-                                                    </Pressable>
-                                                );
-                                            })}
-                                            <Pressable
-                                                style={[styles.chip, draft.bindToHarness === 'none' && styles.chipActive]}
-                                                onPress={() => setDraft((prev) => ({ ...prev, bindToHarness: 'none' }))}
-                                            >
-                                                <Text style={[styles.chipText, draft.bindToHarness === 'none' && styles.chipTextActive]}>
-                                                    仅保存暂不绑定
-                                                </Text>
-                                            </Pressable>
-                                        </View>
-
-                                        <View style={styles.row}>
-                                            <Pressable
-                                                testID="provider-test-btn"
-                                                disabled={testing || saving}
-                                                style={[styles.secondaryBtn, (testing || saving) && styles.dimmed]}
-                                                onPress={() => void handleTest()}
-                                            >
-                                                <Text style={styles.secondaryBtnText}>{testing ? '测试中…' : '测试连接'}</Text>
-                                            </Pressable>
-                                            <Pressable
-                                                testID="provider-save-btn"
-                                                disabled={saving || testing}
-                                                style={[styles.primaryBtn, (saving || testing) && styles.dimmed]}
-                                                onPress={() => void handleSave(false)}
-                                            >
-                                                <Text style={styles.primaryBtnText}>{saving ? '保存中…' : '保存配置'}</Text>
-                                            </Pressable>
-                                            {draft.hasExistingKey && (
-                                                <Pressable
-                                                    disabled={saving || testing}
-                                                    style={[styles.dangerBtn, (saving || testing) && styles.dimmed]}
-                                                    onPress={() => void handleSave(true)}
-                                                >
-                                                    <Text style={styles.dangerBtnText}>清除已存 Key</Text>
-                                                </Pressable>
-                                            )}
-                                        </View>
-
-                                        {testResult && (
-                                            <View testID="provider-test-result" style={testResult.ok ? styles.okBox : styles.errorBox}>
-                                                <Text style={styles.subTitle}>
-                                                    {testResult.ok ? '连接测试通过' : `连接测试失败 (${testResult.code})`}
-                                                </Text>
-                                                <Text style={styles.bodyText}>{testResult.message}</Text>
-                                                {testResult.endpointTested && (
-                                                    <Text style={styles.monoText}>探测端点：{testResult.endpointTested}</Text>
-                                                )}
-                                            </View>
-                                        )}
-
-                                        {actionMessage && (
-                                            <View testID="provider-action-msg" style={actionMessage.kind === 'ok' ? styles.okBox : styles.errorBox}>
-                                                <Text style={styles.bodyText}>{actionMessage.text}</Text>
-                                            </View>
-                                        )}
-                                    </View>
-                                </ItemGroup>
-                            </>
-                        )}
-                    </>
-                )}
-
-                <ItemGroup title="厂商官方订阅登录与费用归属说明（沿用官方登录，不代理令牌）">
-                    <View style={styles.card}>
-                        <View style={styles.box}>
-                            <Text style={styles.subTitle}>1. ChatGPT 订阅（Plus / Pro / Business / Enterprise）→ Codex CLI</Text>
-                            <Text style={styles.bodyText}>
-                                • 登录方式：在上方将 Codex 设为「本机官方账号登录」，在目标执行机终端运行 `codex login` 按浏览器提示授权；用 `codex login status` 查看状态，过期时重新执行即可。{'\n'}
-                                • 费用与限制：ChatGPT 消费订阅与 OpenAI API Platform 完全分账，不含 API 用量，也不能用于自定义 Base URL。若环境变量残留 `OPENAI_API_KEY` 会绕过订阅直接按 Token 扣 API 费。
-                            </Text>
-                        </View>
-                        <View style={styles.box}>
-                            <Text style={styles.subTitle}>2. Claude 订阅（Pro / Max / Team / Enterprise）→ Claude Code</Text>
-                            <Text style={styles.bodyText}>
-                                • 登录方式：将 Claude Code 设为「本机官方账号登录」，在目标执行机终端运行 `claude auth login`（用 `claude auth status` 检查）；过期后重登即可。{'\n'}
-                                • 费用与限制：Claude 消费订阅不含 Anthropic Console API 额度，且官方条款禁止将订阅 OAuth 用于第三方工具或自定义 Base URL（切勿把订阅登录当作通用 API Key 转发）。
-                            </Text>
-                        </View>
-                        <View style={styles.box}>
-                            <Text style={styles.subTitle}>3. DeepSeek（仅 API Key 按量余额，无付费消费订阅）</Text>
-                            <Text style={styles.bodyText}>
-                                • DeepSeek 网页/App 聊天免费，与开放平台（platform.deepseek.com）预付余额完全独立。请在控制台创建 API Key 并充值后填入上方 DeepSeek 预设即可；无需也不建议抽取网页 Cookie 冒充 API Key。{'\n'}
-                                • 本版本不提供 Dot 自营托管订阅或代充值服务，所有调用费用均直接归属你自己的厂商账号。
-                            </Text>
-                        </View>
-                    </View>
-                </ItemGroup>
-            </ItemList>
-        </>
+    const editingProfile = profiles.find(p => p.id === draft.id);
+    const formVisible = editing || !profiles.length;
+    const clearFeedback = () => { setActionMessage(null); setTestResult(null); };
+    const change = (patch: Partial<FormDraft>) => {
+        clearFeedback();
+        setDraft(prev => ({ ...prev, ...patch }));
+    };
+    const openEditor = (profile?: ModelProviderProfile) => {
+        clearFeedback();
+        const firstFree = MODEL_PROVIDER_PRESETS.find(p => !profiles.some(saved => saved.id === p.id));
+        const next = profile ? createDraftFromProfile(profile, bindings) : createDraftFromPreset(firstFree?.id ?? 'custom');
+        setDraft(next);
+        setEditing(true);
+        setAdvanced(next.preset === 'custom');
+    };
+    const picker = (title: string, value: string, choices: { key: string; label: string }[], onSelect: (key: string) => void) => (
+        <View style={[styles.input, { paddingVertical: 0 }]}>
+            <DotChoicePicker title={title} value={value} label={choices.find(c => c.key === value)?.label ?? value}
+                choices={choices} disabled={busy} onSelect={onSelect} />
+        </View>
     );
+    const action = (title: string, onPress: () => void, testID?: string, tone?: 'primary' | 'danger') => (
+        <Pressable testID={testID} accessibilityRole="button" disabled={busy || loading} onPress={onPress}
+            style={({ pressed }) => [styles.button, tone === 'primary' && styles.primary, { opacity: busy || loading || pressed ? 0.55 : 1 }]}>
+            <Text style={[styles.label, tone === 'primary' && styles.primaryText, tone === 'danger' && styles.danger]}>{title}</Text>
+        </Pressable>
+    );
+    const disclosure = (label: string, expanded: boolean, toggle: () => void) => (
+        <Pressable accessibilityRole="button" accessibilityState={{ expanded }} accessibilityLabel={label}
+            style={styles.disclosure} onPress={toggle}>
+            <Text style={[styles.label, { flex: 1 }]}>{label}</Text>
+            <Ionicons name={expanded ? 'chevron-up' : 'chevron-down'} size={17} color={theme.colors.textSecondary} />
+        </Pressable>
+    );
+    const feedback = actionMessage && <Text testID="provider-action-msg" accessibilityLiveRegion="polite"
+        style={[styles.label, actionMessage.kind === 'error' ? styles.danger : { color: theme.colors.success }]}>
+        {actionMessage.text}
+    </Text>;
+    const inputProps = { autoCapitalize: 'none', autoCorrect: false, editable: !busy, style: styles.input,
+        placeholderTextColor: theme.colors.textSecondary } as const;
+    return <>
+        <Stack.Screen options={{ headerTitle: '大模型供应商' }} />
+        <ItemList keyboardShouldPersistTaps="handled">
+            <ItemGroup title="执行机">
+                <View style={styles.card}>
+                    {!auth.isAuthenticated && !localLauncherSupported
+                        ? <Text testID="provider-auth-required" style={styles.hint}>请先登录 Happy 账号，再选择要配置的执行机。</Text>
+                        : !targetOptions.length
+                            ? <Text testID="provider-no-machines" style={styles.hint}>尚未连接执行机。请在目标电脑上启动 Happy 并完成配对。</Text>
+                            : <View testID="provider-target-list" style={styles.field}>
+                                {picker('选择执行机', selectedTargetKey, targetOptions.map(o => ({
+                                    key: o.key, label: o.label + (o.online ? '' : ' · 离线'),
+                                })), setSelectedTargetKey)}
+                                {selectedOption && <View testID="provider-target-summary" style={styles.row}>
+                                    <ProviderStatusBadge tone={selectedOption.online ? 'success' : 'warning'} label={selectedOption.online ? '在线' : '离线'} />
+                                    <Text style={styles.hint}>{selectedOption.platform} · {selectedOption.version}</Text>
+                                </View>}
+                                {selectedOption && !selectedOption.online && <Text testID="provider-target-offline" style={styles.hint}>
+                                    请在这台电脑上启动 Happy 或切换到在线设备。
+                                </Text>}
+                            </View>}
+                    {activeTarget && !payload && (loadError
+                        ? <View testID="provider-load-error" style={styles.field}>
+                            <Text accessibilityRole="alert" style={styles.danger}>{loadError}</Text>
+                            {action('重试连接', () => void reload())}
+                        </View>
+                        : <View style={styles.row}><ActivityIndicator /><Text style={styles.hint}>读取中…</Text></View>)}
+                </View>
+            </ItemGroup>
+            {activeTarget && payload && <>
+                {(profiles.length > 0 || payload.state.migratedFromLegacy) && <ItemGroup title="供应商与模型">
+                    {profiles.map(p => {
+                        const status = describeSavedProfileStatus(p, bindings);
+                        return <Item key={p.id} testID={`provider-edit-${p.id}`} title={p.name} disabled={busy}
+                            subtitle={p.defaultModel + (p.models.length > 1 ? ` · 共 ${p.models.length} 个模型` : '')
+                                + (status.label === '待绑定' ? ' · 已保存但尚未绑定' : '')}
+                            rightElement={<ProviderStatusBadge {...status} testID={`provider-saved-status-${p.id}`} />}
+                            onPress={() => openEditor(p)} />;
+                    })}
+                    {profiles.length > 0 && (!editing || !!editingProfile) && <Item title="添加供应商" disabled={busy}
+                        icon={<Ionicons name="add-circle-outline" color={theme.colors.textSecondary} size={24} />}
+                        onPress={() => openEditor()} showChevron={false} />}
+                    {payload.state.migratedFromLegacy && <Item title="已迁移旧版配置" subtitle="原有 Codex 凭证已保留。" />}
+                    {!formVisible && feedback && <View style={styles.card}>{feedback}</View>}
+                </ItemGroup>}
+                {formVisible && <ItemGroup title={editingProfile ? '编辑供应商' : '添加供应商'}>
+                    <View style={styles.card}>
+                        {!profiles.length && <Text style={styles.hint}>尚未保存供应商。选择预设后填入 API Key，或用自定义网关连接 LiteLLM。</Text>}
+                        <View style={styles.line}>
+                            <View style={styles.column}>
+                                <Text style={styles.label}>供应商</Text>
+                                {picker('供应商', draft.preset, MODEL_PROVIDER_PRESETS.map(p => ({
+                                    key: p.id, label: p.id === 'custom' ? '自定义网关 / LiteLLM' : p.label.split(' / ')[0].replace(' (', ' · '),
+                                })), key => selectPreset(key as ModelProviderPresetId))}
+                            </View>
+                            <View style={styles.column}>
+                                <Text style={styles.label}>保存后使用</Text>
+                                {picker('保存后使用', draft.bindToHarness, [
+                                    ...protocolCompat.compatibleHarnesses.map(key => ({ key, label: HARNESS_LABELS[key] })),
+                                    { key: 'none', label: '仅保存，暂不绑定' },
+                                ], key => change({ bindToHarness: key as FormDraft['bindToHarness'] }))}
+                            </View>
+                        </View>
+                        <View style={styles.field}>
+                            <Text style={styles.label}>模型 ID</Text>
+                            <TextInput {...inputProps} testID="provider-models-input" accessibilityLabel="模型 ID"
+                                value={draft.modelsText} onChangeText={modelsText => change({ modelsText })} placeholder="deepseek-flash" />
+                            <Text style={styles.hint}>多个模型用逗号分隔，第一个为默认模型。</Text>
+                        </View>
+                        <View style={styles.field}>
+                            <Text style={styles.label}>服务地址</Text>
+                            <TextInput {...inputProps} testID="provider-baseurl-input" accessibilityLabel="Base URL" value={draft.baseUrl}
+                                onChangeText={baseUrl => change({ baseUrl })} placeholder="https://api.example.com/v1" />
+                            {baseUrlCheck && !baseUrlCheck.ok && <Text style={styles.danger}>{baseUrlCheck.error}</Text>}
+                            {baseUrlCheck?.ok && baseUrlCheck.warning && <Text style={styles.hint}>{baseUrlCheck.warning}</Text>}
+                            {originChanged && <Text style={styles.danger}>地址已变更，请重新输入新地址的 API Key。</Text>}
+                        </View>
+                        <View style={styles.field}>
+                            <Text style={styles.label}>API Key</Text>
+                            <TextInput {...inputProps} testID="provider-apikey-input" secureTextEntry accessibilityLabel="API Key"
+                                value={draft.apiKey} onChangeText={apiKey => change({ apiKey })}
+                                placeholder={draft.hasExistingKey && !originChanged ? '留空保留已存密钥' : '输入 API Key'} />
+                            <Text style={styles.hint}>密钥仅保存在所选执行机。新配置用于后续任务。</Text>
+                        </View>
+                        {disclosure('高级设置', advanced, () => setAdvanced(!advanced))}
+                        {advanced && <>
+                            <View style={styles.field}>
+                                <Text style={styles.label}>显示名称</Text>
+                                <TextInput {...inputProps} testID="provider-name-input" accessibilityLabel="显示名称" value={draft.name}
+                                    onChangeText={name => change({ name })} />
+                            </View>
+                            <View style={styles.field}>
+                                <Text style={styles.label}>协议</Text>
+                                {picker('协议', draft.protocol, MODEL_PROVIDER_PROTOCOLS.map(key => ({ key, label: PROTOCOL_LABELS[key] })),
+                                    key => { clearFeedback(); selectProtocol(key as ModelProviderProtocol); })}
+                                <Text testID="provider-protocol-compat" style={styles.hint}>{protocolCompat.summary}</Text>
+                            </View>
+                            {draft.protocol === 'anthropic-messages' && <View style={styles.field}>
+                                <Text style={styles.label}>认证头</Text>
+                                {picker('认证头', draft.headerStyle, [{ key: 'bearer', label: 'Authorization: Bearer' },
+                                    { key: 'x-api-key', label: 'x-api-key' }], key => change({ headerStyle: key as ModelProviderHeaderStyle }))}
+                            </View>}
+                            {editingProfile && <View style={styles.row}>
+                                {draft.hasExistingKey && action('清除已存 Key', () => void handleSave(true), undefined, 'danger')}
+                                {action('删除供应商', () => void handleDelete(editingProfile), undefined, 'danger')}
+                            </View>}
+                        </>}
+                        {draft.protocol === 'anthropic-messages' && claudeExec && !claudeExec.installed
+                            && <Text style={styles.hint}>当前执行机未检测到 Claude Code。请安装后刷新，或先保存配置。</Text>}
+                        <View style={styles.divider} />
+                        <View style={styles.row}>
+                            {action(testing ? '测试中…' : '测试连接', () => void handleTest(), 'provider-test-btn')}
+                            {action(saving ? '保存中…' : '保存配置', () => void handleSave(), 'provider-save-btn', 'primary')}
+                            {!!profiles.length && action('收起', () => { setEditing(false); change({ apiKey: '' }); })}
+                        </View>
+                        {testResult && <View testID="provider-test-result" accessibilityLiveRegion="polite" style={styles.field}>
+                            <View style={styles.row}><ProviderStatusBadge tone={testResult.ok ? 'success' : 'danger'}
+                                label={testResult.ok ? '连接测试通过' : `连接测试失败 (${testResult.code})`} /></View>
+                            <Text style={styles.hint}>{testResult.message}</Text>
+                            {!!testResult.endpointTested && <Text selectable style={styles.hint}>{testResult.endpointTested}</Text>}
+                        </View>}
+                        {feedback}
+                    </View>
+                </ItemGroup>}
+                <ItemGroup title="执行器">
+                    <View style={styles.card}>
+                        {(['codex', 'claude', 'agy', 'codebuddy'] as const).map(key => {
+                            const exec = payload.executors[key];
+                            const managed = key === 'codex' || key === 'claude';
+                            if (!managed && !exec) return null;
+                            const label = managed ? HARNESS_LABELS[key] : key === 'agy' ? 'AGY' : 'CodeBuddy CLI';
+                            const bound = managed ? bindings[key] : null;
+                            const status = describeExecutorStatus(exec, bound);
+                            const choices = managed ? profiles.filter(p => p.hasApiKey && isProtocolCompatibleWithHarness(p.protocol, key))
+                                .map(p => ({ key: p.id, label: p.name + ' · ' + p.defaultModel })) : [];
+                            const login = activeTarget.kind === 'local-launcher' && (!loginBusyExecutor || loginBusyExecutor === key) && exec?.installed && !exec.authenticated && !bound && key !== 'codebuddy';
+                            if (!managed && !details && !login) return null;
+                            return <View key={key} style={styles.field}>
+                                <View style={styles.line}>
+                                    <Text style={styles.label}>{label}</Text>
+                                    <ProviderStatusBadge {...status} testID={`provider-executor-status-${key}`} />
+                                </View>
+                                {managed && (choices.length || bound ? picker(label, bound ?? '', [
+                                    { key: '', label: '本机官方账号 / 默认环境' }, ...choices,
+                                ], value => void handleBind(key, value || null)) :
+                                    <Text style={styles.hint}>{exec?.authenticated ? '使用本机登录，无需自带 Key' : '暂未绑定供应商'}</Text>)}
+                                {login && action(loginBusyExecutor === key ? '等待授权…' : '登录 ' + label,
+                                    () => void handleLocalOfficialLogin(key), 'provider-official-login-' + key)}
+                                {details && <Text style={styles.hint}>{[exec?.bundled && '内置', exec?.version,
+                                    describeModelCatalogSummary(exec), exec?.unavailableReason].filter(Boolean).join(' · ')}</Text>}
+                            </View>;
+                        })}
+                        {!!loginFallbackUrl && <Text onPress={() => window.open(loginFallbackUrl, '_blank', 'noopener')}>打开官方登录授权页</Text>}
+                        <View style={styles.divider} />
+                        {disclosure('执行器详情', details, () => setDetails(!details))}
+                        {details && <>
+                            <Text testID="provider-effect-status" style={styles.hint}>
+                                {payload.effectStatus.workerRunning ? '执行机运行中' : '执行机未运行'}
+                                {payload.effectStatus.pid ? ' · PID ' + payload.effectStatus.pid : ''}
+                                {typeof payload.effectStatus.runningSessionCount === 'number' ? ' · 会话 ' + payload.effectStatus.runningSessionCount : ''}
+                                {'\n'}{payload.effectStatus.message}
+                            </Text>
+                            {action('刷新执行器与配置', () => void reload())}
+                        </>}
+                        <View style={styles.divider} />
+                        {disclosure('官方订阅与 API 费用', billing, () => setBilling(!billing))}
+                        {billing && <Text style={styles.hint}>
+                            ChatGPT 和 Claude 订阅可在执行机通过 codex login 和 claude auth login 使用。自定义服务地址需要单独的 API Key，费用由供应商收取。DeepSeek 使用 API 余额。
+                        </Text>}
+                    </View>
+                </ItemGroup>
+            </>}
+        </ItemList>
+    </>;
 }

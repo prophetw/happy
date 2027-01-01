@@ -611,6 +611,7 @@ function Test-HappyActiveTasks($InstallDir, $Processes) {
     if (Test-Path -LiteralPath $status) {
         $dot = Get-Content -LiteralPath $status -Encoding UTF8 -Raw | ConvertFrom-Json
         if ($dot.pid -in $Processes.WorkerProcesses.ProcessId) {
+            if ($dot.inFlightCount -gt 0) { return $true }
             if ($dot.executions -and @($dot.executions.PSObject.Properties).Count) { return $true }
             if ($dot.phases -and 'running' -in $dot.phases.PSObject.Properties.Value) { return $true }
         }

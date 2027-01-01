@@ -31,6 +31,9 @@ vi.mock('react-native-unistyles', () => ({
         },
     }),
 }));
+vi.mock('@/components/Item', () => ({ Item: ({ rightElement, icon, ...props }: any) => React.createElement('Item', props, icon, rightElement) }));
+vi.mock('@/components/dots/DotDispatchDefaultsFields', () => ({ DotChoicePicker: 'Picker' }));
+vi.mock('@expo/vector-icons', () => ({ Ionicons: 'Icon' }));
 vi.mock('@/components/ItemList', () => ({ ItemList: 'List' }));
 vi.mock('@/components/ItemGroup', () => ({ ItemGroup: 'Group' }));
 vi.mock('@/components/StyledText', () => ({ Text: 'Text' }));
@@ -91,7 +94,7 @@ it('ignores a late reply after a switch and retries only on reconnect after an A
     rpc.mockReturnValueOnce(new Promise(done => { resolve = done; }))
         .mockRejectedValueOnce(new Error('The computer did not respond')).mockResolvedValueOnce(ok);
     await mount();
-    await act(async () => { view.root.findByProps({ testID: 'provider-target-machine:B' }).props.onPress(); });
+    await act(async () => { view.root.findByProps({ title: '选择执行机' }).props.onSelect('machine:B'); });
     await act(async () => { resolve(ok); });
     expect(text()).toContain('未响应加密配置请求');
     expect(text()).not.toContain('尚未保存');
@@ -136,4 +139,28 @@ it('labels bound, unbound, keyless and officially authenticated states in text',
     expect(text()).toContain('缺 Key');
     expect(text()).toContain('已认证 · 官方账号');
     expect(text()).toContain('无需自带 Key');
+});
+
+it('keeps saved model priority, header style and secrets when editing, clears a draft on machine change', async () => {
+    const profile = { id: 'custom-gw', name: 'LiteLLM', preset: 'custom', protocol: 'anthropic-messages',
+        baseUrl: 'https://gateway.example.com', authMode: 'api_key', headerStyle: 'x-api-key', hasApiKey: true,
+        defaultModel: 'preferred', models: ['backup', 'preferred'], disableServerWebSearch: true, updatedAt: 'now' };
+    const loaded = { ...ok, state: { ...ok.state, profiles: [profile], bindings: { codex: null, claude: profile.id } } };
+    rpc.mockResolvedValueOnce(loaded).mockResolvedValueOnce({ ...loaded, profile }).mockResolvedValueOnce(ok);
+    await mount();
+    const field = (id: string) => view.root.findByProps({ testID: 'provider-' + id }).props;
+    await act(async () => field('edit-custom-gw').onPress());
+    expect(field('models-input').value).toBe('preferred, backup');
+    expect(field('apikey-input').value).toBe('');
+    expect(view.root.findByProps({ title: '认证头' }).props.value).toBe('x-api-key');
+    await act(async () => field('save-btn').onPress());
+    expect(rpc.mock.calls[1][2]).toMatchObject({ action: 'save', payload: {
+        id: 'custom-gw', defaultModel: 'preferred', models: ['preferred', 'backup'], bindToHarness: 'claude',
+        apiKey: undefined, headerStyle: 'x-api-key', disableServerWebSearch: true,
+    } });
+    await act(async () => field('apikey-input').onChangeText('fixture-draft'));
+    await act(async () => view.root.findByProps({ title: '选择执行机' }).props.onSelect('machine:B'));
+    expect(field('apikey-input').value).toBe('');
+    expect(view.root.findAllByProps({ title: '认证头' })).toHaveLength(0);
+    expect(view.root.findAllByProps({ title: '协议' })).toHaveLength(0);
 });

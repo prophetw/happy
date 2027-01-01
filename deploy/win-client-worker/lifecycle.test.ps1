@@ -43,6 +43,12 @@ try {
     if (@(Get-ChildItem $root -Filter '*.lnk').Count -ne 1 -or -not (Test-Path "$root\Happy.lnk")) { throw 'shortcut isolation' }
     $s = Inspect-HappyInstanceProcesses $root
     if ($s.WorkerProcesses.Count -or $s.LauncherProcesses.Count) { throw 'stale PID accepted' }
+    $queued = @{ WorkerProcesses = @(@{ProcessId=$PID + 1}); ActiveTaskProcesses = @() }
+    @{pid=$PID + 1; inFlightCount=1; executions=@{}} | ConvertTo-Json | Set-Content "$root\state\dot-status.json"
+    if (-not (Test-HappyActiveTasks $root $queued)) { throw 'queued task without session missed' }
+    @{pid=$PID + 1; inFlightCount=0; executions=@{}} | ConvertTo-Json | Set-Content "$root\state\dot-status.json"
+    if (Test-HappyActiveTasks $root $queued) { throw 'completed task counted' }
+    Remove-Item -LiteralPath "$root\state\dot-status.json"
     $s.ActiveTaskProcesses = @($PID)
     if (-not (Test-HappyActiveTasks $root $s)) { throw 'active task missed' }
     $blocked = $false

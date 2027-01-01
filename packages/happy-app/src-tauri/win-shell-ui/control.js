@@ -49,7 +49,7 @@
   function showConfirm(action, message) {
     pendingConfirmAction = action;
     const uninstall = action === 'uninstall';
-    $('confirmTitle').textContent = uninstall ? '确认卸载此安装目录的 Happy？' : '检测到进行中的活动任务';
+    $('confirmTitle').textContent = uninstall ? '确认卸载此安装目录的 Happy？' : '确认中断本机任务或会话？';
     $('btnConfirmProceed').textContent = uninstall ? '确认卸载并保留数据' : '我已确认，继续执行';
     $('confirmMessage').textContent = message || '存在进行中的活动任务，请确认是否继续操作。';
     $('confirmBanner').classList.remove('hidden');

@@ -34,6 +34,15 @@ describe('Windows trusted update panel', () => {
     expect(fields.btnInstallUpdate.classes.has('hidden')).toBe(true);
     expect(fields.updateMessage.textContent).toContain('签名无效');
     expect(fields.currentBuild.textContent).toContain('11');
+    const status = activeCount => events['desktop:status-updated']({payload: {
+      config: {runtimeMode:'windows', installedBuildNumber:11}, connection:'online',
+      activeTasks: {activeCount, daemonSessionCount:1},
+    }});
+    status(1);
+    expect(fields.stTasks.textContent).toBe('1');
+    status(0);
+    expect(fields.stTasks.textContent).toBe('0');
+    expect(invoke.mock.calls.filter(([cmd]) => cmd === 'get_desktop_status')).toHaveLength(1);
     update = {status:'update_available', latestBuild:12, latestVersion:'0.5.0', message:'已验证'};
     events['desktop:trigger-update-check']();
     await flush();

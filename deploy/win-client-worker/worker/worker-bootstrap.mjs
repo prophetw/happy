@@ -2639,14 +2639,19 @@ async function watchLocalDot(cfg, stateDir, registration, happyHome, signal) {
   const root = (reused.exactMachineMatch || reused.uniqueDirMatch)?.root || join(stateDir, 'dots', expectedHash);
   try {
     mkdirSync(root, { recursive: true, mode: 0o700 });
-    writeFileSync(join(root, 'dot-binding.json'), JSON.stringify({
+    const path = join(root, 'dot-binding.json');
+    const previous = await readPrivateJson(path);
+    const fields = {
       userID: registration.userID,
       machineID: registration.machineID,
       workerID: registration.id,
       projectDir: registration.projects[0].directory,
       remoteOrigin: cfg.remoteOrigin,
-      updatedAt: new Date().toISOString(),
-    }, null, 2) + '\n', { mode: 0o600 });
+    };
+    // A relaunch with the same binding is not an edit.
+    if (!previous || Object.entries(fields).some(([key, value]) => previous[key] !== value)) {
+      writeFileSync(path, JSON.stringify({ ...fields, updatedAt: new Date().toISOString() }, null, 2) + '\n', { mode: 0o600 });
+    }
   } catch {}
   const titleSuffix = `${basename(registration.projects[0].directory) || 'workspace'} · ${registration.machineID.slice(0, 8)}`;
   let aclVerified = false;
