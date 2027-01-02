@@ -24,7 +24,6 @@ import { projectJobResponse } from './projection';
 import { ApiError, QueueLedgerError, cancelSchema, sendSchema, checkBoundProjects, taskTitleSchema, type Connection, type WorkerRegistration } from './schema';
 import { canonicalizeCatalogModel, confirmedAgyOptionsSchema, dispatchOptionCatalog, ownerDispatchCatalog, intersectLaunchScope, launchOptionsPolicySchema, optionCatalogSchema, OptionsDenied, policyForCodeBuddyApproval, resolveTaskOptions, taskOptionsSchema, type ConnectionOptions, type LaunchOptionsPolicy, type OptionCatalog, type ResolvedTaskOptions } from './options';
 import { resolveWorkerDirectories, type DirectoryJob } from './directories';
-import { limited } from './dotAccess';
 import { requiredMethods } from './dotProjects';
 import { inspectWorkerHostPath, type HostReadInspectJob } from './hostRead';
 import type { Job } from './gateway';
@@ -1480,8 +1479,7 @@ export class ScopedWorker {
     // Directory preflight has no grant. Verify Control's policy digest and
     // intersect Worker and Control ceilings using the same rules as options.list.
     async directoryCatalog(job: HostReadInspectJob, hostLaunchOptions?: unknown) {
-        const { access, catalogPolicyDigest } = job.command;
-        if (!access || limited(access)) throw new ApiError('DOT_EXECUTOR_NOT_ISOLATED', 403);
+        const { catalogPolicyDigest } = job.command;
         const { launchOptions, machineID, methods } = this.registration;
         let grantOptions: ConnectionOptions | undefined;
         let narrowed = false;

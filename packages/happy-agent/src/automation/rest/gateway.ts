@@ -1,9 +1,9 @@
+import { legacyPolicyKey, migrateDirectories, migration } from './directoryMigration';
 import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
 import { createPublicKey, randomUUID } from 'node:crypto';
 import { ZodError } from 'zod';
 import { hash, type CreateAttempt } from '../journal';
 import { canonicalBody, serviceClientFingerprint, verifyProof, verifyWorkerProof } from './auth';
-import { accessChange, accessClone, assertDirectory, assertExecutor, cloneAccess, dotIdentity, readAccess, writeAccess, rememberRevocation, rememberGrantRevocation, limited } from './dotAccess';
 import { DirectorySelections, resolveDirectoriesSchema } from './directories';
 import {
     HostReadManager,
@@ -12,8 +12,8 @@ import {
     workerHostReadCheckSchema,
 } from './hostRead';
 import { ServiceTokens, isServiceAuthorization } from './serviceTokens';
-import { Grants, persistentDot, withoutCredential, type GrantScopeEdit } from './grants';
-import { DotProjects, directoryRouteID, dispatchSchema, requiredMethods, taskPathSchema, retirementSchema, followSchema, dotReceiptSchema, revokeDotProjectSchema } from './dotProjects';
+import { Grants, withoutCredential, type GrantScopeEdit } from './grants';
+import { DotProjects, directoryRouteID, dispatchSchema, requiredMethods, dotIdentity, taskOptions, retirementSchema, followSchema, dotReceiptSchema, revokeDotProjectSchema } from './dotProjects';
 import { WorkerRegistry } from './workerRegistrations';
 import { MetadataStore } from './store';
 import { projectJobResponse } from './projection';
@@ -109,16 +109,6 @@ export function createGateway(options: GatewayOptions) {
     let workerRegistry: WorkerRegistry;
     try {
         store.migrateKeyDirectories();
-        // Only explicit revocations carry forward. A detached selection is a removed shortcut.
-        if (!store.get('dot-access-migration-v1')) {
-            for (const grant of store.list<import('./hostRead').HostReadGrant>('host-read:')) {
-                if (grant.state === 'revoked') rememberRevocation(store, grant.userID, grant, grant.canonicalDirectory);
-            }
-            for (const grant of store.list<Connection>('dot-grant:')) {
-                if (grant.state === 'revoked') rememberGrantRevocation(store, grant);
-            }
-            store.set('dot-access-migration-v1', { completed: true });
-        }
         workerRegistry = new WorkerRegistry(store, proofs, options.workers, activeWorkers, now);
     } catch (error) { unlock(); throw error; }
     const grants = new Grants(store, activeWorkers, now, options.maxGrantMs, options.clients, serviceConfig?.clients, serviceConfig?.maxGrantMs);
@@ -133,9 +123,9 @@ export function createGateway(options: GatewayOptions) {
     const directories = new DirectorySelections(proofs, now);
     const hostRead = new HostReadManager(store, now);
     // Only simultaneous owner previews share a probe. Each caller still checks the
-    // live ACL before and after the read. Launch preflight never uses this map.
+    // Worker identity before and after the read. Launch preflight never uses this map.
     const previews = new Map<string, ReturnType<typeof hostRead.inspectPath>>();
-    const dotProjects = new DotProjects(grants, now, serviceConfig?.maxGrantMs ?? 0);
+    const dotProjects = new DotProjects(grants);
     const dotAudits = new WeakMap<FastifyRequest, { workspaceId: string; dotId: string; grantID: string }>();
     const principals = new WeakMap<FastifyRequest, string>();
     const timings = new WeakMap<FastifyRequest, DispatchTiming>();
@@ -433,12 +423,8 @@ export function createGateway(options: GatewayOptions) {
         const machines = new Map<string, { worker: WorkerRegistration; connections: Connection[] }>();
         for (const c of grants.ownerConnections(userID)) {
             if (selected && c.machineID !== selected) continue;
-            if (c.state !== 'approved' || (!persistentDot(c) && c.expiresAt <= now())
+            if (c.state !== 'approved' || c.expiresAt <= now()
                 || !c.methods.includes('options.list') || !c.methods.includes('tasks.create')) continue;
-            try { assertExecutor(store, c); } catch (error) {
-                if (error instanceof ApiError && error.code === 'DOT_EXECUTOR_NOT_ISOLATED') continue;
-                throw error;
-            }
             const worker = activeWorkers.find(w => w.userID === userID && w.id === c.workerID && w.machineID === c.machineID);
             if (!worker) continue;
             const group = machines.get(c.machineID) ?? { worker, connections: [] };
@@ -449,7 +435,7 @@ export function createGateway(options: GatewayOptions) {
         return [...machines.values()].map(({ worker, connections }) => {
             connections.sort((a, b) => a.id.localeCompare(b.id));
             const revision = hash(canonicalBody([worker, connections.map(c => ({
-                ...withoutCredential(c), name: undefined, expiresAt: persistentDot(c) ? undefined : c.expiresAt,
+                ...withoutCredential(c), name: undefined, expiresAt: c.expiresAt,
             }))]));
             return { worker, connections, revision, online: workerOnline(worker.id) };
         });
@@ -493,7 +479,7 @@ export function createGateway(options: GatewayOptions) {
     app.get<{ Params: { id: string } }>(`${base}/connections/:id/dispatch-catalog`, async (req, reply) => {
         const owned = grants.owner(identifier.parse(req.params.id), await owner(req));
         if (grants.retired(owned)) throw new ApiError('PROJECT_ACCESS_RETIRED', 410);
-        const c = persistentDot(owned) ? grants.active(owned.id) : owned;
+        const c = owned;
         const { machineID } = taskOptionsQuerySchema.parse(req.query);
         if (machineID !== c.machineID) throw new ApiError('SCOPE_DENIED', 403);
         grants.checkMethod(c, 'options.list');
@@ -519,8 +505,7 @@ export function createGateway(options: GatewayOptions) {
             ...(c.credentialMode === 'service-token-v1' && worker?.launchOptions?.allowCodeBuddyApproval
                 && worker.launchOptions.agents.some(a => a.agent === 'codebuddy') && (!c.options || c.options.agents.some(a => a.agent === 'codebuddy'))
                 ? { canEditCodeBuddyLaunch: true } : {}),
-            ...(c.credentialMode === 'service-token-v1' && serviceTokens ? { serviceToken: c.dotOwnerPath && persistentDot(c)
-                ? { issued: true, issuedAt: c.createdAt, expiresAt: c.expiresAt } : serviceTokens.metadata(c.id) } : {}),
+            ...(!c.dotBinding && c.credentialMode === 'service-token-v1' && serviceTokens ? { serviceToken: serviceTokens.metadata(c.id) } : {}),
             workerName: worker?.name,
             disclosure: '控制组件可见批准范围内的指令与结果；Happy 账号密钥留在用户机器。撤权不自动停止已运行任务。' });
     });
@@ -617,36 +602,6 @@ export function createGateway(options: GatewayOptions) {
         if (!pathWorkers.has(id)) throw new ApiError('WORKER_HOST_READ_UPGRADE_REQUIRED', 426);
         return worker;
     }
-    app.get(`${base}/dot-access`, async req => {
-        const userID = await owner(req);
-        limit(`dot-access:${userID}`, 120);
-        const scope = dotIdentity.parse(req.query);
-        return ok({ userID, workers: activeWorkers.filter(w => w.userID === userID).map(w => ({
-            machineID: w.machineID, name: w.name, online: workerOnline(w.id),
-            ...readAccess(store, userID, { ...scope, machineID: w.machineID }),
-        })) });
-    });
-    app.post(`${base}/dot-access`, async req => {
-        const userID = await owner(req);
-        limit(`dot-access-write:${userID}`, 30);
-        const input = accessChange.parse(req.body);
-        const worker = activeWorkers.find(w => w.machineID === input.machineID && w.userID === userID);
-        if (!worker) throw new ApiError('SCOPE_DENIED', 403);
-        if (readAccess(store, userID, input).revision !== input.revision) throw new ApiError('DOT_ACCESS_CHANGED', 409);
-        // Validate only explicitly chosen paths. No listing, scan or task is requested.
-        for (const path of input.roots ?? []) {
-            const inspected = await hostRead.inspectPath(ownerWorker(userID, worker.id, input.machineID), userID, path);
-            if (inspected.canonicalDirectory !== path) throw new ApiError('DOT_DIRECTORY_DENIED', 403);
-        }
-        if (!activeWorkers.includes(worker)) throw new ApiError('WORKER_IDENTITY_CHANGED', 403);
-        return ok(writeAccess(store, userID, input));
-    });
-    app.post(`${base}/dot-access/clone`, async req => {
-        const userID = await owner(req);
-        limit(`dot-access-clone:${userID}`, 60);
-        const input = accessClone.parse(req.body);
-        return ok(cloneAccess(store, userID, input));
-    });
     app.get(`${base}/host-read/machines`, async req => {
         const userID = await owner(req);
         limit(`host-read-machines:${userID}`, 120);
@@ -666,7 +621,6 @@ export function createGateway(options: GatewayOptions) {
                     ...(w.projects[0]?.directory ? { defaultDirectory: w.projects[0].directory } : {}),
                     ...(w.directorySelection?.roots ? { directoryRoots: w.directorySelection.roots } : {}),
                     taskBlocker: !workerOnline(w.id) ? 'WORKER_UNAVAILABLE'
-                        : limited(readAccess(store, userID, { ...scope, machineID: w.machineID })) ? 'DOT_EXECUTOR_NOT_ISOLATED'
                         : !pathWorkers.has(w.id) || !hostReadWorkers.has(w.id) ? 'WORKER_HOST_READ_UPGRADE_REQUIRED'
                         : !requiredMethods.every(m => w.methods.includes(m)) ? 'DOT_PROJECT_METHODS_UNAVAILABLE' : null,
                 }),
@@ -695,60 +649,39 @@ export function createGateway(options: GatewayOptions) {
         dotAudits.set(req, { workspaceId: revoked.workspaceId, dotId: revoked.dotId, grantID: revoked.id });
         return ok(revoked);
     });
-    function requireDotProjects() {
-        if (!serviceConfig || !options.serviceTokenMcp) throw new ApiError('DOT_PROJECT_SERVICE_UNAVAILABLE', 503);
-    }
     app.get(`${base}/dot-projects/options`, async req => {
         const userID = await owner(req);
-        requireDotProjects();
         const catalog = dotProjects.options(userID, workerOnline);
         return ok({ ...catalog, workers: catalog.workers.map(w => ({ ...w, ownerPaths: true })) });
     });
     // No grant, credential, session or task is created by option discovery.
-    const taskOptions = taskPathSchema.omit({ grantID: true, credentialDigest: true }).extend({
-        directory: taskPathSchema.shape.directory.optional(),
-    });
     app.post(`${base}/dot-projects/task-options`, async req => {
         const userID = await owner(req);
-        requireDotProjects();
         limit(`dot-task-options:${userID}`, 60);
         const input = taskOptions.parse(req.body);
         const worker = ownerWorker(userID, input.workerID, input.machineID);
-        const access = readAccess(store, userID, input);
-        if (input.directory !== undefined) assertDirectory(access, input.directory);
-        if (limited(access)) throw new ApiError('DOT_EXECUTOR_NOT_ISOLATED', 403);
         if (!requiredMethods.every(m => worker.methods.includes(m))) throw new ApiError('DOT_PROJECT_METHODS_UNAVAILABLE', 403);
-        const key = hash(canonicalBody([userID, input, access, worker.launchOptions ?? null]));
+        const key = hash(canonicalBody([userID, input, worker.launchOptions ?? null]));
         let pending = previews.get(key);
         if (!pending) {
-            pending = hostRead.inspectPath(worker, userID, input.directory, access, true)
+            pending = hostRead.inspectPath(worker, userID, input.directory, true)
                 .finally(() => previews.delete(key));
             previews.set(key, pending);
         }
         const result = await pending;
-        if (ownerWorker(userID, input.workerID, input.machineID) !== worker
-            || readAccess(store, userID, input).revision !== access.revision) throw new ApiError('DOT_ACCESS_CHANGED', 409);
+        if (ownerWorker(userID, input.workerID, input.machineID) !== worker) throw new ApiError('WORKER_IDENTITY_CHANGED', 409);
         if (input.directory !== undefined && input.directory !== result.canonicalDirectory) throw new ApiError('PROJECT_PATH_CHANGED', 403);
         if (!result.catalog) throw new ApiError('UNSUPPORTED_VERSION', 426);
         return ok({ ...input, catalog: result.catalog });
     });
-    app.post(`${base}/dot-projects/task-path`, async req => {
-        const userID = await owner(req);
-        requireDotProjects();
-        limit(`dot-task-path:${userID}`, 60);
-        const input = taskPathSchema.parse(req.body);
-        const worker = ownerWorker(userID, input.workerID, input.machineID);
-        dotAudits.set(req, { workspaceId: input.workspaceId, dotId: input.dotId, grantID: input.grantID });
-        const access = readAccess(store, userID, input);
-        assertDirectory(access, input.directory);
-        if (limited(access)) throw new ApiError('DOT_EXECUTOR_NOT_ISOLATED', 403);
-        const { canonicalDirectory } = await hostRead.inspectPath(worker, userID, input.directory, access);
-        if (input.directory !== canonicalDirectory) throw new ApiError('PROJECT_PATH_CHANGED', 403);
-        const projectID = worker.projects.find(p => p.directory === canonicalDirectory)?.id ?? directoryProjectID(canonicalDirectory);
-        return ok(dotProjects.taskPath(userID, worker, input, projectID));
-    });
     // The authenticated workspace supplies the exact preflight snapshot. Never retire other
     // consumers of a shared registration, even if a label or directory happens to match.
+    app.post(`${base}/dot-projects/migrate-directories`, async req => {
+        const userID = await owner(req), input = migration.parse(req.body);
+        const ids = new Set(input.entries.map(e => e.grantID));
+        if ([...jobs.values()].some(j => ids.has(j.grantID) && j.timer)) throw new ApiError('PROJECT_JOB_IN_FLIGHT', 409);
+        return ok(migrateDirectories(store, userID, req.headers.origin ?? origin, input));
+    });
     app.post(`${base}/dot-projects/retire`, async req => {
         const userID = await owner(req);
         const { entries, workspaceId, apply } = retirementSchema.parse(req.body);
@@ -766,7 +699,7 @@ export function createGateway(options: GatewayOptions) {
             if (!c.dotBinding) clients.add(c.clientID);
             if (c.dotContinuation && !row.continuation) throw new ApiError('PROJECT_IDENTITY_CHANGED', 409);
             if (row.continuation) {
-                if (!persistentDot(c) && !(c.state === 'revoked' && c.dotContinuation))
+                if (!(c.state === 'approved' && c.dotPersistent && c.dotCredentialDigest) && !(c.state === 'revoked' && c.dotContinuation))
                     throw new ApiError('GRANT_REVOKED', 403);
                 grants.continuation(c, 'sessions.status', now() + 60000);
             }
@@ -782,8 +715,6 @@ export function createGateway(options: GatewayOptions) {
         }
         return ok({ applied: apply, count: batch.length, continuations: batch.filter(row => row.continuation).length });
     });
-    // Only the current account can follow a recorded session. Never accept a create
-    // command, a replacement target or a bearer on this route.
     app.post(`${base}/dot-projects/dispatch`, async (req, reply) => {
         const userID = await owner(req), input = dispatchSchema.parse(req.body);
         const { grantID, workspaceId, dotId, machineID, method, params } = input;
@@ -797,7 +728,7 @@ export function createGateway(options: GatewayOptions) {
                 || directoryRouteID(req.headers.origin ?? origin, input) !== grantID
                 || (worker.projects.find(p => p.directory === input.directory)?.id ?? directoryProjectID(input.directory)) !== input.projectID)
                 throw new ApiError('SCOPE_DENIED', 403);
-            const result = await hostRead.inspectPath(worker, userID, input.directory, readAccess(store, userID, input), true);
+            const result = await hostRead.inspectPath(worker, userID, input.directory, true);
             if (result.canonicalDirectory !== input.directory || ownerWorker(userID, worker.id, machineID) !== worker || !result.catalog)
                 throw new ApiError('PROJECT_PATH_CHANGED', 403);
             return ok({ ...result.catalog, machineID });
@@ -814,6 +745,7 @@ export function createGateway(options: GatewayOptions) {
         const c = dotProjects.dispatch(userID, worker, input, req.headers.origin ?? origin);
         return follow(c, method, params, reply);
     });
+    // Follow only the recorded session for the original owner. No creates.
     app.post(`${base}/dot-projects/follow`, async (req, reply) => {
         const userID = await owner(req), input = followSchema.parse(req.body);
         limit(`dot-session-follow:${userID}`, 240);
@@ -844,7 +776,6 @@ export function createGateway(options: GatewayOptions) {
     // recorded request, without any mutation attempt, withdrawal or re-offer.
     app.post(`${base}/dot-projects/receipt`, async req => {
         const userID = await owner(req);
-        requireDotProjects();
         limit(`dot-project-receipt:${userID}`, 240);
         const input = dotReceiptSchema.parse(req.body);
         const { grantID, dotId, workspaceId, requestID, method } = input;
@@ -1136,9 +1067,10 @@ export function createGateway(options: GatewayOptions) {
     });
     // Only authenticated Workers see the host ceiling. Keep the grant wire shape for older Workers.
     const workerGrant = (c: Connection, registration: Registration) => {
-        const access = c.dotBinding && (!c.dotOwnerPath || c.dotCredentialDigest) ? readAccess(store, c.userID, { ...c.dotBinding, machineID: c.machineID }) : undefined;
-        return { ...ok({ ...withoutCredential(c), ...(access?.revision && { dotAccessRevision: access.revision }),
-            ...(access && limited(access) && { dotReceiptOnly: true }) }),
+        // Existing queue fingerprints can include the pre-migration revision.
+        const revision = c.dotBinding && !c.dotAccessRevision && !store.get('dot-target:' + c.id)
+            ? store.get<{ revision: number }>(legacyPolicyKey(c.userID, c.dotBinding.workspaceId, c.dotBinding.dotId, c.machineID))?.revision : undefined;
+        return { ...ok({ ...withoutCredential(c), ...(revision && { dotAccessRevision: revision }) }),
             launchOptions: (registration as WorkerRegistration).launchOptions ?? null };
     };
     // Queue authorization outlives the short-lived transport job, never the grant.

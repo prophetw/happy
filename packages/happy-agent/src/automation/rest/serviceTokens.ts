@@ -1,7 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import { ApiError, identifier, type Connection, type ServiceClientRegistration } from './schema';
-import { dotClient, type Grants } from './grants';
+import { type Grants } from './grants';
 import type { MetadataStore } from './store';
 
 const recordSchema = z.object({ version: z.literal(1), connectionID: identifier, clientID: identifier, userID: identifier,
@@ -63,15 +63,7 @@ export class ServiceTokens {
         const match = /^Bearer (hsvc1\.([A-Za-z0-9_-]{1,128})\.[A-Za-z0-9_-]{43})$/.exec(header);
         if (!match) throw new ApiError('INVALID_SERVICE_TOKEN', 401);
         const record = this.record(match[2]);
-        if (!record) {
-            // Managed grants persist consent and the digest in one atomic record.
-            const c = this.store.get<Connection>(`dot-grant:${match[2]}`);
-            if (!c?.dotOwnerPath || !c.dotBinding || !c.dotCredentialDigest || !/^[a-f0-9]{64}$/.test(c.dotCredentialDigest)
-                || !timingSafeEqual(digest(match[1]), Buffer.from(c.dotCredentialDigest, 'hex'))) throw new ApiError('INVALID_SERVICE_TOKEN', 401);
-            this.grants.active(c.id, c.clientID, 'authenticate');
-            this.touch(c.id);
-            return { registration: dotClient(c.userID, c.dotBinding), grantID: c.id };
-        }
+        if (!record) throw new ApiError('INVALID_SERVICE_TOKEN', 401);
         if (!timingSafeEqual(digest(match[1]), Buffer.from(record.digest, 'hex'))) throw new ApiError('INVALID_SERVICE_TOKEN', 401);
         const c = this.grants.active(record.connectionID, record.clientID);
         const registration = this.clients.find(client => client.id === record.clientID && client.userID === record.userID);

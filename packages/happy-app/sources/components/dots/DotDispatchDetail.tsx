@@ -59,7 +59,7 @@ const LEGACY_SOURCE_LABELS: Record<string, string> = {
     defaults: '本 Dot', worker: 'Worker 默认', ambient: '既有授权', tool: '来源未知',
 };
 const SPEED_LABELS: Record<string, string> = { fast: 'Fast（快速）', standard: '标准速度' };
-const MODE_LABELS: Record<string, string> = { legacy: '原授权目录', worktree: '独立工作树' };
+const MODE_LABELS: Record<string, string> = { legacy: '原工作目录', worktree: '独立工作树' };
 const TASK_STATUS_LABELS: Record<string, string> = {
     queued: '排队中', 'waiting-resource': '等待资源', preparing: '准备中', creating: '创建会话中', created: '已创建',
     running: '执行中', observing: '观察中', awaiting_user: '等待处理', canceling: '取消中', blocked: '已阻塞',

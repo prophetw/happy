@@ -1,5 +1,6 @@
 import { resolveDirectoriesSchema, directoryResultSchema } from './directories';
-import { retirementSchema, followSchema, dotReceiptSchema, revokeDotProjectSchema } from './dotProjects';
+import { migration } from './directoryMigration';
+import { taskOptions, dispatchSchema, retirementSchema, followSchema, dotReceiptSchema, revokeDotProjectSchema } from './dotProjects';
 import { identifier } from './schema';
 import { z } from 'zod';
 import { remoteRefQuerySchema } from './remoteRefSchema';
@@ -19,8 +20,11 @@ function operation(path: string, verb: string, operationId: string, security: st
 }
 operation('/connections','post','requestConnection','ClientProof','Create pending consent only; no access until explicit approval.',scopeSchema);
 operation('/dot-projects/options','get','dotProjectOptions','OwnerBearer','List registered machines and shortcut candidates without checking leases.');
-operation('/dot-projects/retire','post','retireDotProjects','OwnerBearer','Validate exact identities and retire obsolete project grants without changing directory policy.',retirementSchema);
-operation('/dot-projects/follow','post','followDotSession','OwnerBearer','Read receipts or continue the original recorded session within its current directory policy.',followSchema);
+operation('/dot-projects/task-options','post','previewDotTask','OwnerBearer','Preview Worker capabilities without registering a target.',taskOptions);
+operation('/dot-projects/dispatch','post','dispatchDotTask','OwnerBearer','Dispatch by workspace, Dot, machine and absolute directory. Only task creation can register a durable target.',dispatchSchema);
+operation('/dot-projects/migrate-directories','post','migrateDotDirectories','OwnerBearer','Compare the supplied workspace records and checksums. Set apply to false for a read-only preflight.',migration);
+operation('/dot-projects/retire','post','retireDotProjects','OwnerBearer','Validate exact identities and retire obsolete project grants while preserving original receipts.',retirementSchema);
+operation('/dot-projects/follow','post','followDotSession','OwnerBearer','Read receipts or continue the original recorded session for the original workspace, Dot and machine.',followSchema);
 operation('/dot-projects/receipt','post','dotProjectReceipt','OwnerBearer','Read only a recorded request of a detached managed grant. Match the original workspace, Dot, grant and session. Explicit revocation disables this route.',dotReceiptSchema);
 operation('/dot-projects/revoke','post','revokeDotProject','OwnerBearer','Revoke the exact managed grant, including a binding still in transit. Existing running sessions retain their native lifecycle. detach=true permits the account owner to consult prior receipts only.',revokeDotProjectSchema);
 operation('/connections','get','listConnections','OwnerBearer','Same-origin owner approval UI only; never an automation API credential. Service grants include serviceToken metadata (issued/issuedAt/expiresAt and lastUsedAt, the last successful bearer authentication persisted at most once per minute).');

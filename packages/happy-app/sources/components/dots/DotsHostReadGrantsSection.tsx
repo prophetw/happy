@@ -25,7 +25,6 @@ export function DotsHostReadGrantsSection({ sessionId, dotId, current }: Props) 
     const [grants, setGrants] = React.useState<HostReadGrant[]>([]);
     const [loading, setLoading] = React.useState(false);
     const [revokingId, setRevokingId] = React.useState<string | null>(null);
-    const [showHistory, setShowHistory] = React.useState(false);
     const [error, setError] = React.useState<string | null>(null);
     const [notice, setNotice] = React.useState<string | null>(null);
     const epoch = React.useRef(0);
@@ -37,7 +36,7 @@ export function DotsHostReadGrantsSection({ sessionId, dotId, current }: Props) 
         setError(null);
         try {
             await sync.ensureSessionReady(sessionId);
-            const data = await listDotHostRead(sessionId, { ...(dotId ? { dotId } : {}), includeInactive: true });
+            const data = await listDotHostRead(sessionId, { ...(dotId ? { dotId } : {}), includeInactive: false });
             if (version !== epoch.current || !current()) return;
             setGrants(data.grants);
             if (data.controlWarning) {
@@ -79,19 +78,12 @@ export function DotsHostReadGrantsSection({ sessionId, dotId, current }: Props) 
     }, [revokingId, current, sessionId, load]);
 
     const activeGrants = grants.filter(g => g.state === 'active');
-    const inactiveGrants = grants.filter(g => g.state !== 'active');
-    const visibleGrants = showHistory ? grants : activeGrants;
 
     const c = theme.colors;
     const body = { color: c.text, fontSize: 13, lineHeight: 20 };
     const muted = { color: c.textSecondary, fontSize: 12, lineHeight: 18 };
 
-    if (!error && !notice && !activeGrants.length && !showHistory) {
-        return inactiveGrants.length ? <Pressable accessibilityRole="button" accessibilityLabel="查看已过期或已撤销记录"
-            onPress={() => setShowHistory(true)} style={{ minHeight: 44, justifyContent: 'center' }}>
-            <Text style={{ color: c.textLink, fontSize: 13 }}>临时只读授权历史（{inactiveGrants.length}）</Text>
-        </Pressable> : null;
-    }
+    if (!error && !notice && !activeGrants.length) return null;
     return (
         <View
             testID="dots-host-read-grants-section"
@@ -114,18 +106,6 @@ export function DotsHostReadGrantsSection({ sessionId, dotId, current }: Props) 
                     </Text>
                 </View>
                 <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
-                    {inactiveGrants.length > 0 && (
-                        <Pressable
-                            accessibilityRole="button"
-                            accessibilityLabel={showHistory ? '隐藏已过期或已撤销记录' : '查看已过期或已撤销记录'}
-                            onPress={() => setShowHistory(v => !v)}
-                            style={{ minHeight: 36, paddingHorizontal: 10, borderRadius: 8, backgroundColor: c.surface, justifyContent: 'center' }}
-                        >
-                            <Text style={{ color: c.text, fontSize: 12 }}>
-                                {showHistory ? '收起历史' : `查看历史 (${inactiveGrants.length})`}
-                            </Text>
-                        </Pressable>
-                    )}
                     <Pressable
                         testID="dots-host-read-refresh-btn"
                         accessibilityRole="button"
@@ -144,7 +124,7 @@ export function DotsHostReadGrantsSection({ sessionId, dotId, current }: Props) 
 
             {loading && grants.length === 0 ? (
                 <ActivityIndicator />
-            ) : visibleGrants.length === 0 ? (
+            ) : activeGrants.length === 0 ? (
                 <Text style={muted}>
                     {dotId
                         ? '此 Dot 没有生效中的临时授权。'
@@ -152,14 +132,9 @@ export function DotsHostReadGrantsSection({ sessionId, dotId, current }: Props) 
                 </Text>
             ) : (
                 <View style={{ gap: 8 }}>
-                    {visibleGrants.map(grant => {
-                        const isActive = grant.state === 'active';
+                    {activeGrants.map(grant => {
                         const isRevoking = revokingId === grant.id;
-                        const statusLabel = grant.state === 'active'
-                            ? `生效中 · ${formatHostReadRemaining(grant.remainingMs)}`
-                            : grant.state === 'revoked'
-                                ? '已撤销'
-                                : '已过期';
+                        const statusLabel = `生效中 · ${formatHostReadRemaining(grant.remainingMs)}`;
                         return (
                             <View
                                 key={grant.id}
@@ -177,7 +152,7 @@ export function DotsHostReadGrantsSection({ sessionId, dotId, current }: Props) 
                                     <Text selectable style={{ ...body, fontFamily: 'monospace', fontWeight: '600', flexShrink: 1 }}>
                                         {grant.canonicalDirectory}
                                     </Text>
-                                    <Text style={{ color: isActive ? c.text : c.textSecondary, fontSize: 12, fontWeight: '600' }}>
+                                    <Text style={{ color: c.text, fontSize: 12, fontWeight: '600' }}>
                                         {statusLabel}
                                     </Text>
                                 </View>
@@ -188,30 +163,28 @@ export function DotsHostReadGrantsSection({ sessionId, dotId, current }: Props) 
                                     签发：{new Date(grant.createdAt).toLocaleString()} · 到期：{new Date(grant.expiresAt).toLocaleString()}
                                     {grant.lastUsedAt ? ` · 最近使用：${new Date(grant.lastUsedAt).toLocaleString()}` : ''}
                                 </Text>
-                                {isActive && (
-                                    <View style={{ flexDirection: 'row', paddingTop: 2 }}>
-                                        <Pressable
-                                            testID={`dots-host-read-revoke-${grant.id}`}
-                                            accessibilityRole="button"
-                                            accessibilityLabel={`撤销只读目录授权 ${grant.canonicalDirectory}`}
-                                            disabled={isRevoking}
-                                            onPress={() => void handleRevoke(grant)}
-                                            style={{
-                                                minHeight: 36,
-                                                paddingHorizontal: 12,
-                                                borderRadius: 8,
-                                                borderWidth: 1,
-                                                borderColor: c.warningCritical,
-                                                justifyContent: 'center',
-                                                opacity: isRevoking ? 0.6 : 1,
-                                            }}
-                                        >
-                                            <Text style={{ color: c.warningCritical, fontSize: 12, fontWeight: '600' }}>
-                                                {isRevoking ? '正在撤销…' : '撤销授权'}
-                                            </Text>
-                                        </Pressable>
-                                    </View>
-                                )}
+                                <View style={{ flexDirection: 'row', paddingTop: 2 }}>
+                                    <Pressable
+                                        testID={`dots-host-read-revoke-${grant.id}`}
+                                        accessibilityRole="button"
+                                        accessibilityLabel={`撤销只读目录授权 ${grant.canonicalDirectory}`}
+                                        disabled={isRevoking}
+                                        onPress={() => void handleRevoke(grant)}
+                                        style={{
+                                            minHeight: 36,
+                                            paddingHorizontal: 12,
+                                            borderRadius: 8,
+                                            borderWidth: 1,
+                                            borderColor: c.warningCritical,
+                                            justifyContent: 'center',
+                                            opacity: isRevoking ? 0.6 : 1,
+                                        }}
+                                    >
+                                        <Text style={{ color: c.warningCritical, fontSize: 12, fontWeight: '600' }}>
+                                            {isRevoking ? '正在撤销…' : '撤销授权'}
+                                        </Text>
+                                    </Pressable>
+                                </View>
                             </View>
                         );
                     })}

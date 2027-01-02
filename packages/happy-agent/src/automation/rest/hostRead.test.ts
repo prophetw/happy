@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { generateKeyPairSync, randomUUID } from 'node:crypto';
 import { MetadataStore } from './store';
-import { assertDirectory, readAccess, writeAccess } from './dotAccess';
 import { createGateway } from './gateway';
 import { ProofClient } from './client';
 import { HTTPWorkerRunner } from './worker';
@@ -111,7 +110,7 @@ describe('hostRead: path policy and Control+Worker security boundaries', () => {
         expect(inspectWorkerHostPath(reg, makeJob(parent), Date.now, { homeDir: fakeHome })).toEqual({ canonicalDirectory: parent });
     });
 
-    it('keeps revoked directories denied until the owner explicitly restores access', () => {
+    it('revokes the selected grant without creating a directory policy', () => {
         const store = new MetadataStore(makeTempDir());
         const manager = new HostReadManager(store);
         const scope = { workspaceId: randomUUID(), dotId: randomUUID(), machineID: 'machine-a' };
@@ -121,10 +120,6 @@ describe('hostRead: path policy and Control+Worker security boundaries', () => {
         expect(() => manager.revokeGrant('b', id)).toThrow('NOT_FOUND');
         expect(manager.revokeGrant('a', id).state).toBe('revoked');
         expect(manager.listGrants('a')[0].state).toBe('revoked');
-        const access = readAccess(store, 'a', scope);
-        expect(() => assertDirectory(access, join(path, 'child'))).toThrow('DOT_DIRECTORY_DENIED');
-        expect(writeAccess(store, 'a', { ...scope, revision: access.revision, roots: null }).denied).toEqual([path]);
-        expect(writeAccess(store, 'a', { ...scope, revision: access.revision + 1, roots: null, restoreDirectory: path }).denied).toEqual([]);
     });
 
     it('enforces full Control Gateway + Outbound Signed Worker lifecycle: auth and directory access', async () => {
@@ -191,12 +186,8 @@ describe('hostRead: path policy and Control+Worker security boundaries', () => {
         for (const route of ['investigate', 'scans', 'inspect-path', 'grants']) {
             expect((await ownerReq('owner-a', 'POST', '/host-read/' + route, {})).status).toBe(404);
         }
-        const scope = { workspaceId: randomUUID(), dotId: randomUUID(), machineID: workerReg.machineID };
-        const set = (token: string, revision: number) => ownerReq(token, 'POST', '/dot-access', { ...scope, roots: [targetDir], revision });
-        expect((await set('owner-b', 0)).status).toBe(403);
-        const saved = await set('owner-a', 0);
-        expect(saved.json.data.roots).toEqual([targetDir]);
-        expect((await set('owner-a', 0)).status).toBe(409);
+        expect((await ownerReq('owner-a', 'POST', '/dot-access', {})).status).toBe(404);
+        expect((await ownerReq('owner-a', 'POST', '/dot-access/clone', {})).status).toBe(404);
     });
 
     it('intersects Control and Worker launchOptions on unbound directory task-options without widening or blocking other executors', async () => {
@@ -231,7 +222,6 @@ describe('hostRead: path policy and Control+Worker security boundaries', () => {
             workerPolicy: NonNullable<WorkerRegistration['launchOptions']>;
             hostPolicy: NonNullable<WorkerRegistration['launchOptions']>;
             methods?: string[];
-            restrictDir?: string;
             targetDir?: string;
             omitHostLaunchOptions?: boolean;
             tamperDigest?: boolean;
@@ -304,10 +294,6 @@ describe('hostRead: path policy and Control+Worker security boundaries', () => {
                 await new Promise(r => setTimeout(r, 25));
             }
             const scope = { workspaceId: randomUUID(), dotId: randomUUID() };
-            if (opts.restrictDir) {
-                const saved = await ownerReq('POST', '/dot-access', { ...scope, machineID: workerReg.machineID, roots: [opts.restrictDir], revision: 0 });
-                expect(saved.status).toBe(200);
-            }
             const res = await ownerReq('POST', '/dot-projects/task-options', {
                 ...scope, machineID: workerReg.machineID, workerID: workerReg.id, directory: targetDir,
             });
@@ -362,18 +348,6 @@ describe('hostRead: path policy and Control+Worker security boundaries', () => {
         });
         expect(tampered.res.status).toBe(403);
         expect(tampered.res.json.error.code).toBe('LAUNCH_POLICY_MISMATCH');
-
-        // 5. Real directory restriction still enforced
-        const allowedRoot = makeTempDir('host-read-allowed-root-');
-        const deniedDir = makeTempDir('host-read-denied-dir-');
-        const restricted = await runScenario({
-            workerPolicy: { version: 1, agents: [{ agent: 'codex', modelSource: 'machine', models: [], permissionModes: ['read-only'] }] },
-            hostPolicy: { version: 1, agents: [{ agent: 'codex', modelSource: 'machine', models: [], permissionModes: ['read-only'] }] },
-            restrictDir: allowedRoot,
-            targetDir: deniedDir,
-        });
-        expect(restricted.res.status).toBe(403);
-        expect(restricted.res.json.error.code).toBe('DOT_DIRECTORY_DENIED');
 
         // 6. Older Control omitting launchOptions keeps legacy SCOPE_DENIED contract
         const legacy = await runScenario({

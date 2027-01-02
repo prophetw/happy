@@ -1,4 +1,3 @@
-import { assertDirectory, limited, rememberRevocation, type DotAccess } from './dotAccess';
 import { dispatchModelOptionsSchema } from '@slopus/happy-wire';
 import { codeBuddyOptionsDetailsSchema, optionCatalogSchema, optionCatalogEntrySchema } from './options';
 import { hash } from '../journal';
@@ -98,7 +97,7 @@ export type HostReadGrantView = {
 export type HostReadInspectJob = Job & {
     command: {
         method: 'owner.host-read-inspect';
-        access?: DotAccess;
+        access?: { revision: 0; roots: null; denied: never[] }; // pre-upgrade Worker wire
         catalogPolicyDigest?: string;
         catalogOnly?: true;
         userID: string;
@@ -265,12 +264,6 @@ export function inspectWorkerHostPath(
         throw new ApiError(preVerdict.code, 403);
     }
 
-    const access = job.command.access;
-    if (access && limited(access)) {
-        assertDirectory(access, expanded);
-        if (process.platform !== 'linux') throw new ApiError('DOT_EXECUTOR_NOT_ISOLATED', 403);
-        if (job.command.path.split(/[\\/]/).includes('..')) throw new ApiError('DOT_DIRECTORY_DENIED', 403);
-    }
     let canonical: string;
     try {
         canonical = realpathSync(expanded);
@@ -281,7 +274,6 @@ export function inspectWorkerHostPath(
         throw new ApiError('DIRECTORY_UNAVAILABLE', 403);
     }
 
-    if (access && limited(access) && canonical !== expanded) throw new ApiError('DOT_DIRECTORY_DENIED', 403);
     const postVerdict = evaluateHostReadPathPolicy(canonical, { homeDir: home, extraForbiddenDirs });
     if (!postVerdict.allowed) {
         throw new ApiError(postVerdict.code, 403);
@@ -352,11 +344,11 @@ export class HostReadManager {
         };
     }
 
-    async inspectPath(worker: WorkerRegistration, userID: string, rawPath: string | undefined, access?: DotAccess, options = false): Promise<Inspection> {
+    async inspectPath(worker: WorkerRegistration, userID: string, rawPath: string | undefined, options = false): Promise<Inspection> {
         if (worker.userID !== userID) throw new ApiError('SCOPE_DENIED', 403);
         if (this.pendingInspects.size >= 32) throw new ApiError('RATE_LIMITED', 429);
         const catalogOnly = rawPath === undefined;
-        if (catalogOnly && (!options || !access)) throw new ApiError('HOST_READ_INVALID_PATH', 400);
+        if (catalogOnly && !options) throw new ApiError('HOST_READ_INVALID_PATH', 400);
         const path = catalogOnly ? undefined : rawHostPathSchema.parse(rawPath);
         const id = randomUUID();
         return new Promise<Inspection>((resolve, reject) => {
@@ -370,7 +362,7 @@ export class HostReadManager {
                     userID,
                     machineID: worker.machineID,
                     ...(path !== undefined ? { path } : { catalogOnly: true as const }),
-                    ...(access && { access }),
+                    ...(options && { access: { revision: 0 as const, roots: null, denied: [] } }),
                     ...(options && { catalogPolicyDigest: hash(canonicalBody(worker.launchOptions ?? null)) }),
                 },
             };
@@ -402,7 +394,6 @@ export class HostReadManager {
             throw new ApiError('NOT_FOUND', 404);
         }
         if (grant.state !== 'revoked') {
-            rememberRevocation(this.store, userID, grant, grant.canonicalDirectory);
             grant.state = 'revoked';
             grant.revokedAt = this.now();
             this.store.set(this.grantKey(grant.id), grant);
@@ -413,7 +404,7 @@ export class HostReadManager {
     poll(workerID: string, supportsPolicy = true): HostReadInspectJob | null {
         const currentTime = this.now();
         for (const pending of this.pendingInspects.values()) {
-            if (!supportsPolicy && pending.job.command.access) continue;
+            if (!supportsPolicy && pending.job.command.catalogPolicyDigest) continue;
             if (pending.job.workerID === workerID && !pending.delivered && pending.job.deadline > currentTime) {
                 pending.delivered = true;
                 return pending.job;
