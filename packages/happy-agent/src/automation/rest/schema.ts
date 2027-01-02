@@ -93,6 +93,8 @@ export type Connection = Omit<Scope, 'projectID'> & {
     dotPersistent?: true;
     dotSourceBinding?: string;
     dotDetached?: true;
+    /** Revoked, credential-free identity for an original Dot session only. */
+    dotContinuation?: true;
     dotRenewal?: { requestId: string; digest: string };
     /** Explicit owner edit of an approved service grant. Never accepted from a pairing request. */
     codebuddyLaunch?: CodeBuddyLaunchApproval;

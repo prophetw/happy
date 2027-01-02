@@ -1,6 +1,5 @@
+import { join } from "node:path";
 import { randomBytes, randomUUID } from 'node:crypto';
-import { symlinkSync } from 'node:fs';
-import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { afterEach, expect, it, vi } from 'vitest';
 import { hash } from '../journal';
@@ -27,6 +26,10 @@ function identity({ workspaceId, dotId, grantID }: ReturnType<typeof selection>[
     return { workspaceId, dotId, grantID };
 }
 
+function pathGrant(r: any, { projectID, ...request }: ReturnType<typeof selection>['input']) {
+    return r.ownerRequest('/dot-projects/task-path', 'POST', { ...request, directory: r.project });
+}
+
 it('exposes the live managed Dot grant to its owner without letting a service token inspect hidden choices', async () => {
     const agent = { agent: 'codebuddy', models: ['default', 'native'], permissionModes: ['default'], efforts: [],
         defaultModel: 'default', defaultPermissionMode: 'default', defaultEffort: '' };
@@ -36,8 +39,8 @@ it('exposes the live managed Dot grant to its owner without letting a service to
         dispatchModels: async () => ({ version: 1, agents: [{ agent: 'codebuddy', hiddenModels: agent.models, hiddenEfforts: {} }] }),
     });
     const { input, token } = selection();
-    expect((await r.ownerRequest('/dot-projects/bind', 'POST', input)).status).toBe(200);
     await r.startWorker();
+    expect((await pathGrant(r, input)).status).toBe(200);
     expect((await r.ownerRequest('/dispatch-targets')).body.data.targets).toEqual([
         { connectionID: input.grantID, machineID: 'machineA', name: 'Dot', workerName: 'Fixture worker', online: true },
     ]);
@@ -58,7 +61,10 @@ it('shares a single options RPC, two signed checks and one result across 62 mana
     const ids = [];
     for (let i = 0; i < 62; i++) {
         const { input } = selection();
-        expect((await r.ownerRequest('/dot-projects/bind', 'POST', input)).status).toBe(200);
+        r.gateway.grants.createDot('userA', { workspaceId: input.workspaceId, dotId: input.dotId }, input.grantID,
+            input.credentialDigest, { workerID: 'worker', machineID: 'machineA', scopeVersion: 3, projectIDs: ['projectA'],
+                projects: [{id:'projectA',directory:r.project}], sessionIDs: [], methods: ['tasks.create','options.list'],
+                expiresAt: Date.now() + 60000 }, { ownerPath: true, persistent: true });
         ids.push(input.grantID);
     }
     // Drive just the signed catalog job, excluding the scheduler's background status probes.
@@ -88,221 +94,11 @@ it('shares a single options RPC, two signed checks and one result across 62 mana
     expect(requests('/dispatch-catalog')).toContainEqual(expect.objectContaining({ claimWaitMs: expect.any(Number), workerReportMs: expect.any(Number) }));
 });
 
-it('adopts only the exact live managed selection and keeps a bounded lease across restarts', async () => {
-    let now = Date.now();
-    const r = await setup({ clock: () => now }), { input, token } = selection();
-    const bind = (body: unknown) => r.ownerRequest('/dot-projects/bind', 'POST', body);
-    const saved = (await bind(input)).body.data;
-    const adopt = { ...input, directory:r.project, methods:saved.methods, persistent:true };
-    const query = '/dot-projects/options?workspaceId=' + input.workspaceId + '&dotId=' + input.dotId + '&grantIDs=' + input.grantID;
-    expect((await r.ownerRequest(query)).body.data).toMatchObject({ checks:[saved],persistentGrantIDs:[] });
-    for (const wrong of [{ directory:r.projectB }, { methods:saved.methods.slice(1) }, { credentialDigest:'0'.repeat(64) }])
-        expect((await bind({ ...adopt, ...wrong })).status).toBe(409);
-    expect((await bind({ ...adopt, grantID:randomUUID() })).status).toBe(404);
-    const adopted = (await bind(adopt)).body.data;
-    expect(adopted).toEqual({ ...saved, persistent:true });
-    expect((await bind(input)).body.data).toEqual(saved);
-    expect((await r.ownerRequest(query)).body.data.checks).toEqual([saved]);
-    expect((await r.ownerRequest(query, 'GET', undefined, 'B')).body.data.checks).toEqual([]);
-    now = saved.expiresAt + 31 * 86400000;
-    await r.restartGateway();
-    const current = (await bind(adopt)).body.data;
-    expect(current).toEqual({ ...adopted, expiresAt:now+30*86400000 });
-    expect((await r.ownerRequest(query)).body.data.persistentGrantIDs).toEqual([input.grantID]);
-    const client = new ServiceTokenClient(r.address + '/happy-control/v1', token, { allowLoopback:true });
-    expect((await client.request('GET','/projects')).data.projects).toEqual([{projectID:'projectA',directory:r.project}]);
-    await r.startWorker();
-    const created = await client.request('POST','/tasks',{ machineID:'machineA',projectID:'projectA',requestID:'live' });
-    expect(created.data.state).toBe('confirmed');
-    expect((await r.ownerRequest('/dot-projects/renew','POST',{...identity(input), credentialDigest:input.credentialDigest})).status).toBe(404);
-    expect(JSON.stringify(r.audit)).not.toContain(input.credentialDigest);
-});
-
-it('does not adopt expired, explicitly revoked or downgraded records; legacy renewal is unavailable', async () => {
-    for (const mode of ['expired','revoked','downgraded']) {
-        let now = Date.now();
-        const r=await setup({clock:()=>now}), {input,token}=selection();
-        const initial = mode==='downgraded' ? {...input,persistent:true} : input;
-        const saved=(await r.ownerRequest('/dot-projects/bind','POST',initial)).body.data;
-        if (mode==='revoked') await r.ownerRequest('/dot-projects/revoke','POST',identity(input));
-        if (mode==='downgraded') {
-            const key='dot-grant:'+input.grantID;
-            r.gateway.store.set(key,{...r.gateway.store.get(key),state:'expired'});
-        }
-        now=saved.expiresAt+1;
-        await r.restartGateway();
-        const body={...input,directory:r.project,methods:saved.methods,persistent:true};
-        expect((await r.ownerRequest('/dot-projects/bind','POST',body)).status).toBe(403);
-        expect((await r.ownerRequest('/dot-projects/renew','POST',{...identity(input), requestId:randomUUID(),
-            machineID:input.machineID,projectID:input.projectID,directory:r.project,methods:saved.methods,
-            expectedExpiresAt:saved.expiresAt,credentialDigest:input.credentialDigest})).status).toBe(404);
-        const client=new ServiceTokenClient(r.address+'/happy-control/v1',token,{allowLoopback:true});
-        expect((await client.request('GET','/projects')).ok).toBe(false);
-        expect((await r.ownerRequest('/dot-projects/options?workspaceId='+input.workspaceId+'&dotId='+input.dotId+'&grantIDs='+input.grantID)).body.data.checks).toEqual([]);
-    }
-});
-
-it('binds only one owner-selected project, reconciles a lost response, and isolates the Dot and external grants', async () => {
-    const r = await setup({ multipleProjects: true }), { input, token } = selection();
-    const externalID = await r.connect();
-    const catalog = await r.ownerRequest('/dot-projects/options');
-    expect(catalog.body.data).toMatchObject({ userID: 'userA', workers: [{ machineID: 'machineA',
-        projects: [{ id: 'projectA', directory: r.project }, { id: 'projectB' }, { id: 'projectC' }] }] });
-    expect(JSON.stringify(catalog.body)).not.toContain('sessionIDs');
-    expect((await r.ownerRequest('/dot-projects/options', 'GET', undefined, 'B')).body.data).toEqual({ userID: 'userB', workers: [] });
-    expect((await r.ownerRequest('/dot-projects/bind', 'POST', input, 'B')).status).toBe(403);
-    const bind = (body: unknown) => r.ownerRequest('/dot-projects/bind', 'POST', body);
-    const [first, second] = await Promise.all([bind(input), bind(input)]);
-    expect(first.status).toBe(200);
-    expect(second.body.data).toEqual(first.body.data);
-    expect(first.body.data.projects).toEqual([{ id: 'projectA', directory: r.project }]);
-    expect((await bind({ ...input, projectID: 'projectB' })).body.error.code).toBe('REQUEST_ID_CONFLICT');
-    expect((await bind({ ...input, ...identity(input), grantID: randomUUID() })).body.error.code).toBe('DOT_PROJECT_ALREADY_BOUND');
-    expect((await r.ownerRequest('/connections')).body.data.map((c: { id: string }) => c.id)).toEqual([externalID]);
-    expect((await r.ownerRequest(`/connections/${input.grantID}/edit`, 'POST', { projectID: 'projectB' })).status).toBe(409);
-    expect((await r.ownerRequest(`/connections/${input.grantID}/service-token`, 'POST')).status).toBe(409);
-    expect((await r.ownerRequest(`/connections/${input.grantID}/record`, 'DELETE')).status).toBe(409);
-    await r.restartGateway();
-    expect((await bind(input)).body.data).toEqual(first.body.data);
-    const client = new ServiceTokenClient(r.address + '/happy-control/v1', token, { allowLoopback: true });
-    expect((await client.request('GET', '/projects')).data.projects).toEqual([{ projectID: 'projectA', directory: r.project }]);
-    const grant = (await client.request('GET', '/connections/' + input.grantID)).data;
-    expect(grant.projects).toEqual(first.body.data.projects);
-    expect(JSON.stringify(grant)).not.toContain(input.credentialDigest);
-    expect((await client.request('POST', '/tasks', { projectID: 'projectB', machineID: 'machineA', requestID: 'denied' })).error.code).toBe('SCOPE_DENIED');
-    await r.startWorker();
-    const created = (await client.request('POST', '/tasks', { projectID: 'projectA', machineID: 'machineA', requestID: 'create1' })).data;
-    expect(created.state).toBe('confirmed');
-    const extended = await bind({ ...input, persistent:true, methods:grant.methods, directory:r.project });
-    expect(extended.status).toBe(200);
-    expect(extended.body.data.persistent).toBe(true);
-    expect((await client.request('GET', '/requests/create1')).data).toMatchObject({ state:'confirmed',sessionID:created.sessionID });
-    expect(r.spawnCount).toBe(1);
-    const revoke = (body: unknown, user?: string) => r.ownerRequest('/dot-projects/revoke', 'POST', body, user);
-    expect((await revoke({ ...identity(input), dotId: randomUUID() })).status).toBe(404);
-    expect((await revoke(identity(input), 'B')).status).toBe(404);
-    expect((await revoke({ ...identity(input), grantID: externalID })).status).toBe(404);
-    expect((await revoke(identity(input))).body.data.state).toBe('revoked');
-    expect((await revoke(identity(input))).status).toBe(200);
-    expect((await client.request('POST', '/tasks', { projectID: 'projectA', machineID: 'machineA', requestID: 'create2' })).error.code).toBe('GRANT_REVOKED');
-    expect((await bind(input)).body.error.code).toBe('GRANT_REVOKED');
-    expect(r.gateway.grants.active(externalID).state).toBe('approved');
-    expect(r.audit).toContainEqual(expect.objectContaining({ principalID: 'owner:userA', method: '/happy-control/v1/dot-projects/revoke',
-        ...identity(input), status: 200 }));
-    const audit = JSON.stringify(r.audit);
-    expect(audit).not.toContain(input.credentialDigest);
-    expect(audit).not.toContain(token);
-});
-
-it('re-resolves dynamic selections with the signed worker and checks roots, canonical path and project identity', async () => {
-    const r = await setup(), { input } = selection();
-    const projectID = directoryProjectID(r.projectB), selected = { ...input, directory: r.projectB, projectID };
-    const bind = (body: unknown) => r.ownerRequest('/dot-projects/bind', 'POST', body);
-    expect((await bind(selected)).body.error.code).toBe('WORKER_UNAVAILABLE');
-    await r.startWorker();
-    const resolved = await r.ownerRequest('/dot-projects/resolve', 'POST', { workerID: 'worker', machineID: 'machineA', directories: [r.projectB] });
-    expect(resolved.body.data.projects).toEqual([{ id: projectID, directory: r.projectB }]);
-    expect((await bind({ ...selected, directory: '/etc' })).status).toBe(403);
-    expect((await bind({ ...selected, projectID: 'forged' })).status).toBe(403);
-    const link = join(r.dir, 'linked');
-    symlinkSync('/etc', link);
-    expect((await bind({ ...selected, directory: link, projectID: directoryProjectID(link) })).status).toBe(403);
-    const saved = await bind(selected);
-    expect(saved.body.data.projects).toEqual(resolved.body.data.projects);
-    expect(r.gateway.grants.active(input.grantID)).toMatchObject({ scopeVersion: 3, sessionIDs: [], projectIDs: [projectID] });
-    expect((await r.ownerRequest('/dot-projects/options')).body.data.workers[0].projects).toContainEqual(resolved.body.data.projects[0]);
-    const renewed = await bind({...selected,persistent:true,methods:saved.body.data.methods});
-    expect(renewed.body.data).toMatchObject({grantID:input.grantID,projects:resolved.body.data.projects});
-    const other = selection();
-    expect((await bind({ ...other.input, projectID })).status).toBe(200);
-    expect((await r.ownerRequest('/dot-projects/revoke', 'POST', identity(input))).status).toBe(200);
-    expect(r.gateway.grants.active(other.input.grantID).state).toBe('approved');
-});
-
-it('retains absent-grant compensation across restart and reports unavailable service-token MCP', async () => {
-    const r = await setup(), { input } = selection();
-    expect((await r.ownerRequest('/dot-projects/revoke', 'POST', identity(input))).body.data).toEqual({ grantID: input.grantID, state: 'revoked' });
-    await r.restartGateway();
-    expect((await r.ownerRequest('/dot-projects/bind', 'POST', input)).body.error.code).toBe('GRANT_REVOKED');
-    expect(r.gateway.store.list('connection:')).toEqual([]);
-    const disabled = await setup({ serviceTokenMcp: false });
-    expect((await disabled.ownerRequest('/dot-projects/options')).body.error.code).toBe('DOT_PROJECT_SERVICE_UNAVAILABLE');
-    expect((await disabled.ownerRequest('/dot-projects/bind', 'POST', selection().input)).status).toBe(503);
-});
-
-it('lets revocation overtake a bind waiting for directory verification', async () => {
-    const r = await setup(), { input } = selection();
-    const poll = () => r.workerClient.request('POST', '/worker/poll', { protocol: 1, projectScopes: 1, directoryScopes: 1 });
-    await poll();
-    const selected = { ...input, directory: r.projectB, projectID: directoryProjectID(r.projectB) };
-    const binding = r.ownerRequest('/dot-projects/bind', 'POST', selected);
-    let job = (await poll()).data;
-    for (let count = 0; !job && count < 20; count++) { await delay(10); job = (await poll()).data; }
-    expect(job?.command.method).toBe('owner.resolve-directories');
-    expect((await r.ownerRequest('/dot-projects/revoke', 'POST', identity(input))).status).toBe(200);
-    const result = await r.workerClient.request('POST', '/worker/directory-result', { jobID: job.id,
-        projects: [{ id: selected.projectID, directory: selected.directory }] });
-    expect(result.ok).toBe(true);
-    expect((await binding).body.error.code).toBe('GRANT_REVOKED');
-    expect(r.gateway.grants.find(input.grantID)).toBeNull();
-});
-
-it('copies only the selected directory, sessions and launch limits from an existing delivered service grant', async () => {
-    let now=Date.now();
-    const r=await setup({clock:()=>now, multipleProjects:true, launchOptions:{version:1,
-        agents:[{agent:'codex',models:['default','other'],permissionModes:['default']}]}}), {input,token}=selection();
-    const methods=['machines.list','sessions.list','tasks.create','requests.get','sessions.send','sessions.status','options.list'];
-    const options={agents:[{agent:'codex',models:['default'],permissionModes:['default']}]};
-    const initial=await r.ownerRequest('/service-connections','POST',{ clientID:'external',workerID:'worker',machineID:'machineA',
-        scopeVersion:2,projectIDs:['projectA','projectB'],methods,options,sessionIDs:['existing','existingB'],expiresAt:now+90000 });
-    expect(initial.status).toBe(200);
-    const id=initial.body.data.id;
-    const query='/dot-projects/options?workspaceId='+input.workspaceId+'&dotId='+input.dotId+'&grantIDs='+id+','+input.grantID+',legacy_unknown';
-    const ownerChecks=async()=> (await r.ownerRequest(query)).body.data;
-    const consent=(await r.ownerRequest('/connections/'+id+'/consent')).body.data;
-    expect((await r.ownerRequest('/connections/'+id+'/approve','POST',{digest:consent.digest,challenge:consent.challenge,
-        credentialMode:'service-token-v1',scopeVersion:2})).status).toBe(200);
-    expect((await ownerChecks()).checks).toEqual([]);
-    const external=(await r.ownerRequest('/connections/'+id+'/service-token','POST')).body.data.token;
-    expect((await ownerChecks()).checks).toEqual([expect.objectContaining({grantID:id,methods})]);
-    const original=r.gateway.grants.find(id);
-    const body={...input,persistent:true,directory:r.project,fromGrantID:id,fromCredentialDigest:hash(external),fromMethods:methods};
-    const bind=(change={},user='A')=>r.ownerRequest('/dot-projects/bind','POST',{...body,...change},user);
-    for (const wrong of [{fromMethods:[...methods,'sessions.cancel']},{fromMethods:methods.slice(1)},{fromCredentialDigest:'f'.repeat(64)},
-        {projectID:'projectC',directory:r.projectC},{directory:r.projectB},{machineID:'machineB'},{workerID:'wrong'}]) {
-        expect((await bind(wrong)).status).toBe(403);
-    }
-    expect((await bind({},'B')).status).toBe(403);
-    const first=await bind();
-    expect(first.body.data).toMatchObject({persistent:true,methods,projects:[{id:'projectA',directory:r.project}]});
-    expect((await bind()).body.data).toEqual(first.body.data);
-    expect((await bind({fromCredentialDigest:'f'.repeat(64)})).status).toBe(409);
-    expect(r.gateway.grants.find(id)).toEqual(original);
-    expect(r.gateway.grants.find(input.grantID)).toMatchObject({projectID:'projectA',sessionIDs:['existing'],options,methods});
-    const checked=await ownerChecks();
-    expect(checked.persistentGrantIDs).toEqual([input.grantID]);
-    expect(checked.checks[1]).not.toHaveProperty('persistent');
-    expect((await r.ownerRequest(query.replace(input.dotId,randomUUID()))).body.data.checks.map((c:{grantID:string})=>c.grantID)).toEqual([id]);
-    const c=new ServiceTokenClient(r.address+'/happy-control/v1',token,{allowLoopback:true});
-    expect((await c.request('POST','/tasks',{machineID:'machineA',projectID:'projectB',requestID:'denied'})).error.code).toBe('SCOPE_DENIED');
-    expect((await c.request('GET','/sessions/existingB/status')).error.code).toBe('SCOPE_DENIED');
-    expect((await c.request('POST','/sessions/existing/cancel',{requestID:'deny-cancel'})).error.code).toBe('SCOPE_DENIED');
-    const e=new ServiceTokenClient(r.address+'/happy-control/v1',external,{allowLoopback:true});
-    expect((await e.request('GET','/projects')).data.projects).toHaveLength(2);
-    expect(JSON.stringify(await c.request('GET','/connections/'+input.grantID))).not.toContain('dotSourceBinding');
-    expect(JSON.stringify(r.audit)).not.toContain(body.fromCredentialDigest);
-    now+=31*86400000;
-    expect((await e.request('GET','/projects')).error.code).toBe('GRANT_EXPIRED');
-    expect((await c.request('GET','/projects')).data.projects).toEqual([{projectID:'projectA',directory:r.project}]);
-    expect((await ownerChecks()).checks.map((c:{grantID:string})=>c.grantID)).toEqual([input.grantID]);
-    expect((await bind({...selection().input,directory:r.projectB,projectID:'projectB'})).status).toBe(403);
-});
-
 it('observes an in-flight send after detachment, denies new work and reads only its recorded owner receipt', async () => {
     const r=await setup(), {input,token}=selection();
-    const saved=await r.ownerRequest('/dot-projects/bind','POST',{...input,persistent:true});
-    expect(saved.body.data.persistent).toBe(true);
     await r.startWorker();
+    const saved=await pathGrant(r, input);
+    expect(saved.body.data.persistent).toBe(true);
     const client=()=>new ServiceTokenClient(r.address+'/happy-control/v1',token,{allowLoopback:true});
     const created=(await client().request('POST','/tasks',{machineID:'machineA',projectID:'projectA',requestID:'create'})).data;
     const sessionID=created.sessionID, requestID='send';
@@ -468,8 +264,8 @@ it('reads only the admitted Dot turn with its directory still allowed and execut
     const change = (revision: number, roots: string[] | null) =>
         r.ownerRequest('/dot-access', 'POST', { workspaceId, dotId, machineID, revision, roots });
     expect((await change(0, null)).status).toBe(200);
-    expect((await r.ownerRequest('/dot-projects/bind', 'POST', input)).status).toBe(200);
     await r.startWorker();
+    expect((await pathGrant(r, input)).status).toBe(200);
     const client = new ServiceTokenClient(r.address + '/happy-control/v1', token, { allowLoopback: true });
     const sessionID = (await client.request('POST', '/tasks', { machineID, projectID: 'projectA', requestID: 'create' })).data.sessionID;
     const read = () => client.request('GET', '/requests/one');
@@ -496,8 +292,8 @@ it('settles only the admitted Dot turn after restoring access across nonzero rev
     const change = (revision: number, roots: string[] | null) =>
         r.ownerRequest('/dot-access', 'POST', { workspaceId, dotId, machineID, revision, roots });
     expect((await change(0, null)).status).toBe(200);
-    expect((await r.ownerRequest('/dot-projects/bind', 'POST', input)).status).toBe(200);
     await r.startWorker();
+    expect((await pathGrant(r, input)).status).toBe(200);
     const client = new ServiceTokenClient(r.address + '/happy-control/v1', token, { allowLoopback: true });
     const sessionID = (await client.request('POST', '/tasks', { machineID, projectID: 'projectA', requestID: 'create' })).data.sessionID;
     const read = () => client.request('GET', '/requests/one');
@@ -548,4 +344,67 @@ it('probes machine launch catalog without directory or project binding and still
     expect((await probe()).body.error.code).toBe('DOT_EXECUTOR_NOT_ISOLATED');
     expect(r.spawnCount).toBe(0);
     expect(r.queueTasks()).toHaveLength(0);
+});
+
+it('retires only the matched service registration and credential, preserves device pairs and prevents reissue', async () => {
+    const r = await setup();
+    const scope = { clientID: 'external', workerID: 'worker', machineID: 'machineA', projectID: 'projectA',
+        methods:['tasks.create','requests.get'], sessionIDs:[], expiresAt:Date.now()+60000 };
+    const c = (await r.ownerRequest('/service-connections', 'POST', scope)).body.data;
+    const consent = (await r.ownerRequest('/connections/'+c.id+'/consent')).body.data;
+    await r.ownerRequest('/connections/'+c.id+'/approve','POST',{digest:c.digest,challenge:consent.challenge,credentialMode:'service-token-v1'});
+    const issued = await r.ownerRequest('/connections/'+c.id+'/service-token','POST');
+    expect(issued.status).toBe(200);
+    const payload = {workspaceId:randomUUID(),apply:true,entries:[{grantID:c.id,machineID:c.machineID,
+        continuation:false,projects:c.projects,methods:c.methods}]};
+    const retire = (body:unknown) => r.ownerRequest('/dot-projects/retire','POST',body);
+    expect((await retire({...payload,entries:[{...payload.entries[0],machineID:'foreign'}]})).status).toBe(409);
+    expect((await retire(payload)).status).toBe(200);
+    expect((await retire(payload)).status).toBe(200);
+    expect(r.gateway.store.get('service-token:'+c.id)).toBeNull();
+    expect((await r.ownerRequest('/service-connections','POST',scope)).status).toBe(410);
+    expect((await r.ownerRequest('/connections/'+c.id+'/edit','POST',{expiresInMs:60000})).status).toBeGreaterThanOrEqual(400);
+    expect((await r.ownerRequest('/connections/'+c.id+'/service-token','POST')).status).toBeGreaterThanOrEqual(400);
+    expect((await r.ownerRequest('/connections')).body.data).toEqual([]);
+    expect((await r.ownerRequest('/dot-projects/bind','POST',selection().input)).status).toBe(404);
+});
+
+it('withdraws a project bearer and follows only its original signed session under current directory policy', async () => {
+    const r = await setup(), { input, token } = selection();
+    await r.startWorker();
+    const saved = await pathGrant(r,input);
+    const { grantID, workspaceId, dotId, machineID, projectID } = input;
+    const { methods, projects } = saved.body.data;
+    const client = new ServiceTokenClient(r.address+'/happy-control/v1',token,{allowLoopback:true});
+    const sessionID = (await client.request('POST','/tasks',{machineID,projectID,requestID:'create'})).data.sessionID;
+    const entries = [{ grantID, dotId, machineID, methods, projects, continuation:true }];
+    const retire = (apply:boolean) => r.ownerRequest('/dot-projects/retire','POST',{workspaceId,entries,apply});
+    expect((await retire(true)).status).toBe(409);
+    // Restore a pre-retirement single-project snapshot with a real Worker session.
+    const previous = r.gateway.grants.find(grantID);
+    delete previous.dotOwnerPath;
+    r.gateway.store.set('dot-grant:'+grantID,previous);
+    expect((await retire(false)).status).toBe(200);
+    expect(r.gateway.grants.find(grantID).state).toBe('approved');
+    expect((await retire(true)).status).toBe(200);
+    expect((await retire(true)).status).toBe(200);
+    expect(r.gateway.grants.find(grantID).dotCredentialDigest).toBeUndefined();
+    expect((await client.request('GET','/requests/create')).ok).toBe(false);
+    expect((await pathGrant(r,input)).status).toBe(409);
+    const follow=(method:string,params:object,overrides={})=>r.ownerRequest('/dot-projects/follow','POST',
+        {workspaceId,dotId,grantID,machineID,projectID,directory:r.project,method,params,...overrides});
+    expect((await follow('tasks.create',{requestID:'new'})).status).toBe(400);
+    expect((await follow('sessions.status',{sessionID},{dotId:randomUUID()})).status).toBe(403);
+    expect((await follow('sessions.send',{sessionID:'existing',text:'denied',requestID:'bad'})).status).toBe(403);
+    expect((await follow('requests.get',{requestID:'create'})).body.data.sessionID).toBe(sessionID);
+    const send = () => follow('sessions.send',{sessionID,requestID:'continued',text:'follow'});
+    const sent = await send();
+    expect(sent.body.ok,JSON.stringify(sent.body)).toBe(true);
+    await r.waitForSubmitted(grantID,'continued',async ()=>(await follow('requests.get',{requestID:'continued'})).body);
+    await send();
+    expect(r.spawnCount).toBe(1);
+    expect(r.sendAttempts).toBe(1);
+    expect((await r.ownerRequest('/dot-access','POST',{workspaceId,dotId,machineID,revision:0,roots:[]})).status).toBe(200);
+    expect((await follow('sessions.status',{sessionID})).status).toBe(403);
+    expect((await send()).status).toBe(403);
 });

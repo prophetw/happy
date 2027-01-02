@@ -13,7 +13,7 @@ import {
 } from './hostRead';
 import { ServiceTokens, isServiceAuthorization } from './serviceTokens';
 import { Grants, persistentDot, withoutCredential, type GrantScopeEdit } from './grants';
-import { DotProjects, requiredMethods, taskPathSchema, bindDotProjectSchema, dotReceiptSchema, revokeDotProjectSchema } from './dotProjects';
+import { DotProjects, requiredMethods, taskPathSchema, retirementSchema, followSchema, dotReceiptSchema, revokeDotProjectSchema } from './dotProjects';
 import { WorkerRegistry } from './workerRegistrations';
 import { MetadataStore } from './store';
 import { projectJobResponse } from './projection';
@@ -135,7 +135,7 @@ export function createGateway(options: GatewayOptions) {
     // Only simultaneous owner previews share a probe. Each caller still checks the
     // live ACL before and after the read. Launch preflight never uses this map.
     const previews = new Map<string, ReturnType<typeof hostRead.inspectPath>>();
-    const dotProjects = new DotProjects(grants, directories, now, serviceConfig?.maxGrantMs ?? 0, directoryWorker, serviceTokens);
+    const dotProjects = new DotProjects(grants, now, serviceConfig?.maxGrantMs ?? 0);
     const dotAudits = new WeakMap<FastifyRequest, { workspaceId: string; dotId: string; grantID: string }>();
     const principals = new WeakMap<FastifyRequest, string>();
     const timings = new WeakMap<FastifyRequest, DispatchTiming>();
@@ -261,14 +261,14 @@ export function createGateway(options: GatewayOptions) {
     const unknown = () => failure('UNAVAILABLE_OR_UNKNOWN');
     const verifiedWithdrawal = Symbol('verified create withdrawal');
     function jobGrant(job: PendingJob) {
-        return job.history ? grants.dotHistory(job.grantID, job.deadline) : grants.active(job.grantID, undefined, String(job.command.method));
+        return job.history ? grants.dotHistory(job.grantID, job.deadline) : grants.forJob(job.grantID, String(job.command.method), job.deadline);
     }
     function checkWorkerScope(c: Connection) {
         if (c.scopeVersion === 3 && !(c.dotOwnerPath ? pathWorkers : directoryScopeWorkers).has(c.workerID)) throw new ApiError('WORKER_DIRECTORY_SCOPE_UPGRADE_REQUIRED', 426);
         if (c.scopeVersion !== undefined && !projectScopeWorkers.has(c.workerID)) throw new ApiError('WORKER_PROJECT_SCOPE_UPGRADE_REQUIRED', 426);
     }
     async function dispatch(c: Connection, command: Record<string, unknown>, intent?: Intent, lookupIntent?: Intent, timing?: DispatchTiming, history?: true): Promise<any> {
-        if (!history) grants.active(c.id, c.clientID, String(command.method));
+        if (!history) grants.forJob(c.id, String(command.method), c.expiresAt);
         if (!workerOnline(c.workerID)) {
             if (intent) return unsent(intent);
             throw new ApiError('WORKER_UNAVAILABLE', 503);
@@ -362,7 +362,7 @@ export function createGateway(options: GatewayOptions) {
             throw error;
         }
         // Preserve a settled revocation even when permanent record deletion follows it immediately.
-        if (result?.error?.code !== 'GRANT_REVOKED') grants.active(c.id, c.clientID, String(command.method)); // Revocation during an in-flight call must not return content.
+        if (result?.error?.code !== 'GRANT_REVOKED') grants.forJob(c.id, String(command.method), c.expiresAt); // Revocation during an in-flight call must not return content.
         if (mutation && result?.dispatch === 'not_sent') return result;
         if (result?.ok === false) {
             const code = typeof result.error?.code === 'string' && /^[A-Z_]+$/.test(result.error.code) ? result.error.code : 'INVALID_WORKER_RESPONSE';
@@ -385,7 +385,7 @@ export function createGateway(options: GatewayOptions) {
                 const closed = result[verifiedWithdrawal];
                 if (!closed || closed !== intent?.claimID || record.claimID !== closed
                     || result.data.requestID !== requestID) return unknown();
-                const live = grants.active(c.id, c.clientID);
+                const live = grants.forJob(c.id, String(command.method), c.expiresAt);
                 grants.checkMethod(live, record.method);
                 if (record.method === 'sessions.send') {
                     if (!record.sessionID || record.sessionID !== result.data.sessionID || record.fingerprint !== intent?.fingerprint
@@ -422,7 +422,7 @@ export function createGateway(options: GatewayOptions) {
     });
     app.get(`${base}/connections`, async req => {
         const userID = await owner(req);
-        return ok(store.list<Connection>('connection:').filter(c => c.userID === userID).map(c => ({
+        return ok(store.list<Connection>('connection:').filter(c => c.userID === userID && !grants.retired(c)).map(c => ({
             ...grants.view(c),
             ...(c.credentialMode === 'service-token-v1' && serviceTokens ? { serviceToken: serviceTokens.metadata(c.id) } : {}),
         })));
@@ -492,6 +492,7 @@ export function createGateway(options: GatewayOptions) {
     });
     app.get<{ Params: { id: string } }>(`${base}/connections/:id/dispatch-catalog`, async (req, reply) => {
         const owned = grants.owner(identifier.parse(req.params.id), await owner(req));
+        if (grants.retired(owned)) throw new ApiError('PROJECT_ACCESS_RETIRED', 410);
         const c = persistentDot(owned) ? grants.active(owned.id) : owned;
         const { machineID } = taskOptionsQuerySchema.parse(req.query);
         if (machineID !== c.machineID) throw new ApiError('SCOPE_DENIED', 403);
@@ -512,18 +513,21 @@ export function createGateway(options: GatewayOptions) {
     });
     app.get<{ Params: { id: string } }>(`${base}/connections/:id/consent`, async req => {
         const c = grants.owner(identifier.parse(req.params.id), await owner(req));
+        if (grants.retired(c)) throw new ApiError('PROJECT_ACCESS_RETIRED', 410);
         const worker = activeWorkers.find(w => w.id === c.workerID && w.userID === c.userID);
         return ok({ ...grants.view(c), challenge: c.challenge,
             ...(c.credentialMode === 'service-token-v1' && worker?.launchOptions?.allowCodeBuddyApproval
                 && worker.launchOptions.agents.some(a => a.agent === 'codebuddy') && (!c.options || c.options.agents.some(a => a.agent === 'codebuddy'))
                 ? { canEditCodeBuddyLaunch: true } : {}),
-            ...(c.credentialMode === 'service-token-v1' && serviceTokens ? { serviceToken: serviceTokens.metadata(c.id) } : {}),
+            ...(c.credentialMode === 'service-token-v1' && serviceTokens ? { serviceToken: c.dotOwnerPath && persistentDot(c)
+                ? { issued: true, issuedAt: c.createdAt, expiresAt: c.expiresAt } : serviceTokens.metadata(c.id) } : {}),
             workerName: worker?.name,
             disclosure: '控制组件可见批准范围内的指令与结果；Happy 账号密钥留在用户机器。撤权不自动停止已运行任务。' });
     });
     app.post<{ Params: { id: string } }>(`${base}/connections/:id/approve`, async req => {
         const userID = await owner(req), body = approvalSchema.parse(req.body);
         const c = grants.owner(identifier.parse(req.params.id), userID);
+        if (grants.retired(c)) throw new ApiError('PROJECT_ACCESS_RETIRED', 410);
         if (c.scopeVersion === 3 && c.state === 'pending' && body.scopeVersion === 3 && c.digest === body.digest && c.challenge === body.challenge) {
             const worker = directoryWorker(c.workerID, userID);
             const projects = await directories.resolve(worker, userID, { workerID: worker.id, machineID: worker.machineID, directories: c.projects!.map(p => p.directory) });
@@ -548,6 +552,7 @@ export function createGateway(options: GatewayOptions) {
         if (!serviceConfig) throw new ApiError('SERVICE_TOKENS_DISABLED', 404);
         limit(`service-edit:${userID}`, 30);
         const id = identifier.parse(req.params.id), body = connectionEditSchema.parse(req.body);
+        if (grants.retired(grants.owner(id, userID))) throw new ApiError('PROJECT_ACCESS_RETIRED', 410);
         const expiresAt = body.expiresInMs !== undefined ? now() + body.expiresInMs : undefined;
         let scope: GrantScopeEdit | undefined;
         if (body.scopeVersion === 3) {
@@ -585,7 +590,7 @@ export function createGateway(options: GatewayOptions) {
         const userID = await owner(req);
         if (!serviceConfig) throw new ApiError('SERVICE_TOKENS_DISABLED', 404);
         return ok({ protocol: 1, maxGrantMs: serviceConfig.maxGrantMs, projectScopes: 1, maxProjects: MAX_SCOPE_PROJECTS, directoryScopes: 1,
-            clients: serviceConfig.clients.filter(c => c.userID === userID).map(c => ({ id: c.id, name: c.name, fingerprint: serviceClientFingerprint(c) })),
+            clients: serviceConfig.clients.filter(c => c.userID === userID && !grants.retiredClient(userID, c.id)).map(c => ({ id: c.id, name: c.name, fingerprint: serviceClientFingerprint(c) })),
             workers: activeWorkers.filter(w => w.userID === userID).map(w => {
                 const online = workerOnline(w.id);
                 return { id: w.id, name: w.name, machineID: w.machineID, methods: w.methods, projects: w.projects, online,
@@ -695,7 +700,7 @@ export function createGateway(options: GatewayOptions) {
     app.get(`${base}/dot-projects/options`, async req => {
         const userID = await owner(req);
         requireDotProjects();
-        const catalog = dotProjects.options(userID, workerOnline, req.query);
+        const catalog = dotProjects.options(userID, workerOnline);
         return ok({ ...catalog, workers: catalog.workers.map(w => ({ ...w, ownerPaths: true })) });
     });
     // No grant, credential, session or task is created by option discovery.
@@ -741,21 +746,65 @@ export function createGateway(options: GatewayOptions) {
         const projectID = worker.projects.find(p => p.directory === canonicalDirectory)?.id ?? directoryProjectID(canonicalDirectory);
         return ok(dotProjects.taskPath(userID, worker, input, projectID));
     });
-    app.post(`${base}/dot-projects/resolve`, async req => {
+    // The authenticated workspace supplies the exact preflight snapshot. Never retire other
+    // consumers of a shared registration, even if a label or directory happens to match.
+    app.post(`${base}/dot-projects/retire`, async req => {
         const userID = await owner(req);
-        requireDotProjects();
-        limit(`directory-select:${userID}`, 30);
-        const input = resolveDirectoriesSchema.parse(req.body);
-        const projects = await directories.resolve(directoryWorker(input.workerID, userID), userID, input);
-        return ok({ projects });
+        const { entries, workspaceId, apply } = retirementSchema.parse(req.body);
+        const ids = new Set(entries.map(e => e.grantID));
+        if (ids.size !== entries.length) throw new ApiError('INVALID_REQUEST');
+        const clients = new Set<string>();
+        const batch = entries.map(row => {
+            const c = grants.find(row.grantID);
+            if (!c || c.userID !== userID || c.credentialMode !== 'service-token-v1' || c.dotOwnerPath
+                || c.machineID !== row.machineID || c.dotBinding?.dotId !== row.dotId
+                || (c.dotBinding && c.dotBinding.workspaceId !== workspaceId)
+                || canonicalBody(c.projects ?? [{ id: c.projectID, directory: c.projectDirectory }]) !== canonicalBody(row.projects)
+                || canonicalBody(c.methods.slice().sort()) !== canonicalBody(row.methods.slice().sort()))
+                throw new ApiError('PROJECT_IDENTITY_CHANGED', 409);
+            if (!c.dotBinding) clients.add(c.clientID);
+            if (c.dotContinuation && !row.continuation) throw new ApiError('PROJECT_IDENTITY_CHANGED', 409);
+            if (row.continuation) {
+                if (!persistentDot(c) && !(c.state === 'revoked' && c.dotContinuation))
+                    throw new ApiError('GRANT_REVOKED', 403);
+                grants.continuation(c, 'sessions.status', now() + 60000);
+            }
+            return { c, continuation: row.continuation };
+        });
+        if (store.list<Connection>('connection:').some(c => c.userID === userID && clients.has(c.clientID)
+            && c.credentialMode === 'service-token-v1' && !ids.has(c.id) && (c.state === 'approved' || c.state === 'pending')))
+            throw new ApiError('PROJECT_CLIENT_IN_USE', 409);
+        if ([...jobs.values()].some(j => ids.has(j.grantID) && j.timer)) throw new ApiError('PROJECT_JOB_IN_FLIGHT', 409);
+        if (apply) for (const { c, continuation } of batch) {
+            grants.retireProject(c, continuation);
+            ServiceTokens.delete(store, c.id);
+        }
+        return ok({ applied: apply, count: batch.length, continuations: batch.filter(row => row.continuation).length });
     });
-    app.post(`${base}/dot-projects/bind`, async req => {
-        const userID = await owner(req);
-        requireDotProjects();
-        limit(`dot-project-bind:${userID}`, 120);
-        const input = bindDotProjectSchema.parse(req.body);
-        dotAudits.set(req, { workspaceId: input.workspaceId, dotId: input.dotId, grantID: input.grantID });
-        return ok(await dotProjects.bind(userID, input));
+    // Only the current account can follow a recorded session. Never accept a create
+    // command, a replacement target or a bearer on this route.
+    app.post(`${base}/dot-projects/follow`, async (req, reply) => {
+        const userID = await owner(req), input = followSchema.parse(req.body);
+        limit(`dot-session-follow:${userID}`, 240);
+        const { grantID, workspaceId, dotId, method, params } = input;
+        const original = grants.find(grantID);
+        if (!original?.dotContinuation || original.userID !== userID || original.dotBinding?.dotId !== dotId
+            || original.dotBinding.workspaceId !== workspaceId || original.machineID !== input.machineID
+            || original.projects?.[0]?.directory !== input.directory || original.projects[0].id !== input.projectID)
+            throw new ApiError('SCOPE_DENIED', 403);
+        dotAudits.set(req, { workspaceId, dotId, grantID });
+        const c = grants.forJob(grantID, method);
+        if (method === 'requests.get') return invoke(c, { method, ...mutationSchema.parse(params) }, false, reply);
+        if (method === 'options.list') {
+            if (taskOptionsQuerySchema.parse(params).machineID !== c.machineID) throw new ApiError('SCOPE_DENIED', 403);
+            return invoke(c, { method, machineID: c.machineID }, false, reply);
+        }
+        const { sessionID: rawSession, ...fields } = params;
+        const sessionID = identifier.parse(rawSession);
+        target(c, sessionID);
+        const body = method === 'sessions.send' ? sendSchema.parse(fields) : method === 'sessions.cancel' ? cancelSchema.parse(fields)
+            : (method === 'sessions.logs' ? querySchema : sessionReadQuerySchema).parse(fields);
+        return invoke(c, { method, sessionID, ...body }, method === 'sessions.send' || method === 'sessions.cancel', reply);
     });
     // Unbinding disables the bearer. Only the account owner may consult a
     // recorded request, without any mutation attempt, withdrawal or re-offer.
@@ -795,7 +844,7 @@ export function createGateway(options: GatewayOptions) {
         if (!serviceConfig) throw new ApiError('SERVICE_TOKENS_DISABLED', 404);
         limit(`directory-select:${userID}`, 30);
         const { clientID, ...input } = resolveDirectoriesSchema.extend({ clientID: identifier }).parse(req.body);
-        if (!serviceConfig.clients.some(c => c.id === clientID && c.userID === userID)) throw new ApiError('SCOPE_DENIED', 403);
+        if (grants.retiredClient(userID, clientID) || !serviceConfig.clients.some(c => c.id === clientID && c.userID === userID)) throw new ApiError('SCOPE_DENIED', 403);
         const worker = directoryWorker(input.workerID, userID);
         const projects = await directories.resolve(worker, userID, input);
         return ok(directories.issue(userID, clientID, worker, projects));
@@ -806,6 +855,7 @@ export function createGateway(options: GatewayOptions) {
         limit(`service-pair:${userID}`, 10);
         const parsed = serviceConnectionSchema.parse(req.body);
         const { clientID, name, ...requested } = parsed;
+        if (grants.retiredClient(userID, clientID)) throw new ApiError('PROJECT_ACCESS_RETIRED', 410);
         if ('expiresInMs' in requested && requested.expiresInMs > serviceConfig.maxGrantMs) throw new ApiError('SCOPE_DENIED', 403);
         // Resolve duration once against the server clock; never trust a browser's wall clock.
         const scope = 'expiresInMs' in requested
@@ -984,7 +1034,7 @@ export function createGateway(options: GatewayOptions) {
             if (job.delivered) return ok(null);
             jobs.delete(job.id); clearTimeout(job.timer); job.resolve(failure('WORKER_STEER_UPGRADE_REQUIRED')); return ok(null);
         }
-        const selected = grants.get(job.grantID);
+        const selected = jobGrant(job);
         if (selected.scopeVersion === 3 && (selected.dotOwnerPath ? body.dotPaths : body.directoryScopes) !== 1) {
             jobs.delete(job.id); clearTimeout(job.timer); job.resolve(failure('WORKER_DIRECTORY_SCOPE_UPGRADE_REQUIRED')); return ok(null);
         }
@@ -1061,7 +1111,13 @@ export function createGateway(options: GatewayOptions) {
     app.post(`${base}/worker/authorize`, async req => {
         const p = await workerProof(req), { grantID, observe } = workerAuthorizeSchema.parse(req.body);
         let c: Connection;
-        if (observe && grants.get(grantID).state === 'approved') {
+        if (grants.find(grantID)?.dotContinuation) {
+            // Queue submission compares two fresh checks byte for byte. Use one bounded
+            // window for their projection. The Worker still reauthorizes on every execution.
+            const windowMs = 3600000;
+            c = grants.forJob(grantID, observe ? 'sessions.status' : 'sessions.send', observe?.deadline ?? (Math.floor(now() / windowMs) + 2) * windowMs);
+            if (observe) c = { ...c, methods: c.methods.filter(m => m === 'requests.get' || m === 'sessions.status') };
+        } else if (observe && grants.get(grantID).state === 'approved') {
             const live = grants.active(grantID, undefined, 'sessions.status');
             c = { ...live, expiresAt: Math.min(live.expiresAt, observe.deadline),
                 methods: live.methods.filter(m => m === 'requests.get' || m === 'sessions.status') };

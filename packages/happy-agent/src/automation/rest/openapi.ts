@@ -1,5 +1,5 @@
 import { resolveDirectoriesSchema, directoryResultSchema } from './directories';
-import { bindDotProjectSchema, dotReceiptSchema, revokeDotProjectSchema } from './dotProjects';
+import { retirementSchema, followSchema, dotReceiptSchema, revokeDotProjectSchema } from './dotProjects';
 import { identifier } from './schema';
 import { z } from 'zod';
 import { remoteRefQuerySchema } from './remoteRefSchema';
@@ -18,10 +18,9 @@ function operation(path: string, verb: string, operationId: string, security: st
         responses: Object.fromEntries([200,202,400,401,403,404,409,413,426,429,503].map(status => [String(status), { description: status === 202 ? 'Mutation outcome uncertain: query the SAME requestID; no automatic redispatch.' : String(status), content: { 'application/json': { schema: { $ref: '#/components/schemas/Envelope' } } } }])) };
 }
 operation('/connections','post','requestConnection','ClientProof','Create pending consent only; no access until explicit approval.',scopeSchema);
-operation('/dot-projects/options','get','dotProjectOptions','OwnerBearer','List workers and projects. Supply all three optional fields for approved managed grants of one Dot and valid delivered service grants owned by the account. persistentGrantIDs identifies durable selections.', undefined,
-    ['workspaceId','dotId','grantIDs'].map(name => ({ name, in:'query', schema: {type:'string'}, description: name === 'grantIDs' ? 'Up to 16 comma-separated grant UUIDs.' : 'UUID' })));
-operation('/dot-projects/resolve','post','resolveDotProjects','OwnerBearer','Resolve directories through the signed worker within owner-approved roots. Does not create a grant.',resolveDirectoriesSchema);
-operation('/dot-projects/bind','post','bindDotProject','OwnerBearer','Grant one explicitly selected project to the identified workspace and Dot. Set persistent=true to retain consent until removed. Replay a valid managed grant with its exact directory, methods and credential digest, or supply fromGrantID/fromCredentialDigest/fromMethods for a single-project copy of an existing service scope.',bindDotProjectSchema);
+operation('/dot-projects/options','get','dotProjectOptions','OwnerBearer','List registered machines and shortcut candidates without checking leases.');
+operation('/dot-projects/retire','post','retireDotProjects','OwnerBearer','Validate exact identities and retire obsolete project grants without changing directory policy.',retirementSchema);
+operation('/dot-projects/follow','post','followDotSession','OwnerBearer','Read receipts or continue the original recorded session within its current directory policy.',followSchema);
 operation('/dot-projects/receipt','post','dotProjectReceipt','OwnerBearer','Read only a recorded request of a detached managed grant. Match the original workspace, Dot, grant and session. Explicit revocation disables this route.',dotReceiptSchema);
 operation('/dot-projects/revoke','post','revokeDotProject','OwnerBearer','Revoke the exact managed grant, including a binding still in transit. Existing running sessions retain their native lifecycle. detach=true permits the account owner to consult prior receipts only.',revokeDotProjectSchema);
 operation('/connections','get','listConnections','OwnerBearer','Same-origin owner approval UI only; never an automation API credential. Service grants include serviceToken metadata (issued/issuedAt/expiresAt and lastUsedAt, the last successful bearer authentication persisted at most once per minute).');
