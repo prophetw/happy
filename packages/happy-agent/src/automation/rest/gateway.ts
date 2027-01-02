@@ -13,7 +13,7 @@ import {
 } from './hostRead';
 import { ServiceTokens, isServiceAuthorization } from './serviceTokens';
 import { Grants, persistentDot, withoutCredential, type GrantScopeEdit } from './grants';
-import { DotProjects, requiredMethods, taskPathSchema, retirementSchema, followSchema, dotReceiptSchema, revokeDotProjectSchema } from './dotProjects';
+import { DotProjects, directoryRouteID, dispatchSchema, requiredMethods, taskPathSchema, retirementSchema, followSchema, dotReceiptSchema, revokeDotProjectSchema } from './dotProjects';
 import { WorkerRegistry } from './workerRegistrations';
 import { MetadataStore } from './store';
 import { projectJobResponse } from './projection';
@@ -662,6 +662,7 @@ export function createGateway(options: GatewayOptions) {
                 ownerPaths: pathWorkers.has(w.id),
                 ...(scope && {
                     protocol: w.protocol,
+                    projects: w.projects.map(({ id, directory }) => ({ id, directory })),
                     ...(w.projects[0]?.directory ? { defaultDirectory: w.projects[0].directory } : {}),
                     ...(w.directorySelection?.roots ? { directoryRoots: w.directorySelection.roots } : {}),
                     taskBlocker: !workerOnline(w.id) ? 'WORKER_UNAVAILABLE'
@@ -783,6 +784,36 @@ export function createGateway(options: GatewayOptions) {
     });
     // Only the current account can follow a recorded session. Never accept a create
     // command, a replacement target or a bearer on this route.
+    app.post(`${base}/dot-projects/dispatch`, async (req, reply) => {
+        const userID = await owner(req), input = dispatchSchema.parse(req.body);
+        const { grantID, workspaceId, dotId, machineID, method, params } = input;
+        limit(`dot-dispatch:${userID}`, 1200);
+        const matches = activeWorkers.filter(w => w.userID === userID && w.machineID === machineID);
+        if (matches.length !== 1) throw new ApiError('SCOPE_DENIED', 403);
+        const worker = ownerWorker(userID, matches[0].id, machineID);
+        dotAudits.set(req, { workspaceId, dotId, grantID });
+        if (method === 'options.list' && !grants.find(grantID)) {
+            if (taskOptionsQuerySchema.parse(params).machineID !== machineID
+                || directoryRouteID(req.headers.origin ?? origin, input) !== grantID
+                || (worker.projects.find(p => p.directory === input.directory)?.id ?? directoryProjectID(input.directory)) !== input.projectID)
+                throw new ApiError('SCOPE_DENIED', 403);
+            const result = await hostRead.inspectPath(worker, userID, input.directory, readAccess(store, userID, input), true);
+            if (result.canonicalDirectory !== input.directory || ownerWorker(userID, worker.id, machineID) !== worker || !result.catalog)
+                throw new ApiError('PROJECT_PATH_CHANGED', 403);
+            return ok({ ...result.catalog, machineID });
+        }
+        if (method === 'tasks.create') {
+            const body = createTaskSchema.parse(params);
+            const projectID = worker.projects.find(p => p.directory === input.directory)?.id ?? directoryProjectID(input.directory);
+            if (body.machineID !== machineID || body.projectID !== input.projectID || body.projectID !== projectID)
+                throw new ApiError('SCOPE_DENIED', 403);
+            // The signed Worker verifies realpath and sensitive roots at execution.
+            const c = dotProjects.dispatch(userID, worker, input, req.headers.origin ?? origin);
+            return invoke(c, { method, ...body }, true, reply);
+        }
+        const c = dotProjects.dispatch(userID, worker, input, req.headers.origin ?? origin);
+        return follow(c, method, params, reply);
+    });
     app.post(`${base}/dot-projects/follow`, async (req, reply) => {
         const userID = await owner(req), input = followSchema.parse(req.body);
         limit(`dot-session-follow:${userID}`, 240);
@@ -794,6 +825,9 @@ export function createGateway(options: GatewayOptions) {
             throw new ApiError('SCOPE_DENIED', 403);
         dotAudits.set(req, { workspaceId, dotId, grantID });
         const c = grants.forJob(grantID, method);
+        return follow(c, method, params, reply);
+    });
+    function follow(c: Connection, method: string, params: Record<string, unknown>, reply: FastifyReply) {
         if (method === 'requests.get') return invoke(c, { method, ...mutationSchema.parse(params) }, false, reply);
         if (method === 'options.list') {
             if (taskOptionsQuerySchema.parse(params).machineID !== c.machineID) throw new ApiError('SCOPE_DENIED', 403);
@@ -805,7 +839,7 @@ export function createGateway(options: GatewayOptions) {
         const body = method === 'sessions.send' ? sendSchema.parse(fields) : method === 'sessions.cancel' ? cancelSchema.parse(fields)
             : (method === 'sessions.logs' ? querySchema : sessionReadQuerySchema).parse(fields);
         return invoke(c, { method, sessionID, ...body }, method === 'sessions.send' || method === 'sessions.cancel', reply);
-    });
+    }
     // Unbinding disables the bearer. Only the account owner may consult a
     // recorded request, without any mutation attempt, withdrawal or re-offer.
     app.post(`${base}/dot-projects/receipt`, async req => {
@@ -1102,7 +1136,7 @@ export function createGateway(options: GatewayOptions) {
     });
     // Only authenticated Workers see the host ceiling. Keep the grant wire shape for older Workers.
     const workerGrant = (c: Connection, registration: Registration) => {
-        const access = c.dotBinding && readAccess(store, c.userID, { ...c.dotBinding, machineID: c.machineID });
+        const access = c.dotBinding && (!c.dotOwnerPath || c.dotCredentialDigest) ? readAccess(store, c.userID, { ...c.dotBinding, machineID: c.machineID }) : undefined;
         return { ...ok({ ...withoutCredential(c), ...(access?.revision && { dotAccessRevision: access.revision }),
             ...(access && limited(access) && { dotReceiptOnly: true }) }),
             launchOptions: (registration as WorkerRegistration).launchOptions ?? null };

@@ -37,6 +37,24 @@ type ManagedGrant = {
     persistent: true; ownerPath: true;
 };
 
+// Only this binding survives restart. Keep the original queue identity on the
+// signed Worker wire, without issuing a service token or storing a lease.
+export type DotTarget = Pick<Connection, 'id' | 'userID' | 'workerID' | 'machineID' | 'workerFingerprint' | 'methods'
+    | 'dotAccessRevision' | 'dotDetached'> & {
+    dotBinding: NonNullable<Connection['dotBinding']>;
+    project: { id: string; directory: string };
+    state: 'approved' | 'revoked';
+};
+
+export function targetFrom(c: Connection): DotTarget {
+    if (!c.dotBinding || !c.dotOwnerPath || c.projects?.length !== 1 || c.sessionIDs.length
+        || c.options || c.codebuddyLaunch || (c.state !== 'approved' && c.state !== 'revoked'))
+        throw new ApiError('SCOPE_DENIED', 403);
+    const { id, userID, workerID, machineID, workerFingerprint, methods, dotBinding, state } = c;
+    return { id, userID, workerID, machineID, workerFingerprint, methods, dotBinding, state, project: c.projects[0],
+        ...(c.dotAccessRevision && { dotAccessRevision: c.dotAccessRevision }), ...(c.dotDetached && { dotDetached: true }) };
+}
+
 export class Grants {
     constructor(readonly store: MetadataStore, readonly workers: WorkerRegistration[], private now = Date.now, private maxGrantMs = 3600000, private clients?: Registration[],
         private serviceClients: ServiceClientRegistration[] = [], private maxServiceGrantMs = MAX_SERVICE_GRANT_MS) {}
@@ -97,10 +115,34 @@ export class Grants {
         return [...this.store.list<Connection>('connection:'), ...this.store.list<Connection>('dot-grant:')]
             .filter(c => c.userID === userID && !this.retired(c));
     }
+    private projectTarget(target: DotTarget): Connection {
+        const { project, ...identity } = target;
+        const client = dotClient(identity.userID, identity.dotBinding);
+        // Identical within a check window for the Worker's double authorization.
+        const hour = 3600000;
+        return { ...identity, clientID: client.id, clientName: client.name, clientFingerprint: serviceClientFingerprint(client),
+            credentialMode: 'service-token-v1', scopeVersion: 3, dotOwnerPath: true,
+            projectIDs: [project.id], projects: [project], sessionIDs: [],
+            expiresAt: (Math.floor(this.now() / hour) + 2) * hour, createdAt: 0, pendingUntil: 0, digest: '', challenge: '' };
+    }
+    registerTarget(target: DotTarget) {
+        const view = this.projectTarget(target);
+        const worker = this.workers.find(w => w.userID === view.userID && w.id === view.workerID);
+        if (!worker || hash(worker.publicKey) !== view.workerFingerprint) throw new ApiError('SCOPE_DENIED', 403);
+        checkBoundProjects(view, worker, this.now());
+        if (this.find(view.id) || !this.store.claim('dot-target:' + view.id, target)) throw new ApiError('REQUEST_ID_CONFLICT', 409);
+        return view;
+    }
     find(id: string) {
+        const target = this.store.get<DotTarget>('dot-target:' + id);
+        if (target) return this.projectTarget(target);
         return this.store.get<Connection>(`connection:${id}`) ?? this.store.get<Connection>(`dot-grant:${id}`);
     }
     private persist(c: Connection) {
+        if (c.dotOwnerPath && this.store.get('dot-target:' + c.id)) {
+            this.store.set('dot-target:' + c.id, targetFrom(c));
+            return;
+        }
         // Older gateways own only connection: records. They must never reconcile
         // an unknown managed Dot identity as a revoked external registration.
         this.store.set(c.dotBinding ? `dot-grant:${c.id}` : `connection:${c.id}`, c);
@@ -161,6 +203,7 @@ export class Grants {
     /** Display-only label; editing it must not touch the approval digest or granted scope. */
     rename(id: string, userID: string, name: string) {
         const c = this.owner(id, userID), label = name.trim();
+        if (c.dotOwnerPath) throw new ApiError('DOT_PROJECT_MANAGED', 409);
         if (this.retired(c)) throw new ApiError('PROJECT_ACCESS_RETIRED', 410);
         if (label) c.name = label; else delete c.name;
         this.persist(c); return this.view(c);
@@ -301,7 +344,9 @@ export class Grants {
             this.checkMethod(live, method);
             return live;
         }
-        return this.active(id, undefined, method);
+        const live = this.active(id, undefined, method);
+        if (live.dotOwnerPath) this.checkMethod(live, method);
+        return live;
     }
     /** Ephemeral read scope for a specific stored intent. Never persist this projection
      * or return it through service-token authentication or ordinary worker authorization. */

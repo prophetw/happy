@@ -21,6 +21,14 @@ export const followSchema = bindingIdentity.extend({
     method: z.enum(['sessions.send','sessions.cancel','sessions.status','sessions.logs','sessions.result','requests.get','options.list']),
     params: z.record(z.string(),z.unknown()),
 });
+export const dispatchSchema = followSchema.extend({
+    method: z.enum(['tasks.create', ...followSchema.shape.method.options]),
+});
+
+export function directoryRouteID(origin: string, input: z.infer<typeof dispatchSchema>) {
+    const hex = hash(JSON.stringify(['owner-directory-v1', origin, input.workspaceId, input.dotId, input.machineID, input.directory]));
+    return [hex.slice(0,8), hex.slice(8,12), '4' + hex.slice(13,16), '8' + hex.slice(17,20), hex.slice(20,32)].join('-');
+}
 export const taskPathSchema = bindingIdentity.extend({
     workerID: identifier, machineID: identifier, directory: directoryPath, credentialDigest: digest,
 });
@@ -56,6 +64,26 @@ export class DotProjects {
             ...(w.directorySelection && { directoryRoots: w.directorySelection.roots }),
         })) };
     }
+    // The request is authenticated by the account owner. A directory alone
+    // never authorizes an existing session. The gateway still checks its intent.
+    dispatch(userID: string, w: WorkerRegistration, input: z.infer<typeof dispatchSchema>, origin: string) {
+        if (input.grantID !== directoryRouteID(origin, input) || w.userID !== userID || w.machineID !== input.machineID)
+            throw new ApiError('SCOPE_DENIED', 403);
+        if (this.grants.store.get(revokeKey(userID, input))) throw new ApiError('GRANT_REVOKED', 403);
+        const prior = this.grants.find(input.grantID);
+        if (prior) {
+            if (!prior.dotOwnerPath || !sameOwner(prior, userID, input) || prior.workerID !== w.id
+                || prior.machineID !== input.machineID || prior.projects?.length !== 1 || prior.projects[0].id !== input.projectID
+                || prior.projects[0].directory !== input.directory) throw new ApiError('SCOPE_DENIED', 403);
+            return this.grants.forJob(prior.id, input.method);
+        }
+        if (input.method !== 'tasks.create') throw new ApiError('NOT_FOUND', 404);
+        if (!requiredMethods.every(m => w.methods.includes(m))) throw new ApiError('DOT_PROJECT_METHODS_UNAVAILABLE', 403);
+        return this.grants.registerTarget({ id: input.grantID, userID, workerID: w.id, workerFingerprint: hash(w.publicKey),
+            machineID: w.machineID, dotBinding: { workspaceId: input.workspaceId, dotId: input.dotId }, state: 'approved',
+            project: { id: input.projectID, directory: input.directory },
+            methods: [...requiredMethods, ...(w.methods.includes('sessions.cancel') ? ['sessions.cancel' as const] : [])] });
+    }
     // The credential is only for the existing dispatch/receipt protocol. It is
     // never listed as a selected project, nor can a caller supply methods or sessions.
     taskPath(userID: string, w: WorkerRegistration, input: z.infer<typeof taskPathSchema>, projectID: string) {
@@ -73,7 +101,7 @@ export class DotProjects {
         }
         if (!requiredMethods.every(method => w.methods.includes(method))) throw new ApiError('DOT_PROJECT_METHODS_UNAVAILABLE', 403);
         const scope = { workerID: w.id, machineID: w.machineID, scopeVersion: 3,
-            methods: [...requiredMethods, ...(w.methods.includes('sessions.cancel') ? ['sessions.cancel'] : [])],
+            methods: [...requiredMethods, ...(w.methods.includes('sessions.cancel') ? ['sessions.cancel' as const] : [])],
             sessionIDs: [], projectIDs: [projectID], projects: [{ id: projectID, directory: input.directory }],
             expiresAt: this.now() + this.maxGrantMs };
         return summary(this.grants.createDot(userID, binding, input.grantID, input.credentialDigest, scope,

@@ -419,3 +419,38 @@ it('withdraws a project bearer and follows only its original signed session unde
     expect((await follow('sessions.status',{sessionID})).status).toBe(403);
     expect((await send()).status).toBe(403);
 });
+
+it('dispatches an owner directory once, recovers its queue after restart and refuses stale or foreign targets', async () => {
+    const r = await setup({ directorySelection: false, serviceTokens: { clients: [] } });
+    await r.startWorker();
+    const { workspaceId, dotId, machineID } = selection().input;
+    const directory = r.projectB, projectID = directoryProjectID(directory);
+    const hex = hash(JSON.stringify(['owner-directory-v1', 'http://127.0.0.1', workspaceId, dotId, machineID, directory]));
+    const grantID = [hex.slice(0,8), hex.slice(8,12), '4' + hex.slice(13,16), '8' + hex.slice(17,20), hex.slice(20,32)].join('-');
+    const target = { workspaceId, dotId, machineID, grantID, directory, projectID };
+    const dispatch = (method: string, params: unknown, override = {}, user = 'A') =>
+        r.ownerRequest('/dot-projects/dispatch', 'POST', { ...target, method, params, ...override }, user);
+    const params = { requestID: 'one', machineID, projectID };
+    expect((await dispatch('tasks.create', params, {}, 'B')).status).toBe(403);
+    expect((await dispatch('tasks.create', params, { dotId: randomUUID() })).status).toBe(403);
+    expect((await dispatch('tasks.create', params, { directory: r.project })).status).toBe(403);
+    expect((await dispatch('options.list', { machineID })).body.data.defaultAgent).toBe('codex');
+    expect((await dispatch('requests.get', { requestID: 'one' })).status).toBe(404);
+    const first = await dispatch('tasks.create', params);
+    expect(first.body, JSON.stringify(first.body)).toMatchObject({ ok: true, data: { state: 'confirmed' } });
+    const sessionID = first.body.data.sessionID;
+    expect(r.launches[0].directory).toBe(directory);
+    expect((await dispatch('tasks.create', params)).body.data.sessionID).toBe(sessionID);
+    expect((await dispatch('tasks.create', { ...params, title: 'changed' })).status).toBe(409);
+    expect(r.spawnCount).toBe(1);
+    expect((await dispatch('sessions.send', { sessionID, text: 'one', requestID: 'two' })).body.ok).toBe(true);
+    await r.waitForSubmitted(grantID, 'two', async () => (await dispatch('requests.get', { requestID: 'two' })).body);
+    await r.restartGateway();
+    await r.startWorker();
+    expect((await dispatch('sessions.status', { sessionID })).body.ok).toBe(true);
+    expect((await dispatch('requests.get', { requestID: 'two' })).body.data.sessionID).toBe(sessionID);
+    expect((await dispatch('tasks.create', params)).body.data.sessionID).toBe(sessionID);
+    expect(r.spawnCount).toBe(1);
+    expect((await r.ownerRequest('/dot-projects/revoke', 'POST', { workspaceId, dotId, grantID })).status).toBe(200);
+    expect((await dispatch('tasks.create', params)).body.error.code).toBe('GRANT_REVOKED');
+});
