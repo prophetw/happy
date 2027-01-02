@@ -19,6 +19,7 @@ function operation(path: string, verb: string, operationId: string, security: st
         responses: Object.fromEntries([200,202,400,401,403,404,409,413,426,429,503].map(status => [String(status), { description: status === 202 ? 'Mutation outcome uncertain: query the SAME requestID; no automatic redispatch.' : String(status), content: { 'application/json': { schema: { $ref: '#/components/schemas/Envelope' } } } }])) };
 }
 operation('/connections','post','requestConnection','ClientProof','Create pending consent only; no access until explicit approval.',scopeSchema);
+operation('/site-owner','get','siteOwner','OwnerBearer','Check whether the authenticated Happy account is the configured single-host site owner. Returns only { isOwner: boolean }.');
 operation('/dot-projects/options','get','dotProjectOptions','OwnerBearer','List registered machines and shortcut candidates without checking leases.');
 operation('/dot-projects/task-options','post','previewDotTask','OwnerBearer','Preview Worker capabilities without registering a target.',taskOptions);
 operation('/dot-projects/dispatch','post','dispatchDotTask','OwnerBearer','Dispatch by workspace, Dot, machine and absolute directory. Only task creation can register a durable target.',dispatchSchema);

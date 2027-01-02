@@ -46,7 +46,7 @@ export async function automationWorkerMain(argv: string[], codexDefaultModel?: s
 /** Single-host setup invokes this only after the local Relay account owner opts in. */
 export async function registerSingleHostWorker(input: {
     relayURL: string; happyHomeDirectory: string; token: string; secret?: Uint8Array; contentPublicKey?: Uint8Array;
-    machineId: string; machineKey: Uint8Array;
+    machineId: string; machineKey: Uint8Array; signal?: AbortSignal;
 }) {
     const { normalizeServerUrl } = await import('@slopus/happy-wire/serverUrl');
     const hasSecret = Boolean(input.secret && input.secret.length === 32);
@@ -90,10 +90,11 @@ export async function registerSingleHostWorker(input: {
         return { ...settings, machineId: input.machineId, serverUrl: relayURL };
     });
     const api = await ApiClient.create({ token: input.token, encryption: { type: 'dataKey', publicKey, machineKey: input.machineKey } }, { serverUrl: relayURL });
-    try { await api.getExistingAutomationMachine(input.machineId); }
-    catch {
+    try { await api.getExistingAutomationMachine(input.machineId, input.signal); }
+    catch (error) {
+        if (input.signal?.aborted) throw error;
         await api.getOrCreateMachine({ machineId: input.machineId, metadata: initialMachineMetadata });
-        await api.getExistingAutomationMachine(input.machineId);
+        await api.getExistingAutomationMachine(input.machineId, input.signal);
     }
 }
 

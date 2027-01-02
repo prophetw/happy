@@ -31,7 +31,7 @@ type DispatchTiming = { requestDigest: string; receivedAt: number; claimedAt?: n
 type PendingJob = Job & { history?: true; intent?: Intent; resolve: (value: any) => void; timer?: ReturnType<typeof setTimeout>; delivered: boolean;
     offeredAt?: number; acked?: boolean; reoffered?: boolean; timing?: DispatchTiming };
 export type GatewayOptions = {
-    directory: string; origin: string; additionalBrowserOrigins?: string[]; clients: Registration[]; workers: WorkerRegistration[];
+    directory: string; origin: string; additionalBrowserOrigins?: string[]; siteOwnerUserID?: string; clients: Registration[]; workers: WorkerRegistration[];
     verifyOwner: (authorization: string | undefined) => Promise<string>;
     now?: () => number; timeoutMs?: number; maxGrantMs?: number;
     /** Re-offer the same claim if handoff is incomplete. For send, a check authorizes
@@ -602,6 +602,12 @@ export function createGateway(options: GatewayOptions) {
         if (!pathWorkers.has(id)) throw new ApiError('WORKER_HOST_READ_UPGRADE_REQUIRED', 426);
         return worker;
     }
+    app.get(`${base}/site-owner`, async req => {
+        const userID = await owner(req);
+        limit(`site-owner:${userID}`, 120);
+        if (!options.siteOwnerUserID) throw new ApiError('NOT_FOUND', 404);
+        return ok({ isOwner: userID === options.siteOwnerUserID });
+    });
     app.get(`${base}/host-read/machines`, async req => {
         const userID = await owner(req);
         limit(`host-read-machines:${userID}`, 120);

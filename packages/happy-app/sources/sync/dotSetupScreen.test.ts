@@ -156,6 +156,10 @@ describe('DotSetupScreen account mismatch prompt, localization, and retry flows'
                     lastBackup: null,
                 });
             }
+            if (url === '/happy-control/v1/site-owner') {
+                const authHeader = (init?.headers as Record<string, string> | undefined)?.Authorization ?? '';
+                return Response.json({ version: 1, ok: true, data: { isOwner: authHeader === `Bearer ${ORIGINAL_CREDS.token}` } });
+            }
             if (url === '/dot-setup/api/challenge') {
                 return Response.json({ challenge: 'a'.repeat(64) });
             }
@@ -247,6 +251,10 @@ describe('DotSetupScreen account mismatch prompt, localization, and retry flows'
                     publicOrigin: '',
                     lastBackup: null,
                 });
+            }
+            if (url === '/happy-control/v1/site-owner') {
+                const authHeader = (init?.headers as Record<string, string> | undefined)?.Authorization ?? '';
+                return Response.json({ version: 1, ok: true, data: { isOwner: authHeader === `Bearer ${ORIGINAL_CREDS.token}` } });
             }
             if (url === '/dot-setup/api/challenge') {
                 return Response.json({ challenge: 'b'.repeat(64) });
@@ -400,6 +408,138 @@ describe('DotSetupScreen account mismatch prompt, localization, and retry flows'
         await act(async () => { renderer = create(React.createElement(DotSetupScreen)); });
         expect(getErrorText(renderer)).toBe(dotSetupEn.errors.IMPORT_ACCOUNT_MISMATCH);
         expect(findByTestID(renderer, 'dot-setup-relogin-original-account')?.props.title).toBe(dotSetupEn.reloginWithOriginalAccount);
+        await act(async () => renderer.unmount());
+    });
+
+    it('blocks completion, foreign recovery key, and workspace entry on stale 409 ALREADY_CONFIGURED from wrong account, then unlocks after switching to owner', async () => {
+        let siteConfigured = false;
+        vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+            const url = String(input);
+            if (url === '/dot-setup/api/status') {
+                return Response.json({
+                    configured: siteConfigured,
+                    pending: false,
+                    projectPath: '/projects/default',
+                    enableWorker: true,
+                    publicOrigin: '',
+                    lastBackup: null,
+                });
+            }
+            if (url === '/dot-setup/api/challenge') return Response.json({ challenge: 'f'.repeat(64) });
+            if (url === '/dot-setup/api/configure') {
+                // Another window already finished configuring the site with ORIGINAL_CREDS.
+                siteConfigured = true;
+                return new Response(JSON.stringify({ error: 'ALREADY_CONFIGURED' }), {
+                    status: 409,
+                    headers: { 'Content-Type': 'application/json' },
+                });
+            }
+            if (url === '/happy-control/v1/site-owner') {
+                const authHeader = (init?.headers as Record<string, string> | undefined)?.Authorization ?? '';
+                return Response.json({ version: 1, ok: true, data: { isOwner: authHeader === `Bearer ${ORIGINAL_CREDS.token}` } });
+            }
+            return new Response('not found', { status: 404 });
+        }));
+
+        let renderer: any;
+        await act(async () => { renderer = create(React.createElement(DotSetupScreen)); });
+        await flushAsync();
+
+        // Wrong account submits stale form -> receives 409 ALREADY_CONFIGURED
+        await fillAndSubmit(renderer);
+
+        const wrongTree = JSON.stringify(renderer.toJSON());
+        expect(wrongTree).not.toContain('配置已完成');
+        expect(wrongTree).not.toContain('打开 Dots 工作台');
+        expect(findByTestID(renderer, 'dot-setup-recovery-key')).toBeUndefined();
+        expect(findByTestID(renderer, 'dot-setup-open-workspace')).toBeUndefined();
+        expect(getErrorText(renderer)).toBe(dotSetupZhHans.errors.ALREADY_CONFIGURED_OTHER_ACCOUNT);
+
+        const switchBtn = findByTestID(renderer, 'dot-setup-relogin-original-account');
+        expect(switchBtn).toBeDefined();
+        expect(switchBtn.props.title).toBe(dotSetupZhHans.switchToBoundAccount);
+        await act(async () => { switchBtn.props.onPress(); });
+        expect(mocks.push).toHaveBeenCalledWith('/restore/manual');
+
+        // User switches back to actual site owner -> completion, owner key, and workspace CTA appear!
+        mocks.credentials = ORIGINAL_CREDS;
+        await act(async () => { renderer.update(React.createElement(DotSetupScreen)); });
+        await flushAsync();
+
+        const ownerTree = JSON.stringify(renderer.toJSON());
+        expect(ownerTree).toContain('配置已完成');
+        expect(findByTestID(renderer, 'dot-setup-recovery-key')).toBeDefined();
+        expect(findByTestID(renderer, 'dot-setup-open-workspace')).toBeDefined();
+        expect(getErrorText(renderer)).toBe('');
+
+        await act(async () => renderer.unmount());
+    });
+
+    it('blocks completion on fresh browser with wrong account after restart (including hub/external-only mode) and fails closed when ownership check fails', async () => {
+        // 1. Fresh browser logged into wrong account on an already-configured hub (enableWorker=false)
+        let ownerApiStatus = 200;
+        vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+            const url = String(input);
+            if (url === '/dot-setup/api/status') {
+                return Response.json({
+                    configured: true,
+                    pending: false,
+                    projectPath: '/projects/default',
+                    enableWorker: false,
+                    publicOrigin: '',
+                    lastBackup: null,
+                });
+            }
+            if (url === '/happy-control/v1/site-owner') {
+                if (ownerApiStatus !== 200) {
+                    return new Response(JSON.stringify({ ok: false }), { status: ownerApiStatus });
+                }
+                const authHeader = (init?.headers as Record<string, string> | undefined)?.Authorization ?? '';
+                return Response.json({ version: 1, ok: true, data: { isOwner: authHeader === `Bearer ${ORIGINAL_CREDS.token}` } });
+            }
+            return new Response('not found', { status: 404 });
+        }));
+
+        let renderer: any;
+        await act(async () => { renderer = create(React.createElement(DotSetupScreen)); });
+        await flushAsync();
+
+        const freshWrongTree = JSON.stringify(renderer.toJSON());
+        expect(freshWrongTree).not.toContain('配置已完成');
+        expect(findByTestID(renderer, 'dot-setup-recovery-key')).toBeUndefined();
+        expect(findByTestID(renderer, 'dot-setup-open-workspace')).toBeUndefined();
+        expect(getErrorText(renderer)).toBe(dotSetupZhHans.errors.ALREADY_CONFIGURED_OTHER_ACCOUNT);
+        expect(findByTestID(renderer, 'dot-setup-relogin-original-account')).toBeDefined();
+        await act(async () => renderer.unmount());
+
+        // 2. Ownership verification 503 -> fail closed (never show completion or key), retry recovers for real owner
+        mocks.credentials = ORIGINAL_CREDS;
+        ownerApiStatus = 503;
+        await act(async () => { renderer = create(React.createElement(DotSetupScreen)); });
+        await flushAsync();
+
+        expect(JSON.stringify(renderer.toJSON())).not.toContain('配置已完成');
+        expect(findByTestID(renderer, 'dot-setup-recovery-key')).toBeUndefined();
+        expect(findByTestID(renderer, 'dot-setup-open-workspace')).toBeUndefined();
+        expect(getErrorText(renderer)).toBe(dotSetupZhHans.errors.ownerVerifyFailed);
+        const retryBtn = findByTestID(renderer, 'dot-setup-retry-owner-check');
+        expect(retryBtn).toBeDefined();
+
+        ownerApiStatus = 200;
+        await act(async () => { retryBtn.props.onPress(); });
+        await flushAsync();
+        expect(JSON.stringify(renderer.toJSON())).toContain('配置已完成');
+        expect(findByTestID(renderer, 'dot-setup-recovery-key')).toBeDefined();
+        expect(findByTestID(renderer, 'dot-setup-open-workspace')).toBeDefined();
+        await act(async () => renderer.unmount());
+
+        // 3. Unauthenticated browser on configured site -> no recovery key, no workspace CTA, shows restore account button
+        mocks.credentials = null;
+        await act(async () => { renderer = create(React.createElement(DotSetupScreen)); });
+        await flushAsync();
+        expect(findByTestID(renderer, 'dot-setup-recovery-key')).toBeUndefined();
+        expect(findByTestID(renderer, 'dot-setup-open-workspace')).toBeUndefined();
+        expect(findByTestID(renderer, 'dot-setup-restore-bound-account')).toBeDefined();
         await act(async () => renderer.unmount());
     });
 });

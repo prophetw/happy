@@ -30,6 +30,7 @@ const serviceTokenMcp = z.object({ mode: z.literal('service-token-v1') }).strict
 export const hostConfigSchema = z.object({ version: z.literal(1), role: z.literal('host'),
     listen: z.object({ host: z.literal('127.0.0.1'), port: z.number().int().min(1024).max(65535) }).strict(),
     origin: https.refine(s => new URL(s).origin === s), additionalBrowserOrigins: additionalBrowserOriginsSchema, relayURL: https, stateDirectory: absolute,
+    siteOwnerUserID: identifier.optional(),
     clients: z.array(registrationSchema), workers: z.array(workerRegistrationSchema),
     // Default remains one hour. A longer finite policy still requires exact owner approval.
     maxGrantMs: z.number().int().min(1000).max(7 * 24 * 3600000).default(3600000),

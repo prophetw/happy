@@ -54,12 +54,29 @@ function DotSetup() {
     const [recoveryError, setRecoveryError] = React.useState('');
     const [recoveryBusy, setRecoveryBusy] = React.useState(false);
     const [copiedKey, setCopiedKey] = React.useState(false);
+    const [ownerCheck, setOwnerCheck] = React.useState<{ token: string; state: 'owner' | 'mismatch' | 'error' } | null>(null);
+    const [ownerCheckAttempt, setOwnerCheckAttempt] = React.useState(0);
     const saving = React.useRef(false);
     const currentSecretRef = React.useRef<string>(auth.credentials?.secret ?? '');
     currentSecretRef.current = auth.credentials?.secret ?? '';
     const mismatchedSecretRef = React.useRef<string | null>(null);
     const pending = status?.pending === true;
+    const currentToken = auth.credentials?.token ?? '';
+    // Derive ownership state synchronously from the active token so switching accounts or
+    // receiving configured=true never flashes "配置已完成", a foreign key, or workspace entry.
+    const resolvedOwnerState: 'idle' | 'checking' | 'owner' | 'mismatch' | 'error' = !status?.configured || !auth.isAuthenticated || !currentToken
+        ? 'idle'
+        : ownerCheck?.token === currentToken
+            ? ownerCheck.state
+            : 'checking';
     const translateSetupError = React.useCallback((errorCode: DotSetupErrorCode) => t(`dotSetup.errors.${errorCode}`), []);
+
+    React.useEffect(() => {
+        setRecoveryInput('');
+        setRecoveryVerified(false);
+        setRecoveryError('');
+        setCopiedKey(false);
+    }, [auth.credentials?.secret]);
 
     React.useEffect(() => {
         const currentSecret = auth.credentials?.secret ?? '';
@@ -150,11 +167,75 @@ function DotSetup() {
         };
     }, [statusAttempt]);
 
+    React.useEffect(() => {
+        if (!status?.configured || !auth.isAuthenticated || !currentToken) return;
+        const controller = new AbortController();
+        const verifySiteOwner = async () => {
+            try {
+                const response = await fetch('/happy-control/v1/site-owner', {
+                    headers: { Authorization: `Bearer ${currentToken}` },
+                    cache: 'no-store',
+                    redirect: 'error',
+                    signal: controller.signal,
+                });
+                if (controller.signal.aborted) return;
+                if (response.ok) {
+                    const payload = await response.json().catch(() => null) as { ok?: unknown; data?: { isOwner?: unknown } } | null;
+                    if (controller.signal.aborted) return;
+                    if (payload?.ok === true && typeof payload.data?.isOwner === 'boolean') {
+                        setOwnerCheck({ token: currentToken, state: payload.data.isOwner ? 'owner' : 'mismatch' });
+                        return;
+                    }
+                    setOwnerCheck({ token: currentToken, state: 'error' });
+                    return;
+                }
+                // Compatibility fallback for older Control binaries without /site-owner when built-in worker is enabled.
+                if (response.status === 404 && status.enableWorker !== false) {
+                    const machinesRes = await fetch('/happy-control/v1/host-read/machines', {
+                        headers: { Authorization: `Bearer ${currentToken}` },
+                        cache: 'no-store',
+                        redirect: 'error',
+                        signal: controller.signal,
+                    });
+                    if (controller.signal.aborted) return;
+                    if (machinesRes.ok) {
+                        const machinesPayload = await machinesRes.json().catch(() => null) as {
+                            ok?: unknown;
+                            data?: { workers?: Array<{ id?: unknown }> };
+                        } | null;
+                        if (controller.signal.aborted) return;
+                        if (machinesPayload?.ok === true && Array.isArray(machinesPayload.data?.workers)) {
+                            const ownsSingleHostWorker = machinesPayload.data.workers.some(w => w?.id === 'single-host-worker');
+                            setOwnerCheck({ token: currentToken, state: ownsSingleHostWorker ? 'owner' : 'mismatch' });
+                            return;
+                        }
+                    }
+                }
+                // Fail closed: never claim ownership or show completion when verification cannot succeed.
+                setOwnerCheck({ token: currentToken, state: 'error' });
+            } catch {
+                if (!controller.signal.aborted) {
+                    setOwnerCheck({ token: currentToken, state: 'error' });
+                }
+            }
+        };
+        void verifySiteOwner();
+        return () => {
+            controller.abort();
+        };
+    }, [status?.configured, status?.enableWorker, auth.isAuthenticated, currentToken, ownerCheckAttempt]);
+
     const retryStatus = () => {
         setError('');
         setAccountMismatch(false);
         mismatchedSecretRef.current = null;
+        setOwnerCheck(null);
         setStatusAttempt(value => value + 1);
+    };
+
+    const retryOwnerCheck = () => {
+        setOwnerCheck(null);
+        setOwnerCheckAttempt(value => value + 1);
     };
 
     const copyRecoveryKey = async () => {
@@ -251,7 +332,18 @@ function DotSetup() {
             });
             if (!response.ok) {
                 const body = await response.json().catch(() => null) as { error?: string; errorCode?: string } | null;
-                if (body?.error !== 'ALREADY_CONFIGURED' && body?.error !== 'SETUP_PENDING') {
+                if (body?.error === 'ALREADY_CONFIGURED') {
+                    // Refresh status and force fresh ownership verification; never treat 409 as
+                    // success for the current browser account without proving site ownership.
+                    setCode('');
+                    setApiKey('');
+                    setOwnerCheck(null);
+                    setOwnerCheckAttempt(value => value + 1);
+                    setStatus(prev => ({ ...(prev ?? { configured: false, pending: true }), configured: false, pending: true, enableWorker }));
+                    setStatusAttempt(value => value + 1);
+                    return;
+                }
+                if (body?.error !== 'SETUP_PENDING') {
                     const resolved = resolveDotSetupConfigureError(
                         { error: body?.error, errorCode: body?.errorCode },
                         t('dotSetup.errors.fallback'),
@@ -263,6 +355,7 @@ function DotSetup() {
                     return;
                 }
             }
+            setOwnerCheck(null);
             setStatus(prev => ({ ...(prev ?? { configured: false, pending: true }), configured: false, pending: true, enableWorker }));
             setStatusAttempt(value => value + 1);
         } catch {
@@ -278,58 +371,95 @@ function DotSetup() {
     return <ScrollView style={styles.screen} contentContainerStyle={styles.page} keyboardShouldPersistTaps="handled">
         <View style={styles.content}>
             <Text accessibilityRole="header" style={styles.title}>Happy Dot 首次配置</Text>
-            {status?.configured ? <>
-                <Text style={styles.description}>
-                    配置已完成。安装服务未保存你的恢复密钥；请务必妥善保存并验证恢复密钥后再投入真实数据。
-                </Text>
-                {!!status.publicOrigin && (
-                    <Text selectable style={styles.description}>对外访问入口：{status.publicOrigin}</Text>
-                )}
-                <Text style={styles.description}>
-                    最近备份：{status.lastBackup?.lastBackupAt ? `${status.lastBackup.lastBackupAt}（${status.lastBackup.outputName ?? ''}）` : '尚未备份（建议运行 ./dot-admin backup）'}
-                </Text>
-                {auth.isAuthenticated && !!formattedRecoveryKey && (
-                    <View style={styles.recoveryBox}>
-                        <Text style={styles.label}>保存并验证恢复密钥（仅本浏览器可见）</Text>
-                        <Text selectable testID="dot-setup-recovery-key" style={styles.mono}>{formattedRecoveryKey}</Text>
-                        <Pressable accessibilityRole="button" onPress={() => void copyRecoveryKey()} style={styles.inlineBtn}>
-                            <Text style={styles.inlineBtnText}>{copiedKey ? '已复制恢复密钥' : '复制恢复密钥'}</Text>
-                        </Pressable>
-                        {recoveryVerified ? (
-                            <Text testID="dot-setup-recovery-verified" style={styles.success}>
-                                已通过恢复登录校验：该密钥可独立恢复你的账号与密文数据。
-                            </Text>
-                        ) : (
-                            <View style={styles.field}>
-                                <Text style={styles.description}>粘贴你刚刚保存的恢复密钥，验证可用它重新登录当前服务器：</Text>
-                                <TextInput
-                                    style={styles.input}
-                                    testID="dot-setup-recovery-verify-input"
-                                    accessibilityLabel="验证恢复密钥"
-                                    autoComplete="off"
-                                    autoCapitalize="none"
-                                    autoCorrect={false}
-                                    placeholder="粘贴保存好的恢复密钥…"
-                                    value={recoveryInput}
-                                    onChangeText={setRecoveryInput}
-                                />
-                                {!!recoveryError && <Text accessibilityRole="alert" style={styles.error}>{recoveryError}</Text>}
-                                <RoundButton
-                                    display="inverted"
-                                    title="验证恢复登录"
-                                    loading={recoveryBusy}
-                                    disabled={recoveryBusy || !recoveryInput.trim()}
-                                    onPress={() => void verifyRecoveryLogin()}
-                                />
-                            </View>
-                        )}
-                    </View>
-                )}
-                <RoundButton size="large" title={auth.isAuthenticated ? '打开 Dots 工作台' : '恢复 Happy 账号'}
-                    onPress={() => router.push(auth.isAuthenticated ? '/dots' : '/restore/manual')} />
-                {auth.isAuthenticated && <RoundButton display="inverted" title="备份 Happy 账号"
-                    onPress={() => router.push('/settings/account')} />}
-            </> : pending ? <>
+            {status?.configured ? (
+                !auth.isAuthenticated ? <>
+                    <Text style={styles.description}>{t('dotSetup.configuredUnauthenticated')}</Text>
+                    {!!status.publicOrigin && (
+                        <Text selectable style={styles.description}>对外访问入口：{status.publicOrigin}</Text>
+                    )}
+                    <RoundButton size="large" testID="dot-setup-restore-bound-account" title="恢复 Happy 账号"
+                        onPress={() => router.push('/restore/manual')} />
+                </> : resolvedOwnerState === 'owner' ? <>
+                    <Text style={styles.description}>
+                        配置已完成。安装服务未保存你的恢复密钥；请务必妥善保存并验证恢复密钥后再投入真实数据。
+                    </Text>
+                    {!!status.publicOrigin && (
+                        <Text selectable style={styles.description}>对外访问入口：{status.publicOrigin}</Text>
+                    )}
+                    <Text style={styles.description}>
+                        最近备份：{status.lastBackup?.lastBackupAt ? `${status.lastBackup.lastBackupAt}（${status.lastBackup.outputName ?? ''}）` : '尚未备份（建议运行 ./dot-admin backup）'}
+                    </Text>
+                    {!!formattedRecoveryKey && (
+                        <View style={styles.recoveryBox}>
+                            <Text style={styles.label}>保存并验证恢复密钥（仅本浏览器可见）</Text>
+                            <Text selectable testID="dot-setup-recovery-key" style={styles.mono}>{formattedRecoveryKey}</Text>
+                            <Pressable accessibilityRole="button" onPress={() => void copyRecoveryKey()} style={styles.inlineBtn}>
+                                <Text style={styles.inlineBtnText}>{copiedKey ? '已复制恢复密钥' : '复制恢复密钥'}</Text>
+                            </Pressable>
+                            {recoveryVerified ? (
+                                <Text testID="dot-setup-recovery-verified" style={styles.success}>
+                                    已通过恢复登录校验：该密钥可独立恢复你的账号与密文数据。
+                                </Text>
+                            ) : (
+                                <View style={styles.field}>
+                                    <Text style={styles.description}>粘贴你刚刚保存的恢复密钥，验证可用它重新登录当前服务器：</Text>
+                                    <TextInput
+                                        style={styles.input}
+                                        testID="dot-setup-recovery-verify-input"
+                                        accessibilityLabel="验证恢复密钥"
+                                        autoComplete="off"
+                                        autoCapitalize="none"
+                                        autoCorrect={false}
+                                        placeholder="粘贴保存好的恢复密钥…"
+                                        value={recoveryInput}
+                                        onChangeText={setRecoveryInput}
+                                    />
+                                    {!!recoveryError && <Text accessibilityRole="alert" style={styles.error}>{recoveryError}</Text>}
+                                    <RoundButton
+                                        display="inverted"
+                                        title="验证恢复登录"
+                                        loading={recoveryBusy}
+                                        disabled={recoveryBusy || !recoveryInput.trim()}
+                                        onPress={() => void verifyRecoveryLogin()}
+                                    />
+                                </View>
+                            )}
+                        </View>
+                    )}
+                    <RoundButton size="large" testID="dot-setup-open-workspace" title="打开 Dots 工作台"
+                        onPress={() => router.push('/dots')} />
+                    <RoundButton display="inverted" title="备份 Happy 账号"
+                        onPress={() => router.push('/settings/account')} />
+                </> : resolvedOwnerState === 'mismatch' ? <>
+                    <Text accessibilityRole="alert" testID="dot-setup-error" style={styles.error}>
+                        {t('dotSetup.errors.ALREADY_CONFIGURED_OTHER_ACCOUNT')}
+                    </Text>
+                    <RoundButton
+                        size="large"
+                        testID="dot-setup-relogin-original-account"
+                        title={t('dotSetup.switchToBoundAccount')}
+                        onPress={() => router.push('/restore/manual')}
+                    />
+                </> : resolvedOwnerState === 'error' ? <>
+                    <Text accessibilityRole="alert" testID="dot-setup-error" style={styles.error}>
+                        {t('dotSetup.errors.ownerVerifyFailed')}
+                    </Text>
+                    <RoundButton
+                        testID="dot-setup-retry-owner-check"
+                        title={t('dotSetup.retryOwnerCheck')}
+                        onPress={retryOwnerCheck}
+                    />
+                    <RoundButton
+                        display="inverted"
+                        testID="dot-setup-relogin-original-account"
+                        title={t('dotSetup.switchToBoundAccount')}
+                        onPress={() => router.push('/restore/manual')}
+                    />
+                </> : <>
+                    <Text style={styles.description}>{t('dotSetup.verifyingOwner')}</Text>
+                    <ActivityIndicator accessibilityLabel={t('dotSetup.verifyingOwner')} color={theme.colors.textSecondary} />
+                </>
+            ) : pending ? <>
                 <Text style={styles.description}>正在启动 Dots 工作台与服务。</Text>
                 {error ? <>
                     <Text accessibilityRole="alert" testID="dot-setup-error" style={styles.error}>{error}</Text>

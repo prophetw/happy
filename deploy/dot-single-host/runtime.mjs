@@ -23,6 +23,10 @@ const webOrigin = process.env.DOT_WEB_ORIGIN;
 const hasEnvPublicOrigin = Object.hasOwn(process.env, 'DOT_PUBLIC_ORIGIN');
 const envPublicOrigin = (process.env.DOT_PUBLIC_ORIGIN || '').trim();
 const envEnableWorker = process.env.DOT_ENABLE_WORKER !== '0';
+const relayWaitTimeoutMs = (() => {
+    const parsed = Number(process.env.DOT_RELAY_WAIT_TIMEOUT_MS);
+    return Number.isFinite(parsed) && parsed > 0 && parsed <= 300_000 ? parsed : 60_000;
+})();
 const relayURL = `${origin}/home-relay`;
 const endpoint = `${origin}/happy-control/v1`;
 const workerID = 'single-host-worker';
@@ -190,6 +194,55 @@ function isHostedReadyForUser(hosted, userID) {
     return Boolean(hosted?.status === 'ready' && userID && (!hosted.userID || hosted.userID === userID));
 }
 
+const tlsErrorCodes = new Set([
+    'CERT_HAS_EXPIRED', 'CERT_NOT_YET_VALID', 'CERT_REVOKED', 'CERT_UNTRUSTED',
+    'DEPTH_ZERO_SELF_SIGNED_CERT', 'SELF_SIGNED_CERT_IN_CHAIN',
+    'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'UNABLE_TO_GET_ISSUER_CERT',
+    'UNABLE_TO_GET_ISSUER_CERT_LOCALLY', 'ERR_TLS_CERT_ALTNAME_INVALID',
+]);
+
+/**
+ * Wait through transient Relay/nginx startup windows (e.g. parallel `docker compose restart`
+ * where Relay/PGlite takes several seconds to listen, yielding 502/503/504 or ECONNREFUSED)
+ * without masking TLS trust failures, unexpected 500s, or permanent outages.
+ */
+async function waitForRelayReady(signal, deadline = Date.now() + relayWaitTimeoutMs) {
+    let waiting = false;
+    while (!signal.aborted) {
+        try {
+            const response = await fetch(`${relayURL}/health`, {
+                redirect: 'error',
+                signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
+            });
+            await response.body?.cancel().catch(() => {});
+            if (response.status < 500) return true;
+            if (![502, 503, 504].includes(response.status)) {
+                throw Error(`RELAY_HEALTH_UNEXPECTED_${response.status}`);
+            }
+        } catch (error) {
+            if (signal.aborted) return false;
+            const causeCode = String(error?.cause?.code || error?.code || '');
+            if (tlsErrorCodes.has(causeCode) || causeCode.startsWith('ERR_TLS_') || causeCode.startsWith('CERT_')) {
+                throw error;
+            }
+            if (String(error?.message || '').startsWith('RELAY_HEALTH_UNEXPECTED_')) {
+                throw error;
+            }
+        }
+        if (Date.now() >= deadline) return true;
+        if (!waiting) {
+            report('WAITING_FOR_RELAY');
+            waiting = true;
+        }
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) return true;
+        await delay(Math.min(1000, remaining), undefined, { signal }).catch(error => {
+            if (error.name !== 'AbortError') throw error;
+        });
+    }
+    return false;
+}
+
 async function waitForSetupAccount(signal) {
     let lastRejectedKey = null;
     while (!signal.aborted) {
@@ -319,6 +372,11 @@ async function startWorker(account, projectPath, enableWorker, stop) {
             'wire_api = "responses"', 'env_key = "OPENAI_API_KEY"');
     }
     await writePrivate(join(codexHome, 'config.toml'), modelConfig.join('\n') + '\n');
+    // Wait through transient Relay/nginx 502/503/504 startup windows (e.g. parallel compose restart)
+    // before registering so Worker does not crash-restart on startup, while preserving real errors.
+    const relayDeadline = Date.now() + relayWaitTimeoutMs;
+    if (!await waitForRelayReady(stop.signal, relayDeadline)) return;
+    const remainingWaitMs = Math.max(0, relayDeadline - Date.now());
     // Bind Worker purely with verified contentPublicKey (no recovery secret stored on host).
     await registerSingleHostWorker({
         relayURL,
@@ -327,6 +385,7 @@ async function startWorker(account, projectPath, enableWorker, stop) {
         contentPublicKey: Buffer.from(account.contentPublicKey, 'base64'),
         machineId: identity.machineID,
         machineKey: Buffer.from(identity.machineKey, 'base64'),
+        ...(remainingWaitMs > 0 ? { signal: AbortSignal.any([stop.signal, AbortSignal.timeout(remainingWaitMs)]) } : {}),
     });
     const registration = { id: workerID, userID: account.userID, name: '本机 Codex', publicKey: identity.publicKey,
         machineID: identity.machineID, projects: [{ id: projectID, directory: projectPath, sessionIDs: [] }], methods, protocol: 1,
@@ -414,6 +473,7 @@ async function startControl(account, projectPath, enableWorker, publicOrigin, st
     await unlinkQuiet(controlFile);
     const host = await startHost({ version: 1, role: 'host', listen: { host: '127.0.0.1', port: 9010 },
         origin, additionalBrowserOrigins, relayURL, stateDirectory: control,
+        siteOwnerUserID: account.userID,
         clients: [], workers, serviceTokens: { clients: [] },
         mcp: { mode: 'service-token-v1' } }, event => process.stdout.write(JSON.stringify({ event: 'happy-control', ...event }) + '\n'));
 
@@ -467,6 +527,7 @@ async function startControl(account, projectPath, enableWorker, publicOrigin, st
             await waitForShutdownSignal(roundStop);
             return shouldRewait;
         }
+        if (!await waitForRelayReady(roundStop.signal)) return shouldRewait;
         while (!roundStop.signal.aborted) {
             if (await directoryWorkerReady(account, registration).catch(() => false)) {
                 if (roundStop.signal.aborted) break;

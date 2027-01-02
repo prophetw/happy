@@ -21,8 +21,14 @@ export const dotSetupEn = {
         fallback: 'Configuration is not complete yet. Please check the service via the installer diagnostics and try again.',
         statusReadFailed: 'Unable to read setup status right now. Please check the setup service and try again.',
         connectionFailed: 'Configuration is not complete yet. Please check your connection and try again, or refresh to check setup status.',
+        ALREADY_CONFIGURED_OTHER_ACCOUNT: 'This site is already configured and bound to a different Happy account. The existing binding was not changed. Please sign in with the account bound to this site.',
+        ownerVerifyFailed: 'This site is configured, but the currently signed-in account could not be verified as the site owner. Please retry verification or switch to the bound account.',
     },
     reloginWithOriginalAccount: 'Sign in with original export account',
+    switchToBoundAccount: 'Sign in with the bound account',
+    retryOwnerCheck: 'Retry account ownership check',
+    verifyingOwner: 'Verifying whether the current account owns this site…',
+    configuredUnauthenticated: 'Setup is complete. Please restore the Happy account bound to this site before opening the Dots workspace.',
 } as const;
 
 export const dotSetupZhHans = {
@@ -48,8 +54,14 @@ export const dotSetupZhHans = {
         fallback: '配置暂未完成。请通过安装器的诊断入口检查服务后重试。',
         statusReadFailed: '暂时无法读取安装状态。请检查安装服务后重试。',
         connectionFailed: '配置暂未完成。请检查连接后重试，或刷新页面查看安装状态。',
+        ALREADY_CONFIGURED_OTHER_ACCOUNT: '此站点已完成配置并绑定到其他 Happy 账号，原有正式绑定未被修改。请切换到该站点已绑定的正确账号重新登录。',
+        ownerVerifyFailed: '站点已完成配置，但暂时无法核验当前登录账号是否为该站点所有者。请重试核验，或切换到已绑定的正确账号重新登录。',
     },
     reloginWithOriginalAccount: '使用原导出账号重新登录',
+    switchToBoundAccount: '切换到正确账号登录',
+    retryOwnerCheck: '重试核验账号归属',
+    verifyingOwner: '正在核验当前账号与站点归属…',
+    configuredUnauthenticated: '配置已完成。请先使用该站点已绑定的 Happy 账号恢复登录，再进入 Dots 工作台。',
 } as const;
 
 export const dotSetupZhHant = {
@@ -75,6 +87,12 @@ export const dotSetupZhHant = {
         fallback: '設定暫未完成。請透過安裝器的診斷入口檢查服務後重試。',
         statusReadFailed: '暫時無法讀取安裝狀態。請檢查安裝服務後重試。',
         connectionFailed: '設定暫未完成。請檢查連線後重試，或重新整理頁面檢視安裝狀態。',
+        ALREADY_CONFIGURED_OTHER_ACCOUNT: '此站點已完成設定並綁定至其他 Happy 帳號，原有正式綁定未被修改。請切換至該站點已綁定的正確帳號重新登入。',
+        ownerVerifyFailed: '站點已完成設定，但暫時無法核驗目前登入帳號是否為該站點擁有者。請重試核驗，或切換至已綁定的正確帳號重新登入。',
     },
     reloginWithOriginalAccount: '使用原匯出帳號重新登入',
+    switchToBoundAccount: '切換至正確帳號登入',
+    retryOwnerCheck: '重試核驗帳號歸屬',
+    verifyingOwner: '正在核驗目前帳號與站點歸屬…',
+    configuredUnauthenticated: '設定已完成。請先使用該站點已綁定的 Happy 帳號復原登入，再進入 Dots 工作台。',
 } as const;

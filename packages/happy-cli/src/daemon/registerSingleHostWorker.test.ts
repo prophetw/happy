@@ -148,4 +148,41 @@ describe('registerSingleHostWorker fail-closed Relay serverUrl persistence', () 
         })).rejects.toThrow('SINGLE_HOST_WORKER_RELAY_CHANGED');
         expect(mocks.getExistingAutomationMachine).not.toHaveBeenCalled();
     });
+
+    it('forwards startup AbortSignal to getExistingAutomationMachine and stops cleanly if aborted without calling getOrCreateMachine', async () => {
+        const home = makeHome();
+        const contentPublicKey = randomBytes(32);
+        const machineKey = randomBytes(32);
+        const controller = new AbortController();
+        mocks.getExistingAutomationMachine.mockResolvedValueOnce({ id: 'machine-signal' });
+
+        const { registerSingleHostWorker } = await import('./automationMain');
+        await registerSingleHostWorker({
+            relayURL: 'https://relay.example.invalid:7100/home-relay',
+            happyHomeDirectory: home,
+            token: 'fixture-token-signal',
+            contentPublicKey,
+            machineId: 'machine-signal',
+            machineKey,
+            signal: controller.signal,
+        });
+        expect(mocks.getExistingAutomationMachine).toHaveBeenCalledWith('machine-signal', controller.signal);
+        expect(mocks.getOrCreateMachine).not.toHaveBeenCalled();
+
+        // When aborted while waiting on Relay, must rethrow without invoking getOrCreateMachine
+        mocks.getExistingAutomationMachine.mockImplementationOnce(async () => {
+            controller.abort();
+            throw new Error('AUTOMATION_EXISTING_MACHINE_UNVERIFIED');
+        });
+        await expect(registerSingleHostWorker({
+            relayURL: 'https://relay.example.invalid:7100/home-relay',
+            happyHomeDirectory: home,
+            token: 'fixture-token-signal',
+            contentPublicKey,
+            machineId: 'machine-signal',
+            machineKey,
+            signal: controller.signal,
+        })).rejects.toThrow('AUTOMATION_EXISTING_MACHINE_UNVERIFIED');
+        expect(mocks.getOrCreateMachine).not.toHaveBeenCalled();
+    });
 });
