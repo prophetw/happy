@@ -1,4 +1,5 @@
 import { workspacesEn } from './workspaces';
+import { dotSetupEn } from './dotSetup';
 /**
  * English translations for the Happy app
  * Values can be:
@@ -17,6 +18,7 @@ function plural({ count, singular, plural }: { count: number; singular: string; 
 
 export const en = {
     workspaces: workspacesEn,
+    dotSetup: dotSetupEn,
     qrScanner: {
         title: 'Scan QR code',
         scanWithCamera: 'Scan with camera',

@@ -27,6 +27,7 @@ function plural({ count, one, few, many }: { count: number; one: string; few: st
  */
 export const ru: TranslationStructure = {
     workspaces: en.workspaces,
+    dotSetup: en.dotSetup,
     qrScanner: en.qrScanner,
     browserNotifications: en.browserNotifications,
 

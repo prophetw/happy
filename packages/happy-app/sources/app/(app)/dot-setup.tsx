@@ -12,8 +12,10 @@ import { decodeBase64, encodeBase64 } from '@/encryption/base64';
 import { encodeHex } from '@/encryption/hex';
 import sodium from '@/encryption/libsodium.lib';
 import { sha256Bytes } from '@/sync/dotKvCrypto';
+import { resolveDotSetupConfigureError, resolveDotSetupStatusError, type DotSetupErrorCode } from '@/sync/dotSetupErrors';
 import { Encryption } from '@/sync/encryption/encryption';
 import { isDotSetupWeb } from '@/sync/serverConfig';
+import { t } from '@/text';
 
 type SetupStatus = {
     configured: boolean;
@@ -23,27 +25,11 @@ type SetupStatus = {
     lastBackup?: { lastBackupAt?: string; outputName?: string } | null;
 };
 
-const setupErrorMessages: Record<string, string> = {
-    INVALID_SETUP_CODE: '安装验证码无效，请核对安装器显示的验证码。',
-    INVALID_ACCOUNT: 'Happy 账号验证失败。请刷新页面后重试。',
-    INVALID_ACCOUNT_PROOF: '账号签名证明校验失败。请刷新页面后重试。',
-    SECRET_NOT_ALLOWED: '安全策略禁止向安装服务上传恢复密钥。',
-    INVALID_CHALLENGE: '安装挑战码无效，请重试。',
-    CHALLENGE_EXPIRED: '安装挑战码已过期，请重试。',
-    LOCAL_ADMIN_ONLY: '管理配置入口仅允许在本机回环地址访问。',
-    INVALID_PROJECT_PATH: '请使用 /projects 下的绝对路径。',
-    PROJECT_UNAVAILABLE: '项目目录不可用，请检查路径及读写权限。',
-    INVALID_MODEL_KEY: 'Codex 授权失败，请检查 OpenAI API 密钥。',
-    MODEL_NOT_AVAILABLE: '当前 OpenAI 账号无法使用配置所需的 Codex 模型。',
-    MODEL_SERVICE_UNAVAILABLE: '暂时无法验证 Codex 授权，请检查服务器网络后重试。',
-    RELAY_UNAVAILABLE: '暂时无法连接 Happy Relay，请通过安装器的诊断入口检查服务。',
-    RUNTIME_SETUP_FAILED: '执行器或工作台启动失败，请通过安装器的诊断入口检查服务后重试。',
-    SETUP_UNAVAILABLE: '暂时无法保存配置，请通过安装器的诊断入口检查服务后重试。',
+type SetupStatusResponse = SetupStatus & {
+    projectPath: string;
+    error?: string;
+    errorCode?: string;
 };
-
-function setupError(code: unknown): string | undefined {
-    return typeof code === 'string' && Object.hasOwn(setupErrorMessages, code) ? setupErrorMessages[code] : undefined;
-}
 
 export default function DotSetupScreen() {
     if (Platform.OS !== 'web' || !isDotSetupWeb()) return <Redirect href="/" />;
@@ -60,6 +46,7 @@ function DotSetup() {
     const [apiKey, setApiKey] = React.useState('');
     const [enableWorker, setEnableWorker] = React.useState(true);
     const [error, setError] = React.useState('');
+    const [accountMismatch, setAccountMismatch] = React.useState(false);
     const [busy, setBusy] = React.useState(false);
     const [statusAttempt, setStatusAttempt] = React.useState(0);
     const [recoveryInput, setRecoveryInput] = React.useState('');
@@ -68,7 +55,20 @@ function DotSetup() {
     const [recoveryBusy, setRecoveryBusy] = React.useState(false);
     const [copiedKey, setCopiedKey] = React.useState(false);
     const saving = React.useRef(false);
+    const currentSecretRef = React.useRef<string>(auth.credentials?.secret ?? '');
+    currentSecretRef.current = auth.credentials?.secret ?? '';
+    const mismatchedSecretRef = React.useRef<string | null>(null);
     const pending = status?.pending === true;
+    const translateSetupError = React.useCallback((errorCode: DotSetupErrorCode) => t(`dotSetup.errors.${errorCode}`), []);
+
+    React.useEffect(() => {
+        const currentSecret = auth.credentials?.secret ?? '';
+        if (accountMismatch && mismatchedSecretRef.current !== null && currentSecret !== mismatchedSecretRef.current) {
+            mismatchedSecretRef.current = null;
+            setAccountMismatch(false);
+            setError('');
+        }
+    }, [accountMismatch, auth.credentials?.secret]);
 
     const formattedRecoveryKey = React.useMemo(() => {
         if (!auth.credentials?.secret) return '';
@@ -87,14 +87,22 @@ function DotSetup() {
                 const response = await fetch('/dot-setup/api/status', {
                     cache: 'no-store', redirect: 'error', signal: controller.signal,
                 });
-                if (!response.ok) throw new Error('setup_status_failed');
+                if (!response.ok) {
+                    const errBody = await response.json().catch(() => null) as { error?: string; errorCode?: string } | null;
+                    if (controller.signal.aborted) return;
+                    const resolved = resolveDotSetupStatusError(errBody, t('dotSetup.errors.statusReadFailed'), translateSetupError);
+                    setError(resolved?.message ?? t('dotSetup.errors.statusReadFailed'));
+                    setAccountMismatch(Boolean(resolved?.isAccountMismatch));
+                    mismatchedSecretRef.current = resolved?.isAccountMismatch ? currentSecretRef.current : null;
+                    return;
+                }
                 const result: unknown = await response.json();
                 if (!result || typeof result !== 'object' || !('configured' in result) || typeof result.configured !== 'boolean'
                     || !('projectPath' in result) || typeof result.projectPath !== 'string') {
                     throw new Error('setup_status_invalid');
                 }
                 if (controller.signal.aborted) return;
-                const data = result as SetupStatus & { projectPath: string; error?: string };
+                const data = result as SetupStatusResponse;
                 const isPending = !data.configured && data.pending === true;
                 setStatus({
                     configured: data.configured,
@@ -107,9 +115,20 @@ function DotSetup() {
                 if (typeof data.enableWorker === 'boolean' && !data.configured && !isPending) {
                     setEnableWorker(data.enableWorker);
                 }
-                setError(data.error
-                    ? setupError(data.error) ?? '配置暂未完成。请通过安装器的诊断入口检查服务后重试。'
-                    : '');
+                const resolvedStatusError = resolveDotSetupStatusError(
+                    { error: data.error, errorCode: data.errorCode },
+                    t('dotSetup.errors.fallback'),
+                    translateSetupError,
+                );
+                if (resolvedStatusError) {
+                    setError(resolvedStatusError.message);
+                    setAccountMismatch(resolvedStatusError.isAccountMismatch);
+                    mismatchedSecretRef.current = resolvedStatusError.isAccountMismatch ? currentSecretRef.current : null;
+                } else {
+                    setError('');
+                    setAccountMismatch(false);
+                    mismatchedSecretRef.current = null;
+                }
                 if (data.configured) {
                     setCode('');
                     setApiKey('');
@@ -117,7 +136,11 @@ function DotSetup() {
                     pollTimer = setTimeout(loadStatus, 2000);
                 }
             } catch {
-                if (!controller.signal.aborted) setError('暂时无法读取安装状态。请检查安装服务后重试。');
+                if (!controller.signal.aborted) {
+                    setAccountMismatch(false);
+                    mismatchedSecretRef.current = null;
+                    setError(t('dotSetup.errors.statusReadFailed'));
+                }
             }
         };
         void loadStatus();
@@ -129,6 +152,8 @@ function DotSetup() {
 
     const retryStatus = () => {
         setError('');
+        setAccountMismatch(false);
+        mismatchedSecretRef.current = null;
         setStatusAttempt(value => value + 1);
     };
 
@@ -175,6 +200,8 @@ function DotSetup() {
         saving.current = true;
         setBusy(true);
         setError('');
+        setAccountMismatch(false);
+        mismatchedSecretRef.current = null;
         try {
             let credentials = auth.credentials;
             if (!credentials) {
@@ -223,18 +250,25 @@ function DotSetup() {
                 }),
             });
             if (!response.ok) {
-                const body = await response.json().catch(() => null);
+                const body = await response.json().catch(() => null) as { error?: string; errorCode?: string } | null;
                 if (body?.error !== 'ALREADY_CONFIGURED' && body?.error !== 'SETUP_PENDING') {
-                    setError(setupError(body?.error) ?? (response.status === 401 || response.status === 403
-                        ? setupErrorMessages.INVALID_SETUP_CODE
-                        : '配置暂未完成。请通过安装器的诊断入口检查服务后重试。'));
+                    const resolved = resolveDotSetupConfigureError(
+                        { error: body?.error, errorCode: body?.errorCode },
+                        t('dotSetup.errors.fallback'),
+                        translateSetupError,
+                    );
+                    setError(resolved.message);
+                    setAccountMismatch(resolved.isAccountMismatch);
+                    mismatchedSecretRef.current = resolved.isAccountMismatch ? credentials.secret : null;
                     return;
                 }
             }
             setStatus(prev => ({ ...(prev ?? { configured: false, pending: true }), configured: false, pending: true, enableWorker }));
             setStatusAttempt(value => value + 1);
         } catch {
-            setError('配置暂未完成。请检查连接后重试，或刷新页面查看安装状态。');
+            setAccountMismatch(false);
+            mismatchedSecretRef.current = null;
+            setError(t('dotSetup.errors.connectionFailed'));
         } finally {
             setBusy(false);
             saving.current = false;
@@ -298,7 +332,7 @@ function DotSetup() {
             </> : pending ? <>
                 <Text style={styles.description}>正在启动 Dots 工作台与服务。</Text>
                 {error ? <>
-                    <Text accessibilityRole="alert" style={styles.error}>{error}</Text>
+                    <Text accessibilityRole="alert" testID="dot-setup-error" style={styles.error}>{error}</Text>
                     <RoundButton title="重试读取安装状态" onPress={retryStatus} />
                 </> : <ActivityIndicator accessibilityLabel="正在完成安装配置" color={theme.colors.textSecondary} />}
             </> : status ? <>
@@ -333,12 +367,21 @@ function DotSetup() {
                         <Text style={styles.description}>请使用可运行 Codex 模型的 OpenAI API 密钥。</Text>
                     </View>
                 </View>
-                {!!error && <Text accessibilityRole="alert" style={styles.error}>{error}</Text>}
-                <RoundButton size="large" title="完成配置" loadingTitle="正在验证并配置…"
+                {!!error && <Text accessibilityRole="alert" testID="dot-setup-error" style={styles.error}>{error}</Text>}
+                {accountMismatch && (
+                    <RoundButton
+                        testID="dot-setup-relogin-original-account"
+                        display="inverted"
+                        title={t('dotSetup.reloginWithOriginalAccount')}
+                        disabled={busy}
+                        onPress={() => router.push('/restore/manual')}
+                    />
+                )}
+                <RoundButton size="large" testID="dot-setup-submit" title="完成配置" loadingTitle="正在验证并配置…"
                     disabled={busy || !code.trim() || (enableWorker && !projectPath.trim().startsWith('/')) || !apiKey.trim()}
                     loading={busy} onPress={() => void configure()} />
             </> : error ? <>
-                <Text accessibilityRole="alert" style={styles.error}>{error}</Text>
+                <Text accessibilityRole="alert" testID="dot-setup-error" style={styles.error}>{error}</Text>
                 <RoundButton title="重试读取安装状态" onPress={retryStatus} />
             </> : <ActivityIndicator accessibilityLabel="正在读取安装状态" color={theme.colors.textSecondary} />}
         </View>

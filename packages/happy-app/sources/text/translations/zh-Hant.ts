@@ -1,4 +1,5 @@
 import { workspacesZh } from '../workspaces';
+import { dotSetupZhHant } from '../dotSetup';
 /**
  * Chinese (Traditional) translations for the Happy app
  * Values can be:
@@ -19,6 +20,7 @@ function plural({ count, singular, plural }: { count: number; singular: string; 
 
 export const zhHant: TranslationStructure = {
     workspaces: workspacesZh,
+    dotSetup: dotSetupZhHant,
     qrScanner: {
         title: '掃描 QR Code',
         scanWithCamera: '使用相機掃描',

@@ -19,6 +19,7 @@ function plural({ count, singular, plural }: { count: number; singular: string; 
 
 export const ja: TranslationStructure = {
     workspaces: en.workspaces,
+    dotSetup: en.dotSetup,
     qrScanner: en.qrScanner,
     browserNotifications: en.browserNotifications,
 

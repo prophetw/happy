@@ -1,4 +1,5 @@
 import { workspacesEn } from '../workspaces';
+import { dotSetupEn } from '../dotSetup';
 import type { TranslationStructure } from '../_default';
 
 /**
@@ -32,6 +33,7 @@ function plural({ count, singular, plural }: { count: number; singular: string; 
  */
 export const en: TranslationStructure = {
     workspaces: workspacesEn,
+    dotSetup: dotSetupEn,
     qrScanner: {
         title: 'Scan QR code',
         scanWithCamera: 'Scan with camera',
