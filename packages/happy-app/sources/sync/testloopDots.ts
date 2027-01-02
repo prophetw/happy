@@ -177,7 +177,7 @@ const projectErrors: Record<string, string> = {
     dot_project_dispatch_source_removed: '本次项目变更会移除所选的选项来源。请先保存项目，再刷新派活选项。',
     dot_project_limit: '每个 Dot 最多绑定 16 个项目。请先取消其他项目。',
     dot_project_legacy_migration_required: '原项目绑定暂不可用。请刷新项目，核对机器及目录后再保存。',
-    dot_project_setup_required: '此机器尚未启用项目授权。请检查该机器的项目执行器配置，再刷新项目。',
+    dot_project_setup_required: '此机器暂不支持编辑快捷目录。请检查执行器配置后刷新。',
     dot_shortcut_invalid_path: '快捷目录必须是有效的绝对路径（不能含相对跳转或控制字符）。',
     DOT_MACHINE_NOT_ALLOWED: '该机器未在此 Dot 启用，无法设为默认机器或派活。',
     DOT_PERMISSION_NOT_ALLOWED: '此 Dot 未授权该权限，请在「执行机器与权限」检查权限范围。',
@@ -197,7 +197,7 @@ export const dotProjectError = (code: string) => Object.hasOwn(projectErrors, co
 const dotCloneModuleLabels: Record<DotCloneModule, string> = {
     instructions: '职责与执行要求',
     dispatch: '派活策略',
-    mcpAndProjects: 'MCP 与项目授权',
+    mcpAndProjects: 'MCP 与快捷目录',
     memory: 'Dot 级长期记忆',
     todos: 'TODO',
 };
@@ -695,7 +695,7 @@ export function testloopWorkQueueReason(reason: string): string {
         OPTION_DENIED: '执行器或启动选项未通过当前允许范围校验，本次未发出。',
         DOT_FILE_INVALID: '附件引用无效、已失效或无权访问，本次未发出。',
         SCOPE_DENIED: '目标项目、机器或操作超出当前连接授权范围，本次未发出。',
-        PROJECT_BINDING_CHANGED: '项目授权绑定已变化，本次未发出。',
+        PROJECT_BINDING_CHANGED: '目录或会话归属已变化，本次未发出。',
         PROJECT_PATH_CHANGED: '项目目录路径已变化，本次未发出。',
         WORKTREE_BINDING_CHANGED: '会话工作目录绑定已变化，本次未发出。',
         authorization_revoked: '执行授权已失效，需要更新授权后继续。',

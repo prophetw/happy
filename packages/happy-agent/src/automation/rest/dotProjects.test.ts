@@ -30,6 +30,17 @@ function pathGrant(r: any, { projectID, ...request }: ReturnType<typeof selectio
     return r.ownerRequest('/dot-projects/task-path', 'POST', { ...request, directory: r.project });
 }
 
+it('supports owner directory tasks without registering any project service client', async () => {
+    const r = await setup({ serviceTokens: { clients: [] } });
+    await r.startWorker();
+    expect((await r.ownerRequest('/service-connections/options')).body.data.clients).toEqual([]);
+    expect((await pathGrant(r, selection().input)).status).toBe(200);
+    expect((await r.ownerRequest('/service-connections', 'POST', {
+        clientID: 'external', workerID: 'worker', machineID: 'machineA', projectID: 'projectA',
+        methods: ['tasks.create'], expiresInMs: 60000,
+    })).status).toBe(403);
+});
+
 it('exposes the live managed Dot grant to its owner without letting a service token inspect hidden choices', async () => {
     const agent = { agent: 'codebuddy', models: ['default', 'native'], permissionModes: ['default'], efforts: [],
         defaultModel: 'default', defaultPermissionMode: 'default', defaultEffort: '' };

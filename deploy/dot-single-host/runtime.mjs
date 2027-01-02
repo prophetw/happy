@@ -10,19 +10,16 @@ const worker = '/state/worker';
 const control = '/state/control';
 const happyHomeDirectory = join(worker, 'happy');
 const credentialsDirectory = join(worker, 'credentials');
-const controlFile = join(setup, 'control.json');
+const controlFile = join(setup, 'control-ready.json');
 const origin = process.env.DOT_INTERNAL_ORIGIN;
 const webOrigin = process.env.DOT_WEB_ORIGIN;
 const relayURL = `${origin}/home-relay`;
 const endpoint = `${origin}/happy-control/v1`;
-const clientID = 'single-host-dot';
 const workerID = 'single-host-worker';
 const projectID = 'single-host-project';
 const methods = ['machines.list', 'sessions.list', 'options.list', 'tasks.create', 'requests.get', 'sessions.send', 'sessions.status', 'sessions.logs', 'sessions.result', 'sessions.cancel'];
 const model = process.env.DOT_MODEL_ID || 'gpt-6.1-sol';
 const launchOptions = { version: 1, agents: [{ agent: 'codex', models: [model], permissionModes: ['default', 'read-only', 'auto', 'safe-yolo'] }] };
-const grantDuration = 30 * 24 * 60 * 60 * 1000;
-const renewBefore = 7 * 24 * 60 * 60 * 1000;
 
 process.umask(0o077);
 
@@ -126,75 +123,34 @@ async function startWorker(account, projectPath) {
     await automationWorkerMain(['--config', config], model);
 }
 
-async function controlRequest(route, authorization, method = 'GET', body) {
-    const response = await fetch(endpoint + route, { method, redirect: 'error', signal: AbortSignal.timeout(12000),
-        headers: { authorization: `Bearer ${authorization}`, origin, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
-    const result = await response.json();
-    if (!response.ok || !result.ok) throw Error(result.error?.code === 'SERVICE_TOKEN_ALREADY_ISSUED' ? 'SERVICE_TOKEN_ALREADY_ISSUED' : 'CONTROL_REQUEST_REJECTED');
-    return result.data;
-}
-
-async function connectDot(account, registration) {
-    const { machineID } = registration;
-    const options = await controlRequest('/service-connections/options', account.token);
-    if (!options.workers.some(candidate => candidate.machineID === machineID && candidate.online)) return false;
-    const saved = await readJSON(controlFile);
-    let grantID = saved?.grantID;
-    if (grantID) {
-        if (saved.machineID !== machineID || saved.projectID !== projectID) throw Error('SETUP_GRANT_BINDING_CHANGED');
-        if (saved.token) {
-            const live = await controlRequest(`/connections/${grantID}/consent`, account.token);
-            if (live.state !== 'approved') throw Error('SETUP_GRANT_REVOKED');
-            if (live.expiresAt - Date.now() < renewBefore) {
-                const renewed = await controlRequest(`/connections/${grantID}/edit`, account.token, 'POST', { expiresInMs: grantDuration });
-                await writeJSON(controlFile, { ...saved, expiresAt: renewed.expiresAt });
-            }
-            return true;
-        }
-    } else {
-        const pending = await controlRequest('/service-connections', account.token, 'POST', { clientID, workerID, machineID, projectID,
-            name: '本机 Dot', methods, expiresInMs: grantDuration,
-            options: { agents: launchOptions.agents } });
-        grantID = pending.id;
-        await writeJSON(controlFile, { status: 'pending', grantID, machineID, projectID, workerID });
-    }
-    const consent = await controlRequest(`/connections/${grantID}/consent`, account.token);
-    if (consent.state === 'pending') {
-        await controlRequest(`/connections/${grantID}/approve`, account.token, 'POST', {
-            digest: consent.digest, challenge: consent.challenge, credentialMode: 'service-token-v1',
-        });
-    }
-    try {
-        const granted = await controlRequest(`/connections/${grantID}/service-token`, account.token, 'POST');
-        await writeJSON(controlFile, { status: 'ready', token: granted.token, expiresAt: granted.expiresAt, grantID, machineID, projectID, workerID });
-    } catch (error) {
-        // A crash after issuance can lose the one-time response, before any Dot had access to it.
-        if (error.message !== 'SERVICE_TOKEN_ALREADY_ISSUED') throw error;
-        await controlRequest(`/connections/${grantID}`, account.token, 'DELETE');
-        await unlink(controlFile);
-        return false;
-    }
-    report('WORKER_AND_CONTROL_READY');
-    return true;
+async function directoryWorkerReady(account, registration) {
+    const response = await fetch(endpoint + '/host-read/machines', { redirect: 'error', signal: AbortSignal.timeout(12000),
+        headers: { authorization: 'Bearer ' + account.token, origin } });
+    if (!response.ok) return false;
+    const { data } = await response.json();
+    return data?.userID === account.userID && data.workers.some(w => w.id === registration.id
+        && w.machineID === registration.machineID && w.online && w.hostReadSupported && w.ownerPaths);
 }
 
 async function startControl(account, projectPath) {
     const registration = await waitForJSON(join(setup, 'worker.json'));
     if (registration.userID !== account.userID || registration.projects?.[0]?.directory !== projectPath) throw Error('WORKER_SETUP_BINDING_CHANGED');
     const { startHost } = await import('../packages/happy-agent/dist/automation/production/index.mjs');
+    await unlink(controlFile).catch(error => { if (error.code !== 'ENOENT') throw error; });
     const host = await startHost({ version: 1, role: 'host', listen: { host: '127.0.0.1', port: 9010 },
         origin, additionalBrowserOrigins: [webOrigin], relayURL, stateDirectory: control,
-        clients: [], workers: [registration], serviceTokens: { clients: [{ id: clientID, userID: account.userID, name: '本机 Dot', generation: '1' }] },
+        clients: [], workers: [registration], serviceTokens: { clients: [] },
         mcp: { mode: 'service-token-v1' } }, event => process.stdout.write(JSON.stringify({ event: 'happy-control', ...event }) + '\n'));
     const stop = new AbortController();
     for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => stop.abort());
     try {
-        let firstReady = false;
         while (!stop.signal.aborted) {
-            try { firstReady = await connectDot(account, registration) || firstReady; }
-            catch { report('CONTROL_CONNECTION_PENDING'); }
-            await delay(firstReady ? 3600000 : 3000, undefined, { signal: stop.signal }).catch(error => {
+            if (await directoryWorkerReady(account, registration).catch(() => false)) {
+                await writeJSON(controlFile, { status: 'ready', machineID: registration.machineID });
+                await new Promise(resolve => stop.signal.aborted ? resolve() : stop.signal.addEventListener('abort', resolve, { once: true }));
+                break;
+            }
+            await delay(3000, undefined, { signal: stop.signal }).catch(error => {
                 if (error.name !== 'AbortError') throw error;
             });
         }

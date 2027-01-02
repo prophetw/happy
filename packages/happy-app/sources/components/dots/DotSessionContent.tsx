@@ -945,7 +945,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
         {!compactPanel && workSelected && refreshWork}
         {!simple && !compactPanel && action('诊断详情', () => setDiagnosticMode('activity'), !data.ready || !own, !wide)}
         {action('凭据', () => { setShowTools(false); setCredentialMode('manage'); }, !own || retired, !wide)}
-        {action(compactPanel ? '管理连接与授权' : '可用连接与项目', () => { setShowTools(false); setManagingConnections(true); }, compactPanel && !own, !wide)}
+        {action('管理连接与授权', () => { setShowTools(false); setManagingConnections(true); }, compactPanel && !own, !wide)}
         {action('清空当前对话', () => { setShowTools(false); void clearConversation(); }, !data.ready || !own || Boolean(pending) || clearConfirming, !wide)}
     </>;
     const more = <Pressable accessibilityRole="button" accessibilityLabel="更多 Dot 操作" accessibilityState={{ expanded: showTools }}

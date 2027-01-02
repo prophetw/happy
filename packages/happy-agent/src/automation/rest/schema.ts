@@ -41,7 +41,7 @@ export type Registration = { id: string; userID: string; name: string; publicKey
 export const serviceClientSchema = z.object({ id: identifier, userID: identifier, name: z.string().min(1).max(128), generation: identifier }).strict();
 export type ServiceClientRegistration = z.infer<typeof serviceClientSchema>;
 export const MAX_SERVICE_GRANT_MS = 30 * 24 * 3600000;
-export const serviceTokensConfigSchema = z.object({ clients: z.array(serviceClientSchema).min(1),
+export const serviceTokensConfigSchema = z.object({ clients: z.array(serviceClientSchema),
     maxGrantMs: z.number().int().min(1000).max(MAX_SERVICE_GRANT_MS).default(MAX_SERVICE_GRANT_MS) }).strict();
 export type ServiceTokensConfig = z.input<typeof serviceTokensConfigSchema>;
 const serviceDurationMs = z.number().int().positive();

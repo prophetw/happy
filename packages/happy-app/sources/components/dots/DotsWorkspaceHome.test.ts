@@ -119,7 +119,7 @@ it('submits a name-only patch with the version captured before another device ch
     await act(async () => renderer.unmount());
 });
 
-it.each([undefined, 'persistent'])('keeps the original directory and removes stale authorization controls on %s hosts', async projectAccess => {
+it.each([undefined, 'persistent'])('rejects legacy project catalogs without sending selections on %s hosts', async projectAccess => {
     const lease = 'sha256:' + 'a'.repeat(64);
     const project = { machineID: 'machine-a', projectID: 'alpha', lease };
     const props = { session: { id: 'workspace-session' } as any, workspaceId: 'workspace-id', active: true };
@@ -130,9 +130,9 @@ it.each([undefined, 'persistent'])('keeps the original directory and removes sta
     await act(async () => { renderer = create(React.createElement(DotsWorkspacePanel, props)); });
     await press(button(renderer, '管理 写作助理'));
     const content = texts(renderer).join(' ');
-    expect(content).toContain('/src/alpha');
-    expect(content).toContain('当前不可用');
-    expect(content.includes('长期使用所选机器')).toBe(projectAccess === 'persistent');
+    expect(content).not.toContain('/src/alpha');
+    expect(content).toContain('请先更新宿主，再编辑快捷目录。');
+    expect(content).not.toContain('长期使用所选机器');
     expect(content).not.toMatch(/已过期|到期|续期|有效期|原授权范围已核对|创建授权|授权时长/);
     expect(button(renderer, '按原范围续期')).toBeUndefined();
     expect(mocks.submit).not.toHaveBeenCalled();
@@ -799,14 +799,14 @@ it('preserves the edit selection across read failure and scopes a retried remova
     const props = { session: { id: 'workspace-session' } as any, workspaceId: 'workspace-id', active: true };
     const revision = 'sha256:' + 'b'.repeat(64);
     const project = { machineID: 'm', projectID: 'p', directory: '/work/p', available: false, selected: true };
-    const read = vi.fn().mockRejectedValueOnce(Error('dot_project_catalog_unavailable')).mockResolvedValue({ revision, machines: [], projects: [project] });
+    const read = vi.fn().mockRejectedValueOnce(Error('dot_project_catalog_unavailable')).mockResolvedValue({ revision, shortcuts: true, machines: [], projects: [project] });
     mocks.data = { loadProjectOptions: read, resolveProject: vi.fn(), projection: { receipts: {}, snapshot: {
         ok: true, schemaVersion: 1, workspaceId: props.workspaceId, dots: [dot], revision: 2, projectSelectionEditor: 1 } } };
     let renderer!: ReturnType<typeof create>;
     await act(async () => { renderer = create(React.createElement(DotsWorkspacePanel, props)); });
     await press(button(renderer, '管理 写作助理'));
     expect(read).toHaveBeenCalledWith(dot.id);
-    expect(texts(renderer)).toContain('项目绑定尚未读取，仍可保存其他设置。');
+    expect(texts(renderer)).toContain('快捷目录尚未读取，仍可保存其他设置。');
     expect(button(renderer, '保存 Dot').props.disabled).toBe(true);
     await press(button(renderer, '刷新项目'));
     const box = renderer.root.findAllByType('Pressable').find((node: any) => node.props.accessibilityRole === 'checkbox');
@@ -817,10 +817,10 @@ it('preserves the edit selection across read failure and scopes a retried remova
     await act(async () => renderer.unmount());
 });
 
-it('can bind an owner project without changing a legacy entry with the same machine and project ID', async () => {
+it('refuses a mixed legacy project catalog without changing selections', async () => {
     const revision = 'sha256:' + 'b'.repeat(64), legacyBinding = 'sha256:' + 'c'.repeat(64);
     const identity = { machineID: 'm', projectID: 'p' };
-    const read = vi.fn().mockResolvedValue({ revision, machines: [], projects: [
+    const read = vi.fn().mockResolvedValue({ revision, shortcuts: true, machines: [], projects: [
         { ...identity, directory: '/projects/p', available: true, selected: false },
         { ...identity, directory: '/older/p', available: false, selected: true, sourceLabel: '旧 REST 绑定', legacyBinding },
     ] });
@@ -831,15 +831,9 @@ it('can bind an owner project without changing a legacy entry with the same mach
         session: { id: 'workspace-session' } as any, workspaceId: 'workspace-id', active: true,
     })); });
     await press(button(renderer, '管理 写作助理'));
-    const boxes = renderer.root.findAllByType('Pressable').filter((node: any) => node.props.accessibilityRole === 'checkbox');
-    expect(boxes.map((box: any) => box.props.accessibilityState.checked)).toEqual([false, true]);
-    expect(boxes[1].props.accessibilityLabel).toContain('旧 REST 绑定');
-    await press(boxes[0]);
-    await press(button(renderer, '保存 Dot'));
-    expect(mocks.submit.mock.lastCall?.[0].projectSelection).toEqual({ revision, projects: [identity, { ...identity, legacyBinding }] });
-    await press(boxes[1]);
-    await press(button(renderer, '保存 Dot'));
-    expect(mocks.submit.mock.lastCall?.[0].projectSelection).toEqual({ revision, projects: [identity] });
+    expect(texts(renderer)).toContain('请先更新宿主，再编辑快捷目录。');
+    expect(texts(renderer).join(' ')).not.toContain('旧 REST 绑定');
+    expect(mocks.submit).not.toHaveBeenCalled();
     await act(async () => renderer.unmount());
 });
 
@@ -847,7 +841,7 @@ it('keeps identical happy projects separate by machine when showing names and sa
     const revision = 'sha256:' + 'a'.repeat(64);
     const machineIDs = ['daeef0e8-9e80-4c74-a39f-a44262e75789', '9c2c1c7e-28f3-4e9c-a77a-3064f31c3386'];
     const projects = machineIDs.map(machineID => ({ machineID, projectID: 'happy', directory: '/home/dev/code/happy' }));
-    const loadProjectOptions = async () => ({ revision, machines: machineIDs.map(machineID => ({ machineID, name: 'Worker', directoryRoots: [] })),
+    const loadProjectOptions = async () => ({ revision, shortcuts: true, machines: machineIDs.map(machineID => ({ machineID, name: 'Worker', directoryRoots: [] })),
         projects: projects.map(p => ({ ...p, available: true, selected: true })) });
     mocks.data = { loadProjectOptions, resolveProject: vi.fn(), projection: { receipts: {}, snapshot: {
         ok: true, schemaVersion: 1, workspaceId: 'workspace-id', dots: [dot], revision: 1, projectSelectionEditor: 1,
@@ -977,7 +971,7 @@ it.each([undefined, 1])('supports local Windows Dot creation following machine d
         agentModelOptions: {},
     };
     mocks.data = { projection: { snapshot: { ...emptyLocalSnapshot, projectSelectionEditor }, receipts: {}, deletions: {}, details: {}, pendingRequests: [] },
-        loadProjectOptions: vi.fn().mockResolvedValue({ projectAccess: 'persistent', machines: [], projects: [] }) };
+        loadProjectOptions: vi.fn().mockResolvedValue({ shortcuts: true, machines: [], projects: [] }) };
     let renderer!: ReturnType<typeof create>;
     await act(async () => { renderer = create(React.createElement(DotsWorkspacePanel, props)); });
     await press(button(renderer, '新建 Dot'));
@@ -1088,7 +1082,7 @@ it('gates clone entries behind cloneDotEditor=1, supports dual entries, switches
     expect(summaryText).toContain('原 Dot 保持不动');
     expect(summaryText).toContain('职责与执行要求');
     expect(summaryText).toContain('派活策略');
-    expect(summaryText).toContain('MCP 与项目授权');
+    expect(summaryText).toContain('MCP 与快捷目录');
     expect(summaryText).toContain('Dot 级长期记忆');
     expect(summaryText).toContain('随记、文件、聊天记录、历史任务、临时只读授权');
     expect(summaryText).toContain('AGY（Antigravity）主对话暂不可用');

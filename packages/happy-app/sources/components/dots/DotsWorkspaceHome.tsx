@@ -54,7 +54,7 @@ function DotsWarningBanner({ messages }: { messages: readonly string[] }) {
 const DOT_CLONE_COPIED_ITEMS = [
     '职责与执行要求',
     '派活策略',
-    'MCP 与项目授权',
+    'MCP 与快捷目录',
     'Dot 级长期记忆',
 ] as const;
 
