@@ -2889,6 +2889,150 @@ async function cmdFactoryReset(cfg) {
   process.stdout.write(JSON.stringify({ ok: true, reset: true, cleared }) + '\n');
 }
 
+function collectShardedSessionProcesses(happyHome, expectedMachineId, bootTimeMs) {
+  const byKey = new Map();
+  const consider = (sessionID, pid, meta = {}) => {
+    if (!sessionID || !Number.isInteger(pid) || pid <= 0) return;
+    if (expectedMachineId && meta.machineId && meta.machineId !== expectedMachineId) return;
+    if (!meta.identity && meta.savedAt !== undefined && meta.savedAt < bootTimeMs) return;
+    const key = `${sessionID}:${pid}`;
+    const prev = byKey.get(key);
+    if (!prev || (meta.savedAt ?? 0) >= (prev.savedAt ?? 0)) {
+      byKey.set(key, { sessionID, pid, ...prev, ...meta });
+    }
+  };
+
+  // 1. Sharded sessions.json.processes (layout 2 MetadataStore envelope + legacy flat files).
+  const procDir = join(happyHome, 'sessions.json.processes');
+  const latestBySession = new Map();
+  const visit = (dir, depth) => {
+    if (depth > 2 || !existsSync(dir)) return;
+    for (const ent of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, ent.name);
+      if (ent.isDirectory()) { visit(full, depth + 1); continue; }
+      if (!ent.isFile() || !ent.name.endsWith('.json')) continue;
+      let data;
+      try { data = JSON.parse(readFileSync(full, 'utf8')); } catch { continue; }
+      if (!data || typeof data !== 'object') continue;
+      const archived = data.value && typeof data.value === 'object' ? data.value : data;
+      const procObj = archived?.process && typeof archived.process === 'object' ? archived.process : archived;
+      const meta = procObj?.metadata && typeof procObj.metadata === 'object' ? procObj.metadata : archived?.metadata;
+      const sessionID = typeof archived?.sessionID === 'string'
+        ? archived.sessionID
+        : (depth === 0 ? ent.name.replace(/\.json$/, '') : '');
+      const pid = Number(meta?.hostPid ?? procObj?.hostPid ?? procObj?.pid ?? archived?.pid);
+      const machineId = typeof meta?.machineId === 'string' ? meta.machineId : undefined;
+      const savedAt = Number.isFinite(Number(procObj?.savedAt ?? archived?.savedAt)) ? Number(procObj?.savedAt ?? archived?.savedAt) : undefined;
+      if (!sessionID || !Number.isInteger(pid) || pid <= 0) continue;
+      if (expectedMachineId && machineId && machineId !== expectedMachineId) continue;
+      if (savedAt !== undefined && savedAt < bootTimeMs) continue;
+      const prev = latestBySession.get(sessionID);
+      if (!prev || (savedAt ?? 0) >= (prev.savedAt ?? 0)) {
+        latestBySession.set(sessionID, { sessionID, pid, machineId, savedAt, source: 'process_archive' });
+      }
+    }
+  };
+  visit(procDir, 0);
+  for (const item of latestBySession.values()) consider(item.sessionID, item.pid, item);
+
+  // 2. sessions.json and sessions.json.sleep/*.json
+  const addPersisted = (sessionID, session, source) => {
+    if (!session || typeof session !== 'object') return;
+    const identity = session.taskOwner?.identity;
+    const pid = Number(identity?.pid ?? session.metadata?.hostPid);
+    const machineId = typeof session.metadata?.machineId === 'string' ? session.metadata.machineId : undefined;
+    const savedAt = Number.isFinite(Number(session.savedAt)) ? Number(session.savedAt) : undefined;
+    consider(sessionID, pid, {
+      source,
+      machineId,
+      savedAt,
+      cwd: identity?.cwd || session.metadata?.path,
+      processGroup: identity?.processGroup,
+      identity,
+    });
+  };
+  const sessionsPath = join(happyHome, 'sessions.json');
+  if (existsSync(sessionsPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(sessionsPath, 'utf8'));
+      if (parsed?.sessions && typeof parsed.sessions === 'object') {
+        for (const [id, sess] of Object.entries(parsed.sessions)) addPersisted(id, sess, 'sessions_file');
+      }
+    } catch {}
+  }
+  const sleepDir = join(happyHome, 'sessions.json.sleep');
+  if (existsSync(sleepDir)) {
+    for (const ent of readdirSync(sleepDir, { withFileTypes: true })) {
+      if (!ent.isFile() || !ent.name.endsWith('.json')) continue;
+      try {
+        const env = JSON.parse(readFileSync(join(sleepDir, ent.name), 'utf8'));
+        if (env?.version === 1 && typeof env.id === 'string' && env.session) addPersisted(env.id, env.session, 'sleep_file');
+      } catch {}
+    }
+  }
+  return [...byKey.values()];
+}
+
+function readBootstrapLinuxProc(pid) {
+  if (process.platform !== 'linux' || !Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    const statText = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const fields = statText.slice(statText.lastIndexOf(')') + 2).trim().split(/\s+/);
+    if (fields[0] === 'Z' || fields[0] === 'X') return null;
+    const uid = statSync(`/proc/${pid}`).uid;
+    const ppid = Number(fields[1]);
+    const pgid = Number(fields[2]);
+    const startTicks = fields[19];
+    let env = null;
+    try {
+      env = {};
+      for (const entry of readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0')) {
+        const eq = entry.indexOf('=');
+        if (eq > 0) env[entry.slice(0, eq)] = entry.slice(eq + 1);
+      }
+    } catch {}
+    return { uid, ppid, pgid: Number.isInteger(pgid) && pgid > 0 ? pgid : undefined, startTicks, env };
+  } catch {
+    return null;
+  }
+}
+
+function readBootstrapLinuxDescendants(rootPid, expectedUid) {
+  if (process.platform !== 'linux' || !Number.isInteger(rootPid) || rootPid <= 1) return [];
+  const byPpid = new Map();
+  let entries;
+  try { entries = readdirSync('/proc', { withFileTypes: true }); } catch { return []; }
+  for (const ent of entries) {
+    if (!ent.isDirectory() || !/^\d+$/.test(ent.name)) continue;
+    const pid = Number(ent.name);
+    if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) continue;
+    const info = readBootstrapLinuxProc(pid);
+    if (!info || !info.startTicks) continue;
+    if (expectedUid !== undefined && info.uid !== expectedUid) continue;
+    const list = byPpid.get(info.ppid) || [];
+    list.push({ pid, startTicks: info.startTicks, uid: info.uid });
+    byPpid.set(info.ppid, list);
+  }
+  const out = [];
+  const seen = new Set([rootPid]);
+  const q = [rootPid];
+  while (q.length > 0) {
+    const cur = q.shift();
+    for (const c of (byPpid.get(cur) || [])) {
+      if (seen.has(c.pid)) continue;
+      seen.add(c.pid);
+      out.push(c);
+      q.push(c.pid);
+    }
+  }
+  return out;
+}
+
+function isBootstrapDescendantAlive(desc) {
+  const live = readBootstrapLinuxProc(desc.pid);
+  return Boolean(live && live.uid === desc.uid && live.startTicks === desc.startTicks);
+}
+
 async function cmdUnbind(cfg, { cancelInFlight = false, forceLocalClear = false, dryRun = false } = {}) {
   const stateDir = ensurePrivateStateDir(cfg);
   const happyHome = join(stateDir, 'happy');
@@ -2900,46 +3044,212 @@ async function cmdUnbind(cfg, { cancelInFlight = false, forceLocalClear = false,
   const workerID = workerCfg?.registration?.id || enrollment?.registration?.id || cfg.workerID || null;
   const machineID = workerCfg?.registration?.machineID || enrollment?.registration?.machineID || null;
   let staticWorker = Boolean(workerID && !enrollment?.id);
+  const bootTimeMs = Date.now() - os.uptime() * 1000;
 
-  // 1. Check in-flight tasks & running child processes.
+  // 1. Check in-flight queue tasks (block unless cancelInFlight) and discover live associated sessions.
   const inFlight = [];
-  const procDir = join(happyHome, 'sessions.json.processes');
-  if (existsSync(procDir)) {
-    for (const file of readdirSync(procDir)) {
-      if (!file.endsWith('.json')) continue;
-      const data = await readPrivateJson(join(procDir, file));
-      const pid = Number(data?.pid ?? data?.hostPid ?? data?.metadata?.hostPid);
-      if (Number.isInteger(pid) && pid > 0 && isPidAlive(pid)) {
-        inFlight.push({ id: String(data?.sessionID || file.replace(/\.json$/, '')), pid, state: 'running_process' });
+  const scanQueue = (dir, depth = 0) => {
+    if (depth > 3 || !existsSync(dir)) return;
+    for (const ent of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, ent.name);
+      if (ent.isDirectory()) scanQueue(full, depth + 1);
+      else if (ent.isFile() && ent.name === 'queue.json') {
+        try {
+          const data = JSON.parse(readFileSync(full, 'utf8'));
+          const tasks = Array.isArray(data?.tasks) ? data.tasks : (Array.isArray(data) ? data : []);
+          for (const task of tasks) {
+            if (workerID && task?.workerID && task.workerID !== workerID) continue;
+            const st = String(task?.state ?? 'unknown');
+            if (!['completed', 'cancelled', 'failed'].includes(st)) {
+              inFlight.push({ id: String(task?.id ?? task?.requestID ?? 'unknown'), sessionID: task?.sessionID, state: st });
+            }
+          }
+        } catch {}
       }
     }
+  };
+  scanQueue(join(happyHome, 'automation-worker'));
+  if (machineID) {
+    const mDir = join(os.homedir(), '.local', 'state', 'happy-control', 'machines', createHash('sha256').update(machineID).digest('hex'));
+    scanQueue(mDir);
   }
+
+  let daemonPort = null;
+  const daemonState = await readPrivateJson(join(happyHome, 'daemon.state.json'));
+  const daemonChildren = [];
+  if (daemonState && Number.isInteger(daemonState.pid) && isPidAlive(daemonState.pid) && Number.isInteger(daemonState.httpPort)) {
+    daemonPort = daemonState.httpPort;
+    try {
+      const lr = await fetch(`http://127.0.0.1:${daemonPort}/list`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+        signal: AbortSignal.timeout(3000),
+      });
+      if (lr.ok) {
+        const body = await lr.json().catch(() => null);
+        for (const row of (body?.children || [])) {
+          if (row?.happySessionId && Number.isInteger(row?.pid) && row.pid > 0) {
+            daemonChildren.push({ sessionID: row.happySessionId, pid: row.pid, source: 'daemon_list', daemonTracked: true });
+          }
+        }
+      }
+    } catch {}
+  }
+
+  const diskSessions = collectShardedSessionProcesses(happyHome, machineID, bootTimeMs);
+  const mergedMap = new Map();
+  for (const item of [...diskSessions, ...daemonChildren]) {
+    const key = `${item.sessionID}:${item.pid}`;
+    mergedMap.set(key, { ...(mergedMap.get(key) || {}), ...item, daemonTracked: Boolean(mergedMap.get(key)?.daemonTracked || item.daemonTracked) });
+  }
+  const isGroupAlive = (pgid) => {
+    if (IS_WIN || !Number.isInteger(pgid) || pgid <= 1) return false;
+    try { process.kill(-pgid, 0); return true; } catch (e) { return e?.code === 'EPERM'; }
+  };
+  const associatedSessions = [...mergedMap.values()].filter(p => isPidAlive(p.pid) || (p.processGroup === p.pid && isGroupAlive(p.processGroup)));
+
   if (inFlight.length > 0 && !cancelInFlight) {
     const out = {
       ok: false,
       status: 'blocked_inflight',
       inFlightTasks: inFlight,
-      message: '检测到运行中的任务子进程，未强制中断；请先确认任务状态或传 cancelInFlight=true。',
+      message: '检测到运行中的在途任务，未强制中断；请先确认任务状态或传 cancelInFlight=true。',
     };
     process.stdout.write(JSON.stringify(out) + '\n');
     return;
   }
   if (dryRun) {
-    process.stdout.write(JSON.stringify({ ok: true, status: 'confirmed', dryRun: true, inFlightTasks: inFlight, endpoint, relayURL, staticWorker }) + '\n');
+    process.stdout.write(JSON.stringify({ ok: true, status: 'confirmed', dryRun: true, inFlightTasks: inFlight, associatedSessions: associatedSessions.map(s => ({ sessionID: s.sessionID, pid: s.pid, source: s.source })), endpoint, relayURL, staticWorker }) + '\n');
     return;
   }
 
-  // 2. Stop worker daemon & owned dots, and stop cancelled child tasks if explicitly confirmed.
-  await cmdStopWorker(cfg);
+  // 2. Close ALL associated session execution channels FIRST (via daemon /stop-session + verified process-group teardown).
+  const sessionsStopped = [];
+  const sessionsFailed = [];
+  const sessionsUnconfirmed = [];
+  const sessionsSkippedUnowned = [];
   const remainingPids = [];
-  for (const item of inFlight) {
-    try { process.kill(item.pid, 'SIGTERM'); } catch {}
-    const deadline = Date.now() + 2500;
-    while (isPidAlive(item.pid) && Date.now() < deadline) {
-      await new Promise(r => setTimeout(r, 50));
+  const resolvedHappyHome = resolve(happyHome);
+  const myUid = process.getuid ? process.getuid() : undefined;
+
+  for (const proc of associatedSessions) {
+    const linuxProc = readBootstrapLinuxProc(proc.pid);
+    const rawPgid = proc.processGroup ?? linuxProc?.pgid;
+    const pgid = (!IS_WIN && Number.isInteger(rawPgid) && rawPgid === proc.pid && rawPgid > 1 && rawPgid !== process.pid) ? rawPgid : undefined;
+    let descendants = [];
+    const anyDescAlive = () => descendants.some(isBootstrapDescendantAlive);
+    const stillUp = () => isPidAlive(proc.pid) || (pgid ? isGroupAlive(pgid) : false) || anyDescAlive();
+    const waitGone = async (ms) => {
+      const deadline = Date.now() + ms;
+      while (stillUp() && Date.now() < deadline) await delay(50);
+      return !stillUp();
+    };
+
+    if (daemonPort && proc.daemonTracked) {
+      if (process.platform === 'linux' && linuxProc && (myUid === undefined || linuxProc.uid === myUid)) {
+        descendants = readBootstrapLinuxDescendants(proc.pid, myUid);
+      }
+      try {
+        await fetch(`http://127.0.0.1:${daemonPort}/stop-session`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sessionId: proc.sessionID }),
+          signal: AbortSignal.timeout(3000),
+        });
+      } catch {}
+      if (await waitGone(3500)) {
+        sessionsStopped.push({ sessionID: proc.sessionID, pid: proc.pid, method: 'daemon_stop_session' });
+        continue;
+      }
     }
-    if (isPidAlive(item.pid)) remainingPids.push(item.pid);
+
+    if (!stillUp()) {
+      sessionsStopped.push({ sessionID: proc.sessionID, pid: proc.pid, method: 'already_exited' });
+      continue;
+    }
+
+    // Verify ownership before direct OS signal so unrelated instances/user processes are never touched.
+    let owned = Boolean(proc.daemonTracked);
+    if (!owned && process.platform === 'linux') {
+      const live = readBootstrapLinuxProc(proc.pid);
+      if (!live) {
+        if (!stillUp()) { sessionsStopped.push({ sessionID: proc.sessionID, pid: proc.pid, method: 'already_exited' }); continue; }
+        sessionsUnconfirmed.push({ sessionID: proc.sessionID, pid: proc.pid, reason: 'ownership_unverifiable' });
+        remainingPids.push(proc.pid);
+        continue;
+      }
+      if (myUid !== undefined && live.uid !== myUid) {
+        sessionsSkippedUnowned.push({ sessionID: proc.sessionID, pid: proc.pid, reason: 'uid_mismatch' });
+        continue;
+      }
+      const envHome = live.env?.HAPPY_HOME_DIR;
+      if (typeof envHome === 'string' && envHome.trim()) {
+        if (resolve(envHome.trim()) !== resolvedHappyHome) {
+          sessionsSkippedUnowned.push({ sessionID: proc.sessionID, pid: proc.pid, reason: 'different_happy_home' });
+          continue;
+        }
+        owned = true;
+      } else {
+        sessionsUnconfirmed.push({ sessionID: proc.sessionID, pid: proc.pid, reason: 'ownership_unverifiable' });
+        remainingPids.push(proc.pid);
+        continue;
+      }
+    }
+    if (!owned && IS_WIN) {
+      sessionsUnconfirmed.push({ sessionID: proc.sessionID, pid: proc.pid, reason: 'ownership_unverifiable' });
+      remainingPids.push(proc.pid);
+      continue;
+    }
+    if (process.platform === 'linux' && descendants.length === 0 && isPidAlive(proc.pid)) {
+      descendants = readBootstrapLinuxDescendants(proc.pid, myUid);
+    }
+
+    if (IS_WIN) {
+      try { execFileSync('taskkill.exe', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore', timeout: 5000, windowsHide: true }); } catch {}
+      if (await waitGone(3000)) sessionsStopped.push({ sessionID: proc.sessionID, pid: proc.pid, method: 'win32_taskkill_tree' });
+      else { sessionsFailed.push({ sessionID: proc.sessionID, pid: proc.pid, reason: `session_pid_${proc.pid}_still_alive` }); remainingPids.push(proc.pid); }
+    } else {
+      const sig = (s) => {
+        if (pgid) { try { process.kill(-pgid, s); } catch {} }
+        if (isPidAlive(proc.pid)) { try { process.kill(proc.pid, s); } catch {} }
+        for (const d of descendants) {
+          if (isBootstrapDescendantAlive(d)) { try { process.kill(d.pid, s); } catch {} }
+        }
+      };
+      sig('SIGTERM');
+      if (await waitGone(3500)) {
+        sessionsStopped.push({ sessionID: proc.sessionID, pid: proc.pid, method: pgid ? 'process_group_sigterm' : 'pid_sigterm' });
+      } else {
+        sig('SIGKILL');
+        if (await waitGone(2000)) sessionsStopped.push({ sessionID: proc.sessionID, pid: proc.pid, method: pgid ? 'process_group_sigkill' : 'pid_sigkill' });
+        else { sessionsFailed.push({ sessionID: proc.sessionID, pid: proc.pid, reason: `session_pid_${proc.pid}_still_alive` }); remainingPids.push(proc.pid); }
+      }
+    }
   }
+
+  const sessionsStatus = (sessionsFailed.length > 0 || sessionsUnconfirmed.length > 0)
+    ? 'unconfirmed'
+    : (associatedSessions.length > 0 ? 'confirmed' : 'skipped');
+
+  const deactivatedSessionIDs = [];
+  if (relayURL && access?.token && sessionsStopped.length > 0) {
+    const relayBase = relayURL.replace(/\/+$/, '');
+    for (const sid of [...new Set(sessionsStopped.map(s => s.sessionID).filter(Boolean))]) {
+      try {
+        const res = await fetch(`${relayBase}/v1/sessions/${encodeURIComponent(sid)}/archive`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${access.token}`, 'X-Happy-Deactivate-Only': '1' },
+          redirect: 'error',
+          signal: AbortSignal.timeout(4000),
+        });
+        if (res.ok || res.status === 404) deactivatedSessionIDs.push(sid);
+      } catch {}
+    }
+  }
+
+  // 3. Stop worker daemon & owned dots AFTER session execution channels are stopped.
+  await cmdStopWorker(cfg);
 
   // 3. Disable Windows HKCU Run autostart if on Windows.
   let autostartDisabled = false;
@@ -3242,8 +3552,10 @@ async function cmdUnbind(cfg, { cancelInFlight = false, forceLocalClear = false,
     relayDetail = 'missing_access_token';
   }
 
+  const sessionsConfirmed = sessionsStatus !== 'unconfirmed';
   const serverConfirmed = controlStatus !== 'unconfirmed' && relayStatus !== 'unconfirmed';
-  const shouldClearLocal = serverConfirmed || forceLocalClear === true;
+  const allConfirmed = sessionsConfirmed && remainingPids.length === 0 && serverConfirmed;
+  const shouldClearLocal = allConfirmed || forceLocalClear === true;
   let localCredentialsCleared = false;
   let localConfigCleared = false;
   if (shouldClearLocal) {
@@ -3259,11 +3571,25 @@ async function cmdUnbind(cfg, { cancelInFlight = false, forceLocalClear = false,
       rmSync(keyPath, { force: true });
       localCredentialsCleared = true;
     }
+    const settingsPath = join(happyHome, 'settings.json');
+    if (existsSync(settingsPath)) {
+      try {
+        const s = JSON.parse(readFileSync(settingsPath, 'utf8'));
+        if (s && typeof s === 'object' && (Object.hasOwn(s, 'serverUrl') || Object.hasOwn(s, 'machineId'))) {
+          delete s.serverUrl;
+          delete s.machineId;
+          await writePrivate(settingsPath, JSON.stringify(s, null, 2) + '\n');
+          localCredentialsCleared = true;
+        }
+      } catch {}
+    }
+    const sleepDir = join(happyHome, 'sessions.json.sleep');
+    if (existsSync(sleepDir)) {
+      rmSync(sleepDir, { recursive: true, force: true });
+    }
   }
 
-  const status = remainingPids.length === 0 && controlStatus !== 'unconfirmed' && relayStatus !== 'unconfirmed'
-    ? 'confirmed'
-    : 'unconfirmed';
+  const status = allConfirmed ? 'confirmed' : 'unconfirmed';
   const controlDetail = controlErrors.length
     ? controlErrors.join('; ')
     : enrollmentRevoked === 'static_immutable'
@@ -3275,6 +3601,15 @@ async function cmdUnbind(cfg, { cancelInFlight = false, forceLocalClear = false,
     checkedAt: new Date().toISOString(),
     autostartDisabled,
     remainingChildPids: remainingPids,
+    sessionsStop: {
+      discovered: associatedSessions.map(s => ({ sessionID: s.sessionID, pid: s.pid, source: s.source })),
+      stopped: sessionsStopped,
+      failed: sessionsFailed,
+      unconfirmed: sessionsUnconfirmed,
+      skippedUnowned: sessionsSkippedUnowned,
+      deactivatedSessionIDs,
+      status: sessionsStatus,
+    },
     controlConnection: {
       endpoint,
       workerID,

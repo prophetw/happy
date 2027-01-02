@@ -13,6 +13,7 @@ const credentialsDirectory = join(worker, 'credentials');
 const controlFile = join(setup, 'control-ready.json');
 const origin = process.env.DOT_INTERNAL_ORIGIN;
 const webOrigin = process.env.DOT_WEB_ORIGIN;
+const hasEnvPublicOrigin = Object.hasOwn(process.env, 'DOT_PUBLIC_ORIGIN');
 const envPublicOrigin = (process.env.DOT_PUBLIC_ORIGIN || '').trim();
 const envEnableWorker = process.env.DOT_ENABLE_WORKER !== '0';
 const relayURL = `${origin}/home-relay`;
@@ -85,17 +86,39 @@ async function validateSetupAccount(account) {
         if (typeof validatedProject !== 'string' || !validatedProject.startsWith('/projects/')) throw Error('INVALID_SETUP_PROJECT');
         if (await realpath(validatedProject) !== validatedProject || !(await stat(validatedProject)).isDirectory()) throw Error('INVALID_SETUP_PROJECT');
     }
-    let effectivePublicOrigin = envPublicOrigin;
-    if (!effectivePublicOrigin) {
-        const restoreAudit = await readJSON(join(setup, 'restore-audit.json')).catch(() => null);
-        if (restoreAudit && typeof restoreAudit.newPublicOrigin === 'string') {
-            effectivePublicOrigin = restoreAudit.newPublicOrigin.trim();
-        } else {
-            effectivePublicOrigin = account.publicOrigin || '';
-        }
-    }
+    const effectivePublicOrigin = envPublicOrigin || (hasEnvPublicOrigin ? '' : String(account.publicOrigin || '').trim());
     const publicOrigin = normalizePublicOrigin(effectivePublicOrigin);
     return { projectPath: validatedProject, enableWorker, publicOrigin };
+}
+
+function createShutdownController() {
+    const stop = new AbortController();
+    const onSignal = () => stop.abort();
+    for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, onSignal);
+    return {
+        stop,
+        dispose() {
+            for (const signal of ['SIGINT', 'SIGTERM']) process.off(signal, onSignal);
+        },
+    };
+}
+
+async function waitForShutdownSignal(stop) {
+    if (stop.signal.aborted) return;
+    // Keep a ref'd timer on the event loop so disabled/idle mode never triggers
+    // Node's unsettled top-level await exit (code 13), and clear it on SIGINT/SIGTERM.
+    const keepAlive = setInterval(() => {}, 60_000);
+    try {
+        await new Promise(resolve => {
+            if (stop.signal.aborted) {
+                resolve();
+                return;
+            }
+            stop.signal.addEventListener('abort', resolve, { once: true });
+        });
+    } finally {
+        clearInterval(keepAlive);
+    }
 }
 
 async function prepareIdentity() {
@@ -123,9 +146,12 @@ async function startWorker(account, projectPath, enableWorker) {
     if (!enableWorker) {
         report('WORKER_DISABLED');
         await unlink(join(setup, 'worker.json')).catch(error => { if (error.code !== 'ENOENT') throw error; });
-        const stop = new AbortController();
-        for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => stop.abort());
-        await new Promise(resolve => stop.signal.aborted ? resolve() : stop.signal.addEventListener('abort', resolve, { once: true }));
+        const { stop, dispose } = createShutdownController();
+        try {
+            await waitForShutdownSignal(stop);
+        } finally {
+            dispose();
+        }
         return;
     }
     process.env.HAPPY_HOME_DIR = happyHomeDirectory;
@@ -193,25 +219,27 @@ async function startControl(account, projectPath, enableWorker, publicOrigin) {
         origin, additionalBrowserOrigins, relayURL, stateDirectory: control,
         clients: [], workers, serviceTokens: { clients: [] },
         mcp: { mode: 'service-token-v1' } }, event => process.stdout.write(JSON.stringify({ event: 'happy-control', ...event }) + '\n'));
-    const stop = new AbortController();
-    for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => stop.abort());
+    const { stop, dispose } = createShutdownController();
     try {
         if (!enableWorker) {
             await writeJSON(controlFile, { status: 'ready', workerMode: 'external-only', ...(publicOrigin ? { publicOrigin } : {}) });
-            await new Promise(resolve => stop.signal.aborted ? resolve() : stop.signal.addEventListener('abort', resolve, { once: true }));
+            await waitForShutdownSignal(stop);
             return;
         }
         while (!stop.signal.aborted) {
             if (await directoryWorkerReady(account, registration).catch(() => false)) {
                 await writeJSON(controlFile, { status: 'ready', machineID: registration.machineID, ...(publicOrigin ? { publicOrigin } : {}) });
-                await new Promise(resolve => stop.signal.aborted ? resolve() : stop.signal.addEventListener('abort', resolve, { once: true }));
+                await waitForShutdownSignal(stop);
                 break;
             }
             await delay(3000, undefined, { signal: stop.signal }).catch(error => {
                 if (error.name !== 'AbortError') throw error;
             });
         }
-    } finally { await host.app.close(); }
+    } finally {
+        dispose();
+        await host.app.close();
+    }
 }
 
 const mode = process.argv[2];

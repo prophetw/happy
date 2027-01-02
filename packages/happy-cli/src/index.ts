@@ -165,6 +165,9 @@ Conversation history is preserved on the server, but in-flight tool calls are in
             console.log(keptLocal
               ? '旧站服务器尚未确认撤销，已停用守护进程与自启并保留本地配对以便重试；若旧机确认失联且不再恢复，请加 --force-local 清理本地配对并轮换以下凭据：'
               : '旧站连接未能全部确认撤销（已按 --force-local 清理本地配对，未自动重试未知任务）。请轮换以下凭据：');
+            if (result.sessionsStop.status === 'unconfirmed') {
+              console.log(`  会话进程停止未确认：failed=${result.sessionsStop.failed.length}, unconfirmed=${result.sessionsStop.unconfirmed.length}`);
+            }
             if (result.controlConnection.detail) console.log(`  Control 状态说明：${result.controlConnection.detail}`);
             if (result.relayConnection.detail) console.log(`  Relay 状态说明：${result.relayConnection.detail}`);
             for (const item of result.credentialsToRotateIfOldHostUnreachable) console.log(`  - ${item}`);

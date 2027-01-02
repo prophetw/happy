@@ -297,48 +297,261 @@ export function buildOfflineArchiveReaderHtml(): string {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
-  function formatChatMessage(msg) {
-    if (typeof msg.text === 'string' && msg.text.trim()) return msg.text;
-    const c = msg.content;
-    const ev = (c && c.content && c.content.data && c.content.data.ev)
-      || (c && c.data && c.data.ev)
-      || (c && c.ev)
-      || null;
-    if (ev && typeof ev === 'object') {
-      if ((ev.t === 'text' || ev.t === 'service') && typeof ev.text === 'string' && ev.text.trim()) {
-        return ev.t === 'service' ? '[系统] ' + ev.text : ev.text;
+  function extractSessionEnvelope(c) {
+    if (!c || typeof c !== 'object') return null;
+    if (c.content && typeof c.content === 'object') {
+      if (c.content.ev && typeof c.content.ev === 'object') return c.content;
+      if (c.content.data && typeof c.content.data === 'object' && c.content.data.ev && typeof c.content.data.ev === 'object') {
+        return c.content.data;
       }
-      if (ev.t === 'tool-call-start') {
-        const label = ev.title || ev.name || ev.call || 'tool';
-        const args = ev.args && Object.keys(ev.args).length ? '\\n' + JSON.stringify(ev.args, null, 2) : '';
-        return '[工具调用] ' + label + args;
-      }
-      if (ev.t === 'tool-call-end') {
-        const head = '[工具结束' + (ev.isError ? ' · 失败' : '') + '] ' + (ev.call || '');
-        return typeof ev.result === 'string' && ev.result.trim() ? head + '\\n' + ev.result : head;
-      }
-      if (ev.t === 'tool-call-update') {
-        const head = '[工具更新] ' + (ev.name || ev.call || '');
-        const term = ev.terminal && (ev.terminal.output || ev.terminal.stdout || ev.terminal.stderr || ev.terminal.error);
-        return term ? head + '\\n' + term : head;
-      }
-      if (ev.t === 'file') {
-        return '[附件] ' + (ev.name || ev.ref || '') + (ev.size ? ' (' + ev.size + ' bytes)' : '');
-      }
-      if (ev.t === 'turn-start') return '[事件] 轮次开始';
-      if (ev.t === 'turn-end') return '[事件] 轮次结束' + (ev.status ? '（' + ev.status + '）' : '');
-      if (typeof ev.t === 'string') return '[事件] ' + ev.t + '\\n' + JSON.stringify(ev, null, 2);
     }
-    const inner = c && c.content;
+    if (c.data && typeof c.data === 'object' && c.data.ev && typeof c.data.ev === 'object') return c.data;
+    if (c.ev && typeof c.ev === 'object') return c;
+    return null;
+  }
+
+  function formatTurnStatus(status) {
+    if (status === 'completed') return '已完成';
+    if (status === 'partial') return '部分完成';
+    if (status === 'failed') return '失败';
+    if (status === 'cancelled') return '已取消';
+    return String(status || '');
+  }
+
+  function formatStructuredFields(val, indent) {
+    const pad = indent || '';
+    if (val === null || val === undefined) return '';
+    if (typeof val === 'string') return val;
+    if (typeof val === 'number') return String(val);
+    if (typeof val === 'boolean') return val ? '是' : '否';
+    if (Array.isArray(val)) {
+      if (!val.length) return '';
+      return val.map((item) => {
+        const rendered = formatStructuredFields(item, pad + '  ');
+        return rendered.includes('\\n') ? pad + '-\\n' + rendered : pad + '- ' + rendered;
+      }).join('\\n');
+    }
+    if (typeof val === 'object') {
+      const lines = [];
+      for (const [k, v] of Object.entries(val)) {
+        if (v === undefined || v === null) continue;
+        if (typeof v === 'string' && !v.trim()) continue;
+        if (Array.isArray(v) && !v.length) continue;
+        if (typeof v === 'object' && !Array.isArray(v) && !Object.keys(v).length) continue;
+        const rendered = formatStructuredFields(v, pad + '  ');
+        if (!rendered) continue;
+        lines.push(rendered.includes('\\n') ? pad + k + ':\\n' + rendered : pad + k + ': ' + rendered);
+      }
+      return lines.join('\\n');
+    }
+    return String(val);
+  }
+
+  function formatContentBlock(block) {
+    if (typeof block === 'string') return block;
+    if (!block || typeof block !== 'object') return '';
+    if (block.type === 'text' && typeof block.text === 'string') return block.text;
+    if (block.type === 'thinking' && typeof block.thinking === 'string') return '[思考] ' + block.thinking;
+    if (block.type === 'tool_use' || block.type === 'tool-call') {
+      const head = '[工具调用] ' + (block.name || block.id || block.callId || 'tool');
+      const args = formatStructuredFields(block.input, '  ');
+      return args ? head + '\\n' + args : head;
+    }
+    if (block.type === 'tool_result' || block.type === 'tool-call-result') {
+      const isErr = Boolean(block.is_error || block.isError);
+      const head = '[工具结束' + (isErr ? ' · 失败' : ' · 完成') + ']' + ((block.tool_use_id || block.callId) ? ' ' + (block.tool_use_id || block.callId) : '');
+      const rawOut = block.content !== undefined ? block.content : block.output;
+      let body = '';
+      if (typeof rawOut === 'string') body = rawOut;
+      else if (Array.isArray(rawOut)) body = rawOut.map(formatContentBlock).filter(Boolean).join('\\n');
+      else if (rawOut !== undefined && rawOut !== null) body = formatStructuredFields(rawOut, '  ');
+      return body.trim() ? head + '\\n' + body : head;
+    }
+    return formatStructuredFields(block, '  ');
+  }
+
+  function formatSessionEvent(ev) {
+    if (!ev || typeof ev !== 'object') return '';
+    if (ev.t === 'text') {
+      const parts = [];
+      if (typeof ev.text === 'string' && ev.text.length > 0) {
+        parts.push(ev.thinking ? '[思考] ' + ev.text : ev.text);
+      }
+      if (ev.dotReport && typeof ev.dotReport === 'object') {
+        const refBits = [];
+        if (Array.isArray(ev.dotReport.taskIds) && ev.dotReport.taskIds.length) {
+          refBits.push('任务 ' + ev.dotReport.taskIds.join(', '));
+        }
+        if (ev.dotReport.eventId) refBits.push(ev.dotReport.eventId);
+        if (refBits.length) parts.push('[任务汇报引用] ' + refBits.join(' · '));
+      }
+      return parts.length ? parts.join('\\n\\n') : (ev.thinking ? '[思考]' : '（空文本消息）');
+    }
+    if (ev.t === 'service') {
+      const prefix = ev.kind === 'input-error' ? '[输入错误]' : '[系统]';
+      const body = typeof ev.text === 'string' && ev.text.trim() ? ev.text : '（无正文）';
+      const refNote = typeof ev.ref === 'string' && ev.ref ? '（引用 ' + ev.ref + '）' : '';
+      return prefix + ' ' + body + refNote;
+    }
+    if (ev.t === 'tool-call-start') {
+      const label = ev.title || ev.name || ev.call || 'tool';
+      const desc = typeof ev.description === 'string' && ev.description.trim() && ev.description.trim() !== String(label).trim()
+        ? ' · ' + ev.description.trim()
+        : '';
+      const args = ev.args && typeof ev.args === 'object' ? formatStructuredFields(ev.args, '  ') : '';
+      return '[工具调用] ' + label + desc + (args ? '\\n' + args : '');
+    }
+    if (ev.t === 'tool-call-end') {
+      const head = '[工具结束' + (ev.isError ? ' · 失败' : ' · 完成') + ']' + (ev.call ? ' ' + ev.call : '');
+      if (typeof ev.result === 'string' && ev.result.trim()) return head + '\\n' + ev.result;
+      if (ev.result !== undefined && ev.result !== null && typeof ev.result !== 'string') {
+        const rendered = formatStructuredFields(ev.result, '  ');
+        if (rendered) return head + '\\n' + rendered;
+      }
+      return head;
+    }
+    if (ev.t === 'tool-call-update') {
+      const head = '[工具更新]' + ((ev.name || ev.call) ? ' ' + (ev.name || ev.call) : '');
+      const sections = [];
+      if (ev.terminal && typeof ev.terminal === 'object') {
+        const termText = ev.terminal.output || ev.terminal.stdout || ev.terminal.stderr || ev.terminal.error || '';
+        if (termText) sections.push(String(termText));
+        if (typeof ev.terminal.exitCode === 'number') sections.push('退出码: ' + ev.terminal.exitCode);
+      }
+      if (ev.args && typeof ev.args === 'object') {
+        const args = formatStructuredFields(ev.args, '  ');
+        if (args) sections.push(args);
+      }
+      return sections.length ? head + '\\n' + sections.join('\\n') : head;
+    }
+    if (ev.t === 'file') {
+      return '[附件] ' + (ev.name || ev.ref || '未命名文件')
+        + (typeof ev.size === 'number' ? ' (' + ev.size + ' bytes)' : '')
+        + (ev.mimeType ? ' · ' + ev.mimeType : '');
+    }
+    if (ev.t === 'turn-start') return '[事件] 轮次开始';
+    if (ev.t === 'turn-end') {
+      const st = ev.status ? '（' + formatTurnStatus(ev.status) + '）' : '';
+      const errCode = ev.errorCode ? ' · ' + ev.errorCode : '';
+      return '[事件] 轮次结束' + st + errCode;
+    }
+    if (ev.t === 'start') return '[事件] 子任务开始' + (ev.title ? '：' + ev.title : '');
+    if (ev.t === 'stop') return '[事件] 子任务结束';
+    if (ev.t === 'user-message-accepted') return '[事件] 消息已接收' + (ev.ref ? '（引用 ' + ev.ref + '）' : '');
+    if (ev.t === 'user-message-rejected') return '[事件] 消息被拒绝' + (ev.reason ? '：' + ev.reason : '') + (ev.ref ? '（引用 ' + ev.ref + '）' : '');
+    if (ev.t === 'relay-message-too-large') return '[事件] 消息超过大小限制' + (ev.limitBytes ? '（上限 ' + ev.limitBytes + ' bytes）' : '');
+    const rest = {};
+    for (const [k, v] of Object.entries(ev)) {
+      if (k !== 't') rest[k] = v;
+    }
+    const detail = formatStructuredFields(rest, '  ');
+    return '[事件] ' + String(ev.t || 'unknown') + (detail ? '\\n' + detail : '');
+  }
+
+  function formatChatMessage(msg) {
+    const c = msg.content;
+    const env = extractSessionEnvelope(c);
+    if (env && env.ev && typeof env.ev === 'object') {
+      return formatSessionEvent(env.ev);
+    }
+
+    const inner = c && typeof c === 'object' ? c.content : null;
     if (inner && typeof inner === 'object') {
+      if (inner.type === 'text' && typeof inner.text === 'string') {
+        return inner.text || '（空文本消息）';
+      }
+      if (inner.type === 'output' && inner.data && typeof inner.data === 'object') {
+        const d = inner.data;
+        if (d.type === 'assistant' && d.message && Array.isArray(d.message.content)) {
+          const out = d.message.content.map(formatContentBlock).filter(Boolean).join('\\n\\n');
+          return out || '[助手消息]';
+        }
+        if (d.type === 'user' && d.message) {
+          if (typeof d.message.content === 'string') return d.message.content;
+          if (Array.isArray(d.message.content)) {
+            const out = d.message.content.map(formatContentBlock).filter(Boolean).join('\\n\\n');
+            return out || '[用户消息]';
+          }
+        }
+        if (d.type === 'summary' && typeof d.summary === 'string') return '[摘要] ' + d.summary;
+        if (d.type === 'result') {
+          const head = '[结果' + (d.is_error ? ' · 失败' : ' · 完成') + ']' + (d.subtype ? ' ' + d.subtype : '');
+          return typeof d.result === 'string' && d.result.trim() ? head + '\\n' + d.result : head;
+        }
+        if (d.type === 'system') return '[系统事件]';
+      }
+      if (inner.type === 'event' && inner.data && typeof inner.data === 'object') {
+        const d = inner.data;
+        if (d.type === 'message' && typeof d.message === 'string') return '[系统] ' + d.message;
+        if (d.type === 'input-error' && typeof d.message === 'string') return '[输入错误] ' + d.message;
+        if (d.type === 'switch') return '[事件] 切换模式：' + (d.mode || '');
+        if (d.type === 'ready') return '[事件] 就绪' + (d.status ? '（' + formatTurnStatus(d.status) + '）' : '');
+        if (d.type === 'limit-reached') return '[事件] 已达配额限制';
+        if (d.type === 'user-message-accepted') return '[事件] 消息已接收' + (d.ref ? '（引用 ' + d.ref + '）' : '');
+        if (d.type === 'user-message-rejected') return '[事件] 消息被拒绝' + (d.reason ? '：' + d.reason : '');
+      }
+      if ((inner.type === 'codex' || inner.type === 'acp') && inner.data && typeof inner.data === 'object') {
+        const d = inner.data;
+        if (d.type === 'message' && typeof d.message === 'string') return d.message;
+        if (d.type === 'reasoning' && typeof d.message === 'string') return '[思考] ' + d.message;
+        if (d.type === 'thinking' && typeof d.text === 'string') return '[思考] ' + d.text;
+        if (d.type === 'tool-call') {
+          const args = formatStructuredFields(d.input, '  ');
+          return '[工具调用] ' + (d.name || d.callId || 'tool') + (args ? '\\n' + args : '');
+        }
+        if (d.type === 'tool-result' || d.type === 'tool-call-result') {
+          const head = '[工具结束' + (d.isError ? ' · 失败' : ' · 完成') + ']' + (d.callId ? ' ' + d.callId : '');
+          const out = formatStructuredFields(d.output, '  ');
+          return out ? head + '\\n' + out : head;
+        }
+        if (d.type === 'file-edit') return '[文件修改] ' + (d.filePath || '') + (d.description ? ' · ' + d.description : '');
+        if (d.type === 'terminal-output') return '[终端输出]\\n' + (d.data || '');
+        if (d.type === 'task_started') return '[事件] 任务开始';
+        if (d.type === 'task_complete') return '[事件] 任务完成';
+        if (d.type === 'turn_aborted') return '[事件] 轮次中止';
+        if (d.type === 'permission-request') return '[权限请求] ' + (d.toolName || '') + (d.description ? '：' + d.description : '');
+        if (d.type === 'token_count') return '[事件] Token 统计';
+      }
       if (typeof inner.text === 'string' && inner.text.trim()) return inner.text;
       if (inner.data && typeof inner.data === 'object') {
         if (typeof inner.data.message === 'string' && inner.data.message.trim()) return inner.data.message;
         if (typeof inner.data.text === 'string' && inner.data.text.trim()) return inner.data.text;
       }
     }
-    const serialized = JSON.stringify(c ?? msg, null, 2);
-    return serialized && serialized !== 'null' ? serialized : '（无内容）';
+
+    if (typeof msg.text === 'string' && msg.text.trim()) return msg.text;
+    const readable = formatStructuredFields(c ?? msg, '');
+    return readable || '（无内容）';
+  }
+
+  function extractChatAttachments(msg, sid, text, attIndex) {
+    const out = [];
+    const seen = new Set();
+    const resolvePath = (rawRef) => {
+      if (!rawRef || !attIndex) return null;
+      return attIndex[rawRef]
+        || attIndex['happy-file:' + sid + '/' + rawRef]
+        || attIndex['sessions/' + sid + '/attachments/' + rawRef + '.enc']
+        || attIndex['sessions/' + sid + '/attachments/' + rawRef]
+        || null;
+    };
+    const pushAtt = (ref, name) => {
+      const key = String(ref || '');
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      out.push({ ref: key, name: name || key.split('/').pop() || 'attachment', path: resolvePath(key) });
+    };
+    const env = extractSessionEnvelope(msg.content);
+    if (env && env.ev && env.ev.t === 'file' && env.ev.ref) {
+      pushAtt(env.ev.ref, env.ev.name);
+    }
+    const textStr = String(text || '');
+    const re = /happy-file:([A-Za-z0-9._-]+\\/[A-Za-z0-9._-]+)/g;
+    let m;
+    while ((m = re.exec(textStr)) !== null) {
+      pushAtt('happy-file:' + m[1], m[1].split('/').pop());
+    }
+    return out;
   }
 
   function renderSummary() {
@@ -515,14 +728,27 @@ export function buildOfflineArchiveReaderHtml(): string {
         })();
         const items = visible.map(msg => {
           const isHit = highlightTarget && highlightTarget.messageId && msg.id === highlightTarget.messageId;
+          const env = extractSessionEnvelope(msg.content);
+          const rawRole = (env && env.role) || msg.role || '';
+          const roleLabel = rawRole === 'user' ? '用户' : rawRole === 'agent' ? '助手' : rawRole;
+          const authorNote = env && env.author && env.author.name ? ' (' + env.author.name + ')' : '';
           const header = (isHit ? '★ 原文定位 · ' : '')
             + 'seq=' + (msg.seq ?? '')
-            + (msg.role ? ' · ' + msg.role : '')
+            + (roleLabel ? ' · ' + roleLabel + authorNote : '')
             + ' · id=' + (msg.id ?? '')
             + (msg.createdAt ? ' · ' + msg.createdAt : '');
+          const bodyText = formatChatMessage(msg);
+          const msgAtts = extractChatAttachments(msg, sid, bodyText, index.attachments || {});
+          const attButtons = msgAtts.map(att => el('button', {
+            type: 'button',
+            className: 'secondary',
+            textContent: att.path ? '保存附件：' + att.name : '缺失附件：' + att.name,
+            onclick: () => { if (att.path) downloadEntry(att.path, att.name); },
+          }));
           return el('div', { className: 'item', style: isHit ? 'border-color:#2563eb;background:#eff6ff;' : '' }, [
             el('div', { className: 'muted', textContent: header }),
-            el('pre', { textContent: formatChatMessage(msg) }),
+            attButtons.length > 0 && el('div', { className: 'row', style: 'margin-top:6px;' }, attButtons),
+            el('pre', { textContent: bodyText }),
           ]);
         });
         pane.appendChild(el('div', { className: 'item' }, [

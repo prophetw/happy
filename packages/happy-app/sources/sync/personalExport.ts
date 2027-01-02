@@ -386,7 +386,15 @@ export async function runPersonalDataExport(deps: PersonalExportDeps): Promise<P
                             decrypted = dec ?? null;
                         }
                     } catch {}
-                    const ev = decrypted?.content?.data?.ev ?? decrypted?.data?.ev ?? decrypted?.ev;
+                    const sessionEnvelope = decrypted?.content?.ev && typeof decrypted.content.ev === 'object'
+                        ? decrypted.content
+                        : (decrypted?.content?.data?.ev && typeof decrypted.content.data.ev === 'object'
+                            ? decrypted.content.data
+                            : (decrypted?.data?.ev && typeof decrypted.data.ev === 'object'
+                                ? decrypted.data
+                                : (decrypted?.ev && typeof decrypted.ev === 'object' ? decrypted : null)));
+                    const ev = sessionEnvelope?.ev ?? null;
+                    const effectiveRole = sessionEnvelope?.role ?? decrypted?.role ?? null;
                     const text = typeof decrypted?.content?.text === 'string' && decrypted.content.text
                         ? decrypted.content.text
                         : typeof decrypted?.content?.data?.message === 'string' && decrypted.content.data.message
@@ -396,16 +404,29 @@ export async function runPersonalDataExport(deps: PersonalExportDeps): Promise<P
                                 : typeof decrypted?.content?.data?.text === 'string' && decrypted.content.data.text
                                     ? decrypted.content.data.text
                                     : '';
+                    const readableMd = text
+                        || (ev && typeof ev === 'object'
+                            ? (ev.t === 'service' ? '[系统]（无正文）'
+                                : ev.t === 'tool-call-start' ? `[工具调用] ${ev.title || ev.name || ev.call || 'tool'}`
+                                : ev.t === 'tool-call-end' ? `[工具结束${ev.isError ? ' · 失败' : ' · 完成'}] ${ev.call || ''}${typeof ev.result === 'string' && ev.result.trim() ? `\n${ev.result}` : ''}`
+                                : ev.t === 'tool-call-update' ? `[工具更新] ${ev.name || ev.call || ''}`
+                                : ev.t === 'file' ? `[附件] ${ev.name || ev.ref || ''}`
+                                : ev.t === 'turn-start' ? '[事件] 轮次开始'
+                                : ev.t === 'turn-end' ? `[事件] 轮次结束${ev.status ? `（${ev.status}）` : ''}`
+                                : ev.t === 'start' ? `[事件] 子任务开始${ev.title ? `：${ev.title}` : ''}`
+                                : ev.t === 'stop' ? '[事件] 子任务结束'
+                                : `[事件] ${ev.t}`)
+                            : '（无内容）');
                     const row = {
                         id: m.id,
                         seq: m.seq,
                         createdAt: m.createdAt ? new Date(m.createdAt).toISOString() : null,
-                        role: decrypted?.role ?? null,
+                        role: effectiveRole,
                         text,
                         content: decrypted ?? null,
                     };
                     jsonlLines.push(JSON.stringify(row));
-                    mdLines.push(`## [${row.seq}] ${row.role ?? 'unknown'} (${row.id})`, '', text || JSON.stringify(row.content), '');
+                    mdLines.push(`## [${row.seq}] ${row.role ?? 'unknown'} (${row.id})`, '', readableMd, '');
                     archiveIndex.messages[m.id] = { sessionId: sess.id, path: `history/sessions/${sess.id}.jsonl`, seq: m.seq };
                 }
                 if (!msgPage?.hasMore || !msgs.length) break;

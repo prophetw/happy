@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,10 +17,12 @@ afterEach(() => {
 });
 
 describe('executeWorkerUnbind (V1.0 five-layer deactivate & unbind)', () => {
-    it('blocks unbind when in-flight tasks or live child processes exist without cancelInFlight', async () => {
+    it('blocks unbind when non-terminal in-flight queue tasks exist without cancelInFlight', async () => {
         const home = makeHome();
-        mkdirSync(join(home, 'sessions.json.processes'), { recursive: true });
-        writeFileSync(join(home, 'sessions.json.processes', 'sess-1.json'), JSON.stringify({ sessionID: 'sess-1', pid: 999991 }));
+        mkdirSync(join(home, 'automation-worker'), { recursive: true });
+        writeFileSync(join(home, 'automation-worker', 'queue.json'), JSON.stringify({
+            tasks: [{ id: 'task-run-1', sessionID: 'sess-1', state: 'running', pid: 999991 }],
+        }));
         writeFileSync(join(home, 'access.key'), JSON.stringify({ token: 'tok', serverUrl: 'https://old.example/home-relay' }));
 
         const result = await executeWorkerUnbind({
@@ -28,8 +31,202 @@ describe('executeWorkerUnbind (V1.0 five-layer deactivate & unbind)', () => {
         });
 
         expect(result.status).toBe('blocked_inflight');
+        expect(result.inFlightTasks).toHaveLength(1);
         expect(result.aliveChildPids).toEqual([999991]);
         expect(existsSync(join(home, 'access.key'))).toBe(true);
+    });
+
+    it('discovers sharded sessions.json.processes (layout 2), stops live idle session during normal unbind, deactivates on Relay, clears owner.json/sleep, and supports idempotent repeat', async () => {
+        const home = makeHome();
+        const configDir = makeHome();
+        const sid = 'cmye9hqdr000lsa07vj6ks6no';
+        const shardDir = join(home, 'sessions.json.processes', createHash('sha256').update(sid).digest('hex'));
+        mkdirSync(shardDir, { recursive: true });
+        writeFileSync(join(shardDir, 'record.json'), JSON.stringify({
+            key: `process:${Date.now()}:abc`,
+            value: {
+                sessionID: sid,
+                process: {
+                    savedAt: Date.now(),
+                    metadata: { machineId: 'm-shard', hostPid: 424242, startedBy: 'daemon', startedFromDaemon: true },
+                },
+            },
+        }));
+        mkdirSync(join(home, 'sessions.json.sleep'), { recursive: true });
+        writeFileSync(join(home, 'sessions.json.sleep', `${sid}.json`), JSON.stringify({ version: 1, id: sid, session: {} }));
+        writeFileSync(join(home, 'access.key'), JSON.stringify({ token: 'tok-shard', serverUrl: 'https://old.example/home-relay' }));
+        writeFileSync(join(home, 'settings.json'), JSON.stringify({ serverUrl: 'https://old.example/home-relay', machineId: 'm-shard', theme: 'light' }));
+        writeFileSync(join(configDir, 'worker.json'), JSON.stringify({
+            endpoint: 'https://old.example/happy-control/v1',
+            relayURL: 'https://old.example/home-relay',
+            registration: { id: 'worker-shard', machineID: 'm-shard' },
+        }));
+        writeFileSync(join(configDir, 'enrollment.json'), JSON.stringify({
+            id: 'enroll-shard',
+            registration: { id: 'worker-shard', machineID: 'm-shard' },
+        }));
+        writeFileSync(join(configDir, 'owner.json'), JSON.stringify({ owner: 'test' }));
+
+        const alivePids = new Set([424242]);
+        const stoppedCalls: number[] = [];
+        let regState: 'approved' | 'revoked' = 'approved';
+        let activeWorkers = [{ id: 'worker-shard', machineID: 'm-shard' }];
+        const deactivatedHeaders: Array<{ url: string; header: string | null }> = [];
+
+        const fetchMock: typeof fetch = async (input, init) => {
+            const url = String(input);
+            const method = init?.method ?? 'GET';
+            const headers = new Headers(init?.headers);
+            if (url.endsWith(`/v1/sessions/${sid}/archive`) && method === 'POST') {
+                deactivatedHeaders.push({ url, header: headers.get('X-Happy-Deactivate-Only') });
+                return Response.json({ ok: true });
+            }
+            if (url.endsWith('/workers/registrations') && method === 'GET') {
+                return Response.json({ ok: true, data: [{ id: 'enroll-shard', state: regState, registration: { id: 'worker-shard', machineID: 'm-shard' } }] });
+            }
+            if (url.endsWith('/workers/registrations/enroll-shard') && method === 'DELETE') {
+                regState = 'revoked';
+                activeWorkers = [];
+                return Response.json({ ok: true, data: { id: 'enroll-shard', state: 'revoked' } });
+            }
+            if (url.endsWith('/host-read/machines')) return Response.json({ ok: true, data: { userID: 'acct-1', workers: activeWorkers } });
+            if (url.endsWith('/connections')) return Response.json({ ok: true, data: [] });
+            if (url.includes('/host-read/grants')) return Response.json({ ok: true, data: { grants: [] } });
+            if (url.endsWith('/v1/account/profile')) return Response.json({ id: 'acct-1' });
+            return new Response('not found', { status: 404 });
+        };
+
+        const result = await executeWorkerUnbind({
+            happyHomeDir: home,
+            workerConfigPath: join(configDir, 'worker.json'),
+            enrollmentPath: join(configDir, 'enrollment.json'),
+            fetchFn: fetchMock,
+            isPidAliveFn: pid => alivePids.has(pid),
+            verifySessionOwnershipFn: () => 'owned',
+            stopSessionProcessFn: async proc => {
+                stoppedCalls.push(proc.pid);
+                alivePids.delete(proc.pid);
+                return { stopped: true, method: 'test_group_stop' };
+            },
+            stopDaemonFn: async () => ({ attempted: true, stopped: true, detail: 'stopped' }),
+            disableAutostartFn: async () => ({ attempted: true, disabled: true, detail: 'disabled' }),
+        });
+
+        expect(result.status).toBe('confirmed');
+        expect(stoppedCalls).toEqual([424242]);
+        expect(result.sessionsStop.status).toBe('confirmed');
+        expect(result.sessionsStop.stopped).toEqual([{ sessionID: sid, pid: 424242, method: 'test_group_stop' }]);
+        expect(result.sessionsStop.deactivatedSessionIDs).toEqual([sid]);
+        expect(deactivatedHeaders).toEqual([{ url: `https://old.example/home-relay/v1/sessions/${sid}/archive`, header: '1' }]);
+        expect(existsSync(join(configDir, 'owner.json'))).toBe(false);
+        expect(existsSync(join(home, 'sessions.json.sleep'))).toBe(false);
+        expect(existsSync(join(home, 'access.key'))).toBe(false);
+
+        // Repeat unbind is idempotent and confirms cleanly.
+        const repeat = await executeWorkerUnbind({
+            happyHomeDir: home,
+            workerConfigPath: join(configDir, 'worker.json'),
+            enrollmentPath: join(configDir, 'enrollment.json'),
+            fetchFn: fetchMock,
+            isPidAliveFn: pid => alivePids.has(pid),
+            stopDaemonFn: async () => ({ attempted: false, stopped: true, detail: 'no daemon.state.json' }),
+            disableAutostartFn: async () => ({ attempted: true, disabled: true, detail: 'disabled' }),
+        });
+        expect(repeat.status).toBe('confirmed');
+        expect(repeat.sessionsStop.status).toBe('skipped');
+        expect(repeat.controlConnection.status).toBe('skipped');
+    });
+
+    it('never kills foreign or unverifiable PIDs, fails closed on unverifiable/stuck sessions preserving local files, and confirms on retry', async () => {
+        const home = makeHome();
+        const sidForeign = 'sess-foreign';
+        const sidUnverifiable = 'sess-unverifiable';
+        const sidStuck = 'sess-stuck';
+        for (const [sid, pid] of [[sidForeign, 501001], [sidUnverifiable, 501002], [sidStuck, 501003]] as const) {
+            const dir = join(home, 'sessions.json.processes', createHash('sha256').update(sid).digest('hex'));
+            mkdirSync(dir, { recursive: true });
+            writeFileSync(join(dir, 'p.json'), JSON.stringify({
+                value: { sessionID: sid, process: { savedAt: Date.now(), metadata: { machineId: 'm-own', hostPid: pid } } },
+            }));
+        }
+        writeFileSync(join(home, 'access.key'), JSON.stringify({ token: 'tok-own', serverUrl: 'https://old.example/home-relay' }));
+        writeFileSync(join(home, 'worker.json'), JSON.stringify({
+            endpoint: 'https://old.example/happy-control/v1',
+            relayURL: 'https://old.example/home-relay',
+            registration: { id: 'worker-own', machineID: 'm-own' },
+        }));
+
+        const alivePids = new Set([501001, 501002, 501003]);
+        const attemptedStops: number[] = [];
+        let allowStop = false;
+        let unverifiableResolved = false;
+
+        const fetchMock: typeof fetch = async (input) => {
+            const url = String(input);
+            if (url.endsWith('/workers/registrations')) return Response.json({ ok: true, data: [] });
+            if (url.endsWith('/host-read/machines')) return Response.json({ ok: true, data: { userID: 'acct-1', workers: [] } });
+            if (url.endsWith('/connections')) return Response.json({ ok: true, data: [] });
+            if (url.includes('/host-read/grants')) return Response.json({ ok: true, data: { grants: [] } });
+            if (url.endsWith('/v1/account/profile')) return Response.json({ id: 'acct-1' });
+            return new Response('ok', { status: 200 });
+        };
+
+        const first = await executeWorkerUnbind({
+            happyHomeDir: home,
+            fetchFn: fetchMock,
+            isPidAliveFn: pid => alivePids.has(pid),
+            verifySessionOwnershipFn: proc => {
+                if (proc.pid === 501001) return 'foreign';
+                if (proc.pid === 501002) return unverifiableResolved ? 'owned' : 'unverifiable';
+                return 'owned';
+            },
+            stopSessionProcessFn: async proc => {
+                attemptedStops.push(proc.pid);
+                if (allowStop) {
+                    alivePids.delete(proc.pid);
+                    return { stopped: true, method: 'retry_stop' };
+                }
+                return { stopped: false, method: 'retry_stop', detail: 'refused_to_exit' };
+            },
+            stopDaemonFn: async () => ({ attempted: true, stopped: true, detail: 'stopped' }),
+            disableAutostartFn: async () => ({ attempted: true, disabled: true, detail: 'disabled' }),
+        });
+
+        // Neither foreign nor unverifiable PID may ever be signalled!
+        expect(attemptedStops).toEqual([501003]);
+        expect(first.status).toBe('unconfirmed');
+        expect(first.sessionsStop.status).toBe('unconfirmed');
+        expect(first.sessionsStop.skippedUnowned).toEqual([{ sessionID: sidForeign, pid: 501001, reason: 'process_not_owned_by_worker' }]);
+        expect(first.sessionsStop.unconfirmed).toEqual([{ sessionID: sidUnverifiable, pid: 501002, reason: 'ownership_unverifiable' }]);
+        expect(first.sessionsStop.failed).toEqual([{ sessionID: sidStuck, pid: 501003, reason: 'refused_to_exit' }]);
+        // Local files preserved for retry because session teardown was unconfirmed!
+        expect(existsSync(join(home, 'access.key'))).toBe(true);
+        expect(existsSync(join(home, 'worker.json'))).toBe(true);
+
+        // Retry once ownership is verifiable and session exits cleanly; foreign PID remains untouched.
+        allowStop = true;
+        unverifiableResolved = true;
+        const retry = await executeWorkerUnbind({
+            happyHomeDir: home,
+            fetchFn: fetchMock,
+            isPidAliveFn: pid => alivePids.has(pid),
+            verifySessionOwnershipFn: proc => (proc.pid === 501001 ? 'foreign' : 'owned'),
+            stopSessionProcessFn: async proc => {
+                attemptedStops.push(proc.pid);
+                alivePids.delete(proc.pid);
+                return { stopped: true, method: 'retry_stop' };
+            },
+            stopDaemonFn: async () => ({ attempted: true, stopped: true, detail: 'stopped' }),
+            disableAutostartFn: async () => ({ attempted: true, disabled: true, detail: 'disabled' }),
+        });
+
+        expect(retry.status).toBe('confirmed');
+        expect(retry.sessionsStop.status).toBe('confirmed');
+        expect(alivePids.has(501001)).toBe(true); // Foreign PID still untouched!
+        expect(alivePids.has(501002)).toBe(false);
+        expect(alivePids.has(501003)).toBe(false);
+        expect(existsSync(join(home, 'access.key'))).toBe(false);
+        expect(existsSync(join(home, 'worker.json'))).toBe(false);
     });
 
     it('revokes dynamic registration via DELETE with Origin, verifies server readback, deletes grants, and only then clears local credentials', async () => {
