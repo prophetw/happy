@@ -255,6 +255,113 @@ export function attachmentRoutes(app: Fastify) {
     });
 
     /**
+     * Read-only cursor-paginated listing of existing encrypted attachments for a session
+     * owned by the authenticated user (used by V1.1 complete personal export).
+     */
+    app.get('/v1/sessions/:sessionId/attachments', {
+        schema: {
+            params: z.object({
+                sessionId: z.string(),
+            }),
+            querystring: z.object({
+                cursor: z.string().optional(),
+                limit: z.coerce.number().int().min(1).max(500).default(200),
+            }),
+            response: {
+                200: z.object({
+                    items: z.array(z.object({
+                        ref: z.string(),
+                        filename: z.string(),
+                        bytes: z.number().int().nonnegative(),
+                        updatedAt: z.number().int().nonnegative().optional(),
+                    })),
+                    nextCursor: z.string().nullable(),
+                }),
+                404: z.object({ error: z.string() }),
+            },
+        },
+        preHandler: app.authenticate,
+    }, async (request, reply) => {
+        const { sessionId } = request.params;
+        const { cursor, limit } = request.query;
+        const userId = request.userId;
+
+        if (!/^[A-Za-z0-9_-]{1,200}$/.test(sessionId)) {
+            return reply.code(404).send({ error: 'Session not found' });
+        }
+
+        const session = await db.session.findFirst({
+            where: { id: sessionId, accountId: userId },
+            select: { id: true },
+        });
+        if (!session) {
+            return reply.code(404).send({ error: 'Session not found' });
+        }
+
+        const prefix = `sessions/${sessionId}/attachments/`;
+        if (isLocalStorage()) {
+            const rootDir = path.resolve(getLocalFilesDir());
+            const attachDir = path.resolve(rootDir, 'sessions', sessionId, 'attachments');
+            if (!attachDir.startsWith(rootDir + path.sep) || !fs.existsSync(attachDir)) {
+                return reply.send({ items: [], nextCursor: null });
+            }
+            const entries = fs.readdirSync(attachDir, { withFileTypes: true })
+                .filter(e => e.isFile() && /^[a-f0-9-]{36}\.enc$/i.test(e.name))
+                .map(e => e.name)
+                .sort((a, b) => a.localeCompare(b))
+                .filter(name => !cursor || name > cursor);
+            const hasMore = entries.length > limit;
+            const page = hasMore ? entries.slice(0, limit) : entries;
+            const items = page.flatMap(filename => {
+                const full = path.join(attachDir, filename);
+                try {
+                    const st = fs.lstatSync(full);
+                    if (!st.isFile()) return [];
+                    return [{
+                        ref: `${prefix}${filename}`,
+                        filename,
+                        bytes: st.size,
+                        updatedAt: Math.floor(st.mtimeMs),
+                    }];
+                } catch {
+                    return [];
+                }
+            });
+            return reply.send({
+                items,
+                nextCursor: hasMore && page.length > 0 ? page[page.length - 1]! : null,
+            });
+        }
+
+        const collected: Array<{ ref: string; filename: string; bytes: number; updatedAt?: number }> = [];
+        await new Promise<void>((resolve, reject) => {
+            const stream = s3client.listObjectsV2(s3bucket, prefix, false);
+            stream.on('data', (obj: any) => {
+                const name = typeof obj?.name === 'string' ? obj.name : '';
+                if (!name.startsWith(prefix)) return;
+                const filename = name.slice(prefix.length);
+                if (!/^[a-f0-9-]{36}\.enc$/i.test(filename)) return;
+                collected.push({
+                    ref: name,
+                    filename,
+                    bytes: Number(obj.size ?? 0),
+                    ...(obj.lastModified instanceof Date ? { updatedAt: obj.lastModified.getTime() } : {}),
+                });
+            });
+            stream.on('error', reject);
+            stream.on('end', () => resolve());
+        });
+        collected.sort((a, b) => a.filename.localeCompare(b.filename));
+        const filtered = cursor ? collected.filter(item => item.filename > cursor) : collected;
+        const hasMore = filtered.length > limit;
+        const page = hasMore ? filtered.slice(0, limit) : filtered;
+        return reply.send({
+            items: page,
+            nextCursor: hasMore && page.length > 0 ? page[page.length - 1]!.filename : null,
+        });
+    });
+
+    /**
      * Download an attachment. Returns the encrypted blob directly (local)
      * or a presigned GET URL redirect (S3). Backs the URL returned by
      * /request-download in local mode; clients can also call this directly.

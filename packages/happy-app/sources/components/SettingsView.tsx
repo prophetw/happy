@@ -309,6 +309,15 @@ export const SettingsView = React.memo(function SettingsView({
                         onPress={() => router.push('/connect-mobile' as Href)}
                     />
                 )}
+                {Platform.OS === 'web' && auth.isAuthenticated && (
+                    <Item
+                        testID="settings-personal-export-entry"
+                        title="导出我的全部数据"
+                        subtitle="免命令行加密归档全部知识、随记、记忆、聊天与附件，并支持离线阅读"
+                        icon={<Ionicons name="archive-outline" size={29} color="#FF9500" />}
+                        onPress={() => router.push('/settings/export' as Href)}
+                    />
+                )}
                 {!simple && <Item
                     title={t('workspaces.title')}
                     icon={<Ionicons name="git-branch-outline" size={29} color="#007AFF" />}

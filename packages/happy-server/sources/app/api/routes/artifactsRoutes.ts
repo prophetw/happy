@@ -61,6 +61,82 @@ export function artifactsRoutes(app: Fastify) {
         }
     });
 
+    // GET /v2/artifacts - Cursor-paginated read-only enumeration for complete personal export
+    app.get('/v2/artifacts', {
+        preHandler: app.authenticate,
+        schema: {
+            querystring: z.object({
+                cursor: z.string().optional(),
+                limit: z.coerce.number().int().min(1).max(200).default(100),
+                includeBody: z.coerce.boolean().optional()
+            }),
+            response: {
+                200: z.object({
+                    items: z.array(z.object({
+                        id: z.string(),
+                        header: z.string(),
+                        headerVersion: z.number(),
+                        body: z.string().optional(),
+                        bodyVersion: z.number().optional(),
+                        dataEncryptionKey: z.string(),
+                        seq: z.number(),
+                        createdAt: z.number(),
+                        updatedAt: z.number()
+                    })),
+                    nextCursor: z.string().nullable()
+                }),
+                500: z.object({
+                    error: z.literal('Failed to get artifacts')
+                })
+            }
+        }
+    }, async (request, reply) => {
+        const userId = request.userId;
+        const { cursor, limit, includeBody } = request.query;
+
+        try {
+            const takeLimit = includeBody ? Math.min(limit, 50) : limit;
+            const rows = await db.artifact.findMany({
+                where: {
+                    accountId: userId,
+                    ...(cursor ? { id: { gt: cursor } } : {})
+                },
+                orderBy: { id: 'asc' },
+                take: takeLimit + 1,
+                select: {
+                    id: true,
+                    header: true,
+                    headerVersion: true,
+                    body: includeBody ? true : false,
+                    bodyVersion: includeBody ? true : false,
+                    dataEncryptionKey: true,
+                    seq: true,
+                    createdAt: true,
+                    updatedAt: true
+                }
+            });
+
+            const hasMore = rows.length > takeLimit;
+            const page = hasMore ? rows.slice(0, takeLimit) : rows;
+            return reply.send({
+                items: page.map(a => ({
+                    id: a.id,
+                    header: privacyKit.encodeBase64(a.header),
+                    headerVersion: a.headerVersion,
+                    ...(includeBody && a.body ? { body: privacyKit.encodeBase64(a.body), bodyVersion: a.bodyVersion } : {}),
+                    dataEncryptionKey: privacyKit.encodeBase64(a.dataEncryptionKey),
+                    seq: a.seq,
+                    createdAt: a.createdAt.getTime(),
+                    updatedAt: a.updatedAt.getTime()
+                })),
+                nextCursor: hasMore && page.length > 0 ? page[page.length - 1]!.id : null
+            });
+        } catch (error) {
+            log({ module: 'api', level: 'error' }, `Failed to paginate artifacts: ${error}`);
+            return reply.code(500).send({ error: 'Failed to get artifacts' });
+        }
+    });
+
     // GET /v1/artifacts/:id - Get single artifact with full body
     app.get('/v1/artifacts/:id', {
         preHandler: app.authenticate,

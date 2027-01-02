@@ -3,6 +3,7 @@ import * as privacyKit from "privacy-kit";
 
 export interface KVListOptions {
     prefix?: string;
+    cursor?: string;
     limit?: number;
 }
 
@@ -12,11 +13,12 @@ export interface KVListResult {
         value: string;
         version: number;
     }>;
+    nextCursor: string | null;
 }
 
 /**
- * List all key-value pairs for the authenticated user, optionally filtered by prefix.
- * Returns keys, values, and versions. Excludes entries with null values (deleted).
+ * List key-value pairs for the authenticated user, optionally filtered by prefix
+ * with keyset cursor pagination. Excludes entries with null values (deleted).
  */
 export async function kvList(
     ctx: { uid: string },
@@ -29,28 +31,34 @@ export async function kvList(
         }
     };
 
-    // Add prefix filter if specified
-    if (options?.prefix) {
+    if (options?.prefix || options?.cursor) {
         where.key = {
-            startsWith: options.prefix
+            ...(options?.prefix ? { startsWith: options.prefix } : {}),
+            ...(options?.cursor ? { gt: options.cursor } : {}),
         };
     }
 
+    const limit = options?.limit ?? 100;
     const results = await db.userKVStore.findMany({
         where,
         orderBy: {
             key: 'asc'
         },
-        take: options?.limit
+        take: limit + 1
     });
 
+    const hasMore = results.length > limit;
+    const page = hasMore ? results.slice(0, limit) : results;
+    const items = page
+        .filter(r => r.value !== null)
+        .map(r => ({
+            key: r.key,
+            value: privacyKit.encodeBase64(r.value!),
+            version: r.version
+        }));
+
     return {
-        items: results
-            .filter(r => r.value !== null)  // Extra safety check
-            .map(r => ({
-                key: r.key,
-                value: privacyKit.encodeBase64(r.value!),
-                version: r.version
-            }))
+        items,
+        nextCursor: hasMore && page.length > 0 ? page[page.length - 1]!.key : null,
     };
 }

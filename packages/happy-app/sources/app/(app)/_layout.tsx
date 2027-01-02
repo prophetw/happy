@@ -207,6 +207,10 @@ export default function RootLayout() {
                 options={{ headerTitle: '大模型供应商' }}
             />
             <Stack.Screen
+                name="settings/export"
+                options={{ headerTitle: '导出我的全部数据' }}
+            />
+            <Stack.Screen
                 name="settings/appearance"
                 options={{
                     headerTitle: t('settings.appearance'),
