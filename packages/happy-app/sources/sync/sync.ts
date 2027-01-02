@@ -25,7 +25,7 @@ import { InvalidateSync } from '@/utils/sync';
 import { kvBulkGet, kvMutate } from './apiKv';
 import { SESSION_ATTENTION_PREFIX, RelaySessionAttentionSchema, decodeAttentionItem, encodeAttentionValue, type SessionAttentionRecords } from './sessionAttention';
 import { dotDrafts } from './dotDrafts';
-import { loadDotDraft, saveDotDraft, loadSessionAttention, saveSessionAttention } from './persistence';
+import { loadDotDraft, saveDotDraft, loadSessionAttention, saveSessionAttention, loadSettings, loadProfile, loadPurchases } from './persistence';
 import { delay } from '@/utils/time';
 import { ActivityUpdateAccumulator } from './reducer/activityUpdateAccumulator';
 import { randomUUID, getRandomBytes } from 'expo-crypto';
@@ -295,6 +295,7 @@ class Sync {
     private backgroundSendTimeout: ReturnType<typeof setTimeout> | null = null;
     private backgroundSendNotificationId: string | null = null;
     private backgroundSendStartedAt: number | null = null;
+    private updatesSubscribed = false;
     revenueCatInitialized = false;
 
     // Generic locking mechanism
@@ -579,6 +580,103 @@ class Sync {
             saveSessionAttention(nextScope, state.sessionAttention, state.unreadSessionIds);
             this.attentionScope = nextScope;
         }
+    }
+
+    /**
+     * Tear down all per-account in-memory sync state, keys, timers, subscriptions,
+     * and store projections so a verified account switch can initialize cleanly
+     * in the same runtime without leaking any previous account's data.
+     */
+    resetForAccountSwitch() {
+        this.attentionUnsubscribe?.();
+        this.attentionUnsubscribe = undefined;
+        if (this.attentionFlushTimer) {
+            clearTimeout(this.attentionFlushTimer);
+            this.attentionFlushTimer = undefined;
+        }
+        if (this.activityTimer) {
+            clearTimeout(this.activityTimer);
+            this.activityTimer = undefined;
+        }
+        if (this.backgroundSendTimeout) {
+            clearTimeout(this.backgroundSendTimeout);
+            this.backgroundSendTimeout = null;
+        }
+        this.backgroundSendNotificationId = null;
+        this.backgroundSendStartedAt = null;
+        this.attentionHydratedIds.clear();
+        this.attentionScope = '';
+        this.streamActivity.clear();
+        this.presence.reset();
+        this.sessionAvatars.clear();
+        this.projectAvatarCache.clear();
+        this.projectAvatarInFlight.clear();
+        this.projectAvatarDescriptors.clear();
+        this.projectAvatarGenerations.clear();
+        for (const controller of this.historyReads.values()) controller.abort();
+        this.historyReads.clear();
+        for (const controller of this.sendAbortControllers.values()) controller.abort();
+        this.sendAbortControllers.clear();
+        this.messagesSync.clear();
+        this.sendSync.clear();
+        this.historyPrefetchSessions.clear();
+        this.olderMessagesPrefetching.clear();
+        this.olderMessagesPrefetchAttempts.clear();
+        this.preloadedPlanModes.clear();
+        this.sessionLastSeq.clear();
+        this.sessionOldestSeq.clear();
+        this.pendingOutbox.clear();
+        this.sessionMessageQueue.clear();
+        this.sessionQueueProcessing.clear();
+        this.sessionMessageLocks.clear();
+        this.sessionDataKeys.clear();
+        this.machineDataKeys.clear();
+        this.artifactDataKeys.clear();
+        this.projectDataKeys.clear();
+        this.pendingSettings = {};
+        this.revenueCatInitialized = false;
+        this.machineRead++;
+        dotDrafts.stop();
+        apiSocket.disconnect();
+        const { settings, version } = loadSettings();
+        storage.setState({
+            settings,
+            settingsVersion: version,
+            purchases: loadPurchases(),
+            profile: loadProfile(),
+            sessions: {},
+            machines: {},
+            projects: {},
+            artifacts: {},
+            friends: {},
+            users: {},
+            feedItems: [],
+            feedHead: null,
+            feedTail: null,
+            feedHasMore: false,
+            feedLoaded: false,
+            friendsLoaded: false,
+            sessionsData: null,
+            sessionListViewData: null,
+            sessionMessages: {},
+            pathGitStatus: {},
+            pathGitStatusFiles: {},
+            pathProjectFiles: {},
+            sessionFileCache: {},
+            isDataReady: false,
+            sessionsReadError: false,
+            machineDirectory: 'loading',
+            messageReadErrors: new Set<string>(),
+            unreadSessionIds: new Set<string>(),
+            sessionAttention: {},
+            relaySessionAttention: undefined,
+            currentViewingSessionId: null,
+            archivingSessionIds: new Set<string>(),
+            dormantDirectoryLoading: false,
+            dormantDirectoryLoaded: false,
+            dormantDirectoryHasMore: false,
+            dormantDirectoryCursor: null,
+        });
     }
 
     async #init() {
@@ -3654,6 +3752,8 @@ class Sync {
     }
 
     private subscribeToUpdates = () => {
+        if (this.updatesSubscribed) return;
+        this.updatesSubscribed = true;
         // Subscribe to message updates
         apiSocket.onMessage('update', this.handleUpdate.bind(this));
         apiSocket.onMessage('ephemeral', this.handleEphemeralUpdate.bind(this));
@@ -4453,17 +4553,33 @@ export const sync = new Sync();
 //
 
 let isInitialized = false;
+let socketStatusSubscribed = false;
+
+export function isSyncInitializedForDifferentAccount(credentials: AuthCredentials): boolean {
+    if (!isInitialized) return false;
+    const existing = sync.getCredentials();
+    return existing?.token !== credentials.token || existing?.secret !== credentials.secret;
+}
+
 export async function syncCreate(credentials: AuthCredentials) {
     if (isInitialized) {
         const existing = sync.getCredentials();
         if (existing?.token !== credentials.token || existing.secret !== credentials.secret) {
-            // Logout normally reloads the runtime. Never attach a new login to a previous store.
-            throw new Error('请重新打开 Happy 以完成账号切换。');
+            const { stopRelayMigrations } = await import('./relayMigrations');
+            stopRelayMigrations(true);
+            sync.resetForAccountSwitch();
+            isInitialized = false;
+        } else {
+            return;
         }
-        return;
     }
     isInitialized = true;
-    await syncInit(credentials, false);
+    try {
+        await syncInit(credentials, false);
+    } catch (error) {
+        isInitialized = false;
+        throw error;
+    }
 }
 
 export async function syncRestore(credentials: AuthCredentials) {
@@ -4472,7 +4588,12 @@ export async function syncRestore(credentials: AuthCredentials) {
         return;
     }
     isInitialized = true;
-    await syncInit(credentials, true);
+    try {
+        await syncInit(credentials, true);
+    } catch (error) {
+        isInitialized = false;
+        throw error;
+    }
 }
 
 async function syncInit(credentials: AuthCredentials, restore: boolean) {
@@ -4496,10 +4617,13 @@ async function syncInit(credentials: AuthCredentials, restore: boolean) {
         .then(({ captureCurrentRelayIdentity }) => captureCurrentRelayIdentity(API_ENDPOINT, credentials.token))
         .catch(() => {});
 
-    // Wire socket status to storage
-    apiSocket.onStatusChange((status) => {
-        storage.getState().setSocketStatus(status);
-    });
+    // Wire socket status to storage (register once across account switches)
+    if (!socketStatusSubscribed) {
+        socketStatusSubscribed = true;
+        apiSocket.onStatusChange((status) => {
+            storage.getState().setSocketStatus(status);
+        });
+    }
 
     // Initialize sessions engine
     if (restore) {

@@ -1,7 +1,7 @@
 import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react';
 import { TokenStorage, AuthCredentials } from '@/auth/tokenStorage';
 import { dotDrafts } from '@/sync/dotDrafts';
-import { syncCreate } from '@/sync/sync';
+import { isSyncInitializedForDifferentAccount, syncCreate } from '@/sync/sync';
 import * as Updates from 'expo-updates';
 import { clearPersistence, loadRegisteredPushToken } from '@/sync/persistence';
 import { unregisterPushToken } from '@/sync/apiPush';
@@ -37,6 +37,18 @@ export function AuthProvider({ children, initialCredentials }: { children: React
 
     const login = async (token: string, secret: string) => {
         const newCredentials: AuthCredentials = { token, secret };
+        const switchingAccount = (credentials !== null
+            && (credentials.token !== newCredentials.token || credentials.secret !== newCredentials.secret))
+            || (typeof isSyncInitializedForDifferentAccount === 'function'
+                && isSyncInitializedForDifferentAccount(newCredentials));
+        if (switchingAccount) {
+            // Stop previous account background tasks and clear per-account caches BEFORE
+            // writing the new credentials so web MMKV clearAll() cannot erase auth_credentials.
+            stopRelayMigrations(true);
+            dotDrafts.stop();
+            apiSocket.disconnect();
+            await clearPersistence();
+        }
         const success = await TokenStorage.setCredentials(newCredentials);
         if (success) {
             await syncCreate(newCredentials);

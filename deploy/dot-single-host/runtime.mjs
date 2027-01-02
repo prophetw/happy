@@ -1,6 +1,6 @@
 import { constants } from 'node:fs';
-import { mkdir, open, realpath, rename, stat, unlink } from 'node:fs/promises';
-import { generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
+import { mkdir, open, readdir, realpath, rename, stat, unlink } from 'node:fs/promises';
+import { createHash, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { standardResponsesCatalog } from './model-catalog.mjs';
@@ -10,7 +10,14 @@ const worker = '/state/worker';
 const control = '/state/control';
 const happyHomeDirectory = join(worker, 'happy');
 const credentialsDirectory = join(worker, 'credentials');
+const accountFile = join(setup, 'account.json');
+const hostedFile = join(setup, 'hosted.json');
+const importedOwnerFile = join(setup, 'imported-owner.json');
+const setupWorkerFile = join(setup, 'worker.json');
 const controlFile = join(setup, 'control-ready.json');
+const workerProvisionalFile = join(worker, 'setup-provisional.json');
+const controlProvisionalFile = join(control, 'setup-provisional.json');
+const controlConfirmedFile = join(control, 'setup-confirmed.json');
 const origin = process.env.DOT_INTERNAL_ORIGIN;
 const webOrigin = process.env.DOT_WEB_ORIGIN;
 const hasEnvPublicOrigin = Object.hasOwn(process.env, 'DOT_PUBLIC_ORIGIN');
@@ -142,22 +149,159 @@ async function prepareIdentity() {
         keys: { worker: { encryptedPKCS8, passphraseCredential } } } };
 }
 
-async function startWorker(account, projectPath, enableWorker) {
+async function unlinkQuiet(path) {
+    await unlink(path).catch(error => { if (error.code !== 'ENOENT') throw error; });
+}
+
+async function fileExists(path) {
+    try {
+        await stat(path);
+        return true;
+    } catch (error) {
+        if (error.code === 'ENOENT') return false;
+        throw error;
+    }
+}
+
+function matchesImportedOwner(account, importedOwner) {
+    if (!importedOwner || typeof importedOwner !== 'object') return true;
+    const expectedFp = typeof importedOwner.accountFingerprint === 'string' && importedOwner.accountFingerprint.trim()
+        ? importedOwner.accountFingerprint.trim().toLowerCase()
+        : null;
+    const expectedPub = typeof importedOwner.ownerPublicKey === 'string' && importedOwner.ownerPublicKey.trim()
+        ? importedOwner.ownerPublicKey.trim().toLowerCase()
+        : null;
+    if (!expectedFp && !expectedPub) return true;
+    if (typeof account?.loginPublicKey !== 'string' || !account.loginPublicKey.trim()) return false;
+    const pubBytes = Buffer.from(account.loginPublicKey, 'base64');
+    if (pubBytes.length !== 32) return false;
+    const loginPubHex = pubBytes.toString('hex').toLowerCase();
+    const actualFp = createHash('sha256').update(`happy-account-v1:${loginPubHex}`).digest('hex');
+    if (expectedFp && actualFp !== expectedFp) return false;
+    if (expectedPub && loginPubHex !== expectedPub) return false;
+    return true;
+}
+
+function isHostedImportMismatch(hosted) {
+    return Boolean(hosted && hosted.status === 'error' && hosted.error === 'import_account_mismatch');
+}
+
+function isHostedReadyForUser(hosted, userID) {
+    return Boolean(hosted?.status === 'ready' && userID && (!hosted.userID || hosted.userID === userID));
+}
+
+async function waitForSetupAccount(signal) {
+    let lastRejectedKey = null;
+    while (!signal.aborted) {
+        const account = await readJSON(accountFile);
+        if (account) {
+            const [importedOwner, hosted] = await Promise.all([
+                readJSON(importedOwnerFile).catch(() => null),
+                readJSON(hostedFile).catch(() => null),
+            ]);
+            const accountKey = `${account.userID ?? ''}:${account.configuredAt ?? ''}:${account.loginPublicKey ?? ''}`;
+            if (!matchesImportedOwner(account, importedOwner) || isHostedImportMismatch(hosted)) {
+                if (lastRejectedKey !== accountKey) {
+                    report('WAITING_FOR_IMPORT_ACCOUNT_MATCH');
+                    lastRejectedKey = accountKey;
+                }
+            } else {
+                return account;
+            }
+        }
+        await delay(1000, undefined, { signal }).catch(error => {
+            if (error.name !== 'AbortError') throw error;
+        });
+    }
+    return null;
+}
+
+async function clearProvisionalWorkerBinding(provisional) {
+    // Only removes unconfirmed first-time binding files written for a rejected setup attempt.
+    // Never touches /state/hosted, /projects, or confirmed account state.
+    const setupWorker = await readJSON(setupWorkerFile).catch(() => null);
+    if (setupWorker && (!provisional?.userID || setupWorker.userID === provisional.userID)) {
+        await unlinkQuiet(setupWorkerFile);
+    }
+    await Promise.all([
+        unlinkQuiet(join(worker, 'worker.json')),
+        unlinkQuiet(join(happyHomeDirectory, 'access.key')),
+        unlinkQuiet(join(happyHomeDirectory, 'settings.json')),
+        unlinkQuiet(join(credentialsDirectory, 'identity.json')),
+        unlinkQuiet(join(credentialsDirectory, 'worker.pem')),
+        unlinkQuiet(join(credentialsDirectory, 'worker-passphrase')),
+        unlinkQuiet(workerProvisionalFile),
+    ]);
+    report('PROVISIONAL_WORKER_BINDING_CLEARED');
+}
+
+async function reconcileProvisionalWorkerOnBoot() {
+    const provisional = await readJSON(workerProvisionalFile).catch(() => null);
+    if (!provisional) return;
+    const [account, hosted] = await Promise.all([
+        readJSON(accountFile).catch(() => null),
+        readJSON(hostedFile).catch(() => null),
+    ]);
+    if (isHostedReadyForUser(hosted, provisional.userID) && account?.userID === provisional.userID) {
+        await unlinkQuiet(workerProvisionalFile);
+        return;
+    }
+    if (isHostedImportMismatch(hosted) || (!isHostedReadyForUser(hosted, provisional.userID) && account?.userID && account.userID !== provisional.userID)) {
+        await clearProvisionalWorkerBinding(provisional);
+    }
+}
+
+async function requestLocalDaemonStop() {
+    const daemonState = await readJSON(join(happyHomeDirectory, 'daemon.state.json')).catch(() => null);
+    const port = Number(daemonState?.httpPort);
+    if (Number.isInteger(port) && port > 0 && port <= 65535) {
+        try {
+            await fetch(`http://127.0.0.1:${port}/stop`, { method: 'POST', signal: AbortSignal.timeout(2500) });
+            return;
+        } catch {}
+    }
+    try { process.kill(process.pid, 'SIGTERM'); } catch {}
+}
+
+async function waitForControlWorkerRegistration(account, projectPath, isConfirmed, signal) {
+    while (!signal.aborted) {
+        const [registration, hosted, latestAccount] = await Promise.all([
+            readJSON(setupWorkerFile),
+            readJSON(hostedFile).catch(() => null),
+            readJSON(accountFile).catch(() => null),
+        ]);
+        if (!isConfirmed && (isHostedImportMismatch(hosted) || (latestAccount && latestAccount.userID !== account.userID))) {
+            return null;
+        }
+        if (registration) {
+            const matches = registration.userID === account.userID && registration.projects?.[0]?.directory === projectPath;
+            if (matches) return registration;
+            if (isConfirmed) throw Error('WORKER_SETUP_BINDING_CHANGED');
+        }
+        await delay(1000, undefined, { signal }).catch(error => {
+            if (error.name !== 'AbortError') throw error;
+        });
+    }
+    return null;
+}
+
+async function startWorker(account, projectPath, enableWorker, stop) {
     if (!enableWorker) {
         report('WORKER_DISABLED');
-        await unlink(join(setup, 'worker.json')).catch(error => { if (error.code !== 'ENOENT') throw error; });
-        const { stop, dispose } = createShutdownController();
-        try {
-            await waitForShutdownSignal(stop);
-        } finally {
-            dispose();
-        }
+        await unlinkQuiet(setupWorkerFile);
+        await waitForShutdownSignal(stop);
         return;
     }
     process.env.HAPPY_HOME_DIR = happyHomeDirectory;
     process.env.HAPPY_SERVER_URL = relayURL;
     const { automationWorkerMain, registerSingleHostWorker } = await import('../packages/happy-cli/dist/daemon/automationMain.mjs');
+    const hadAccessKey = await fileExists(join(happyHomeDirectory, 'access.key'));
+    const existingProvisional = await readJSON(workerProvisionalFile).catch(() => null);
+    const isProvisional = !hadAccessKey || Boolean(existingProvisional);
     const identity = await prepareIdentity();
+    if (!hadAccessKey) {
+        await writeJSON(workerProvisionalFile, { userID: account.userID, machineID: identity.machineID, startedAt: new Date().toISOString() });
+    }
     const codexHome = join(worker, 'codex');
     await mkdir(codexHome, { recursive: true, mode: 0o700 });
     process.env.CODEX_HOME = codexHome;
@@ -190,9 +334,48 @@ async function startWorker(account, projectPath, enableWorker) {
     const config = join(worker, 'worker.json');
     await writeJSON(config, { version: 1, role: 'worker', endpoint, relayURL, happyHomeDirectory,
         identityRef: 'worker', registration, secrets: identity.secrets });
-    await writeJSON(join(setup, 'worker.json'), registration);
+    await writeJSON(setupWorkerFile, registration);
     report('WORKER_REGISTERED');
-    await automationWorkerMain(['--config', config], model);
+
+    let provisionalTimer;
+    if (isProvisional) {
+        let settling = false;
+        const checkProvisional = async () => {
+            if (settling || stop.signal.aborted) return;
+            settling = true;
+            try {
+                const stillProvisional = await readJSON(workerProvisionalFile).catch(() => null);
+                if (!stillProvisional) {
+                    clearInterval(provisionalTimer);
+                    return;
+                }
+                const [hosted, latestAccount] = await Promise.all([
+                    readJSON(hostedFile).catch(() => null),
+                    readJSON(accountFile).catch(() => null),
+                ]);
+                if (isHostedReadyForUser(hosted, account.userID) && latestAccount?.userID === account.userID) {
+                    await unlinkQuiet(workerProvisionalFile);
+                    clearInterval(provisionalTimer);
+                    return;
+                }
+                if (isHostedImportMismatch(hosted) || (!isHostedReadyForUser(hosted, account.userID) && latestAccount?.userID && latestAccount.userID !== account.userID)) {
+                    clearInterval(provisionalTimer);
+                    await clearProvisionalWorkerBinding({ userID: account.userID, machineID: identity.machineID });
+                    await requestLocalDaemonStop();
+                }
+            } catch {} finally {
+                settling = false;
+            }
+        };
+        provisionalTimer = setInterval(() => { void checkProvisional(); }, 1000);
+        provisionalTimer.unref();
+    }
+
+    try {
+        await automationWorkerMain(['--config', config], model);
+    } finally {
+        clearInterval(provisionalTimer);
+    }
 }
 
 async function directoryWorkerReady(account, registration) {
@@ -204,58 +387,131 @@ async function directoryWorkerReady(account, registration) {
         && w.machineID === registration.machineID && w.online && w.hostReadSupported && w.ownerPaths);
 }
 
-async function startControl(account, projectPath, enableWorker, publicOrigin) {
+async function isControlSetupConfirmed() {
+    if (await readJSON(controlConfirmedFile).catch(() => null)) return true;
+    const provisional = await readJSON(controlProvisionalFile).catch(() => null);
+    if (provisional) return false;
+    const entries = (await readdir(control).catch(() => [])).filter(
+        name => name !== 'setup-confirmed.json' && name !== 'setup-provisional.json',
+    );
+    return entries.length > 0;
+}
+
+async function startControl(account, projectPath, enableWorker, publicOrigin, stop) {
+    let isConfirmed = await isControlSetupConfirmed();
     let workers = [];
     let registration = null;
     if (enableWorker) {
-        registration = await waitForJSON(join(setup, 'worker.json'));
-        if (registration.userID !== account.userID || registration.projects?.[0]?.directory !== projectPath) throw Error('WORKER_SETUP_BINDING_CHANGED');
+        registration = await waitForControlWorkerRegistration(account, projectPath, isConfirmed, stop.signal);
+        if (!registration) return !stop.signal.aborted;
         workers = [registration];
+    }
+    if (!isConfirmed) {
+        await writeJSON(controlProvisionalFile, { userID: account.userID, startedAt: new Date().toISOString() });
     }
     const additionalBrowserOrigins = [webOrigin, ...(publicOrigin ? [publicOrigin] : [])];
     const { startHost } = await import('../packages/happy-agent/dist/automation/production/index.mjs');
-    await unlink(controlFile).catch(error => { if (error.code !== 'ENOENT') throw error; });
+    await unlinkQuiet(controlFile);
     const host = await startHost({ version: 1, role: 'host', listen: { host: '127.0.0.1', port: 9010 },
         origin, additionalBrowserOrigins, relayURL, stateDirectory: control,
         clients: [], workers, serviceTokens: { clients: [] },
         mcp: { mode: 'service-token-v1' } }, event => process.stdout.write(JSON.stringify({ event: 'happy-control', ...event }) + '\n'));
-    const { stop, dispose } = createShutdownController();
+
+    const roundStop = new AbortController();
+    const onGlobalStop = () => roundStop.abort();
+    stop.signal.addEventListener('abort', onGlobalStop, { once: true });
+    let shouldRewait = false;
+    let provisionalTimer;
+
+    const triggerProvisionalReset = async () => {
+        if (shouldRewait || stop.signal.aborted) return;
+        shouldRewait = true;
+        clearInterval(provisionalTimer);
+        await unlinkQuiet(controlFile);
+        await writeJSON(controlProvisionalFile, { userID: null, status: 'awaiting-account' });
+        report('PROVISIONAL_CONTROL_BINDING_CLEARED');
+        roundStop.abort();
+    };
+
+    if (!isConfirmed) {
+        let checking = false;
+        const checkProvisional = async () => {
+            if (checking || roundStop.signal.aborted || stop.signal.aborted) return;
+            checking = true;
+            try {
+                const [hosted, latestAccount] = await Promise.all([
+                    readJSON(hostedFile).catch(() => null),
+                    readJSON(accountFile).catch(() => null),
+                ]);
+                if (isHostedReadyForUser(hosted, account.userID) && latestAccount?.userID === account.userID) {
+                    isConfirmed = true;
+                    await writeJSON(controlConfirmedFile, { userID: account.userID, confirmedAt: new Date().toISOString() });
+                    await unlinkQuiet(controlProvisionalFile);
+                    clearInterval(provisionalTimer);
+                    return;
+                }
+                if (isHostedImportMismatch(hosted) || (!isHostedReadyForUser(hosted, account.userID) && latestAccount?.userID && latestAccount.userID !== account.userID)) {
+                    await triggerProvisionalReset();
+                }
+            } catch {} finally {
+                checking = false;
+            }
+        };
+        provisionalTimer = setInterval(() => { void checkProvisional(); }, 1000);
+        provisionalTimer.unref();
+    }
+
     try {
         if (!enableWorker) {
-            await writeJSON(controlFile, { status: 'ready', workerMode: 'external-only', ...(publicOrigin ? { publicOrigin } : {}) });
-            await waitForShutdownSignal(stop);
-            return;
+            await writeJSON(controlFile, { status: 'ready', userID: account.userID, workerMode: 'external-only', ...(publicOrigin ? { publicOrigin } : {}) });
+            await waitForShutdownSignal(roundStop);
+            return shouldRewait;
         }
-        while (!stop.signal.aborted) {
+        while (!roundStop.signal.aborted) {
             if (await directoryWorkerReady(account, registration).catch(() => false)) {
-                await writeJSON(controlFile, { status: 'ready', machineID: registration.machineID, ...(publicOrigin ? { publicOrigin } : {}) });
-                await waitForShutdownSignal(stop);
+                if (roundStop.signal.aborted) break;
+                await writeJSON(controlFile, { status: 'ready', userID: account.userID, machineID: registration.machineID, ...(publicOrigin ? { publicOrigin } : {}) });
+                await waitForShutdownSignal(roundStop);
                 break;
             }
-            await delay(3000, undefined, { signal: stop.signal }).catch(error => {
+            await delay(3000, undefined, { signal: roundStop.signal }).catch(error => {
                 if (error.name !== 'AbortError') throw error;
             });
         }
+        return shouldRewait;
     } finally {
-        dispose();
+        clearInterval(provisionalTimer);
+        stop.signal.removeEventListener('abort', onGlobalStop);
+        await unlinkQuiet(controlFile).catch(() => {});
         await host.app.close();
     }
 }
 
 const mode = process.argv[2];
+const { stop: globalStop, dispose: disposeGlobalStop } = createShutdownController();
 try {
     if (!/^https:\/\/127\.0\.0\.1:\d+$/.test(origin || '') || !/^http:\/\/127\.0\.0\.1:\d+$/.test(webOrigin || '')) throw Error('INVALID_SETUP_ORIGIN');
     if (envPublicOrigin) normalizePublicOrigin(envPublicOrigin);
     if (mode !== 'worker' && mode !== 'control') throw Error('RUNTIME_ROLE_REQUIRED');
-    report('WAITING_FOR_SETUP');
-    const account = await waitForJSON(join(setup, 'account.json'));
-    const { projectPath, enableWorker, publicOrigin } = await validateSetupAccount(account);
-    if (mode === 'worker') await startWorker(account, projectPath, enableWorker);
-    else await startControl(account, projectPath, enableWorker, publicOrigin);
+    if (mode === 'worker') await reconcileProvisionalWorkerOnBoot();
+    while (!globalStop.signal.aborted) {
+        report('WAITING_FOR_SETUP');
+        const account = await waitForSetupAccount(globalStop.signal);
+        if (!account || globalStop.signal.aborted) break;
+        const { projectPath, enableWorker, publicOrigin } = await validateSetupAccount(account);
+        if (mode === 'worker') {
+            await startWorker(account, projectPath, enableWorker, globalStop);
+            break;
+        }
+        const shouldRewait = await startControl(account, projectPath, enableWorker, publicOrigin, globalStop);
+        if (!shouldRewait) break;
+    }
 } catch (error) {
     const safe = ['INVALID_SETUP_ORIGIN', 'INVALID_SETUP_ACCOUNT', 'INVALID_SETUP_PROJECT', 'INVALID_MODEL_ENDPOINT', 'UNSAFE_SETUP_FILE', 'WORKER_SETUP_BINDING_CHANGED', 'RUNTIME_ROLE_REQUIRED',
         'CONTROL_STARTUP_REJECTED', 'CONTROL_LISTEN_FAILED', 'AUTOMATION_HAPPY_HOME_MISMATCH', 'AUTOMATION_EXISTING_MACHINE_UNVERIFIED',
         'SINGLE_HOST_WORKER_ACCOUNT_CHANGED', 'SINGLE_HOST_WORKER_MACHINE_CHANGED'];
     report(safe.includes(error?.message) ? error.message : (mode === 'worker' ? 'WORKER_START_FAILED' : 'CONTROL_START_FAILED'));
     process.exitCode = 1;
+} finally {
+    disposeGlobalStop();
 }

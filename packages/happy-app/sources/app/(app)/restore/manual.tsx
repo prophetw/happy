@@ -163,7 +163,7 @@ function RestoreForm({ start }: { start?: StartProps }) {
             await auth.login(token, normalizedKey);
 
             // Skip the QR restore screen underneath so it cannot restart pairing.
-            router.dismissTo(isDotSetupWeb() ? '../dot-setup' : sessionAfterLogin(target));
+            router.dismissTo(isDotSetupWeb() ? '/dot-setup' : sessionAfterLogin(target));
 
         } catch (error) {
             if (!start) console.error('Restore error:', error);
