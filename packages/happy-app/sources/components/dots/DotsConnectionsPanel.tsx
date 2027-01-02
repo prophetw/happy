@@ -27,27 +27,22 @@ export function DotsConnectionsPanel({ sessionId, workspaceId, dotId, onClose }:
     React.useEffect(() => { setRenderScope(scope); }, [scope]);
     const text = { color: theme.colors.text, lineHeight: 22 };
     const button = (label: string, action: () => void) => <Pressable accessibilityRole="button" accessibilityLabel={label}
-        onPress={action} style={{ padding: 12, minHeight: 44, backgroundColor: theme.colors.surfaceHigh, borderRadius: 8 }}><Text style={text}>{label}</Text></Pressable>;
+        onPress={action} style={{ padding: 12, minHeight: 44, backgroundColor: theme.colors.surfaceHigh, borderRadius: 8 }}><Text style={text}>关闭</Text></Pressable>;
     if (renderScope !== scope || !current()) return null;
     return <Modal visible transparent animationType="fade" onRequestClose={onClose}>
         <View style={{ flex: 1, backgroundColor: '#00000066', padding: 12, alignItems: 'center', justifyContent: 'center' }}>
             <View accessibilityViewIsModal style={{ maxHeight: '92%', width: '100%', maxWidth: 800, backgroundColor: theme.colors.surface, borderRadius: 18, overflow: 'hidden' }}>
-                <View style={{ padding: 16, gap: 12, borderBottomWidth: 1, borderColor: theme.colors.divider }}>
-                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', gap: 8 }}>
+                <View style={{ paddingHorizontal: 20, paddingVertical: 10, gap: 12, borderBottomWidth: 1, borderColor: theme.colors.divider }}>
+                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                         <Text accessibilityRole="header" style={{ ...text, fontSize: 19, fontWeight: '600' }}>连接与授权</Text>
                         {button('关闭连接管理', onClose)}
                     </View>
                 </View>
                 <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 20, gap: 16 }}>
-                    {dotId && <View style={{ padding: 12, borderRadius: 10, backgroundColor: theme.colors.surfaceHigh, gap: 4 }}>
-                        <Text style={{ color: theme.colors.text, fontSize: 13, fontWeight: '600' }}>常用设置已移至「本 Dot → 执行机器与权限」</Text>
-                        <Text style={{ color: theme.colors.textSecondary, fontSize: 12, lineHeight: 19 }}>
-                            此处用于高级目录访问范围限制/撤销、只读授权记录与外部 MCP 连接，与「执行机器与权限」共享同一份底层数据。
-                        </Text>
-                    </View>}
-                        <DotDirectoryAccess sessionId={sessionId} dotId={dotId} current={current} />
-                        <DotsHostReadGrantsSection sessionId={sessionId} dotId={dotId} current={current} />
-                        <DotsMcpPanel sessionId={sessionId} dotId={dotId} current={current} />
+                    <DotsMcpPanel sessionId={sessionId} dotId={dotId} current={current} />
+                    <View style={{ height: 1, backgroundColor: theme.colors.divider }} />
+                    <DotDirectoryAccess sessionId={sessionId} dotId={dotId} current={current} />
+                    <DotsHostReadGrantsSection sessionId={sessionId} dotId={dotId} current={current} />
                 </ScrollView>
             </View>
         </View>

@@ -189,11 +189,11 @@ describe('automation consent screen (mock native UI, no browser or actual camera
         expect(button(renderer, 'settings.automation.deleteRecord')).toBeDefined();
         await act(async () => renderer.unmount());
     });
-    it('opens only service credentials in the prefilled reauthorization flow', async () => {
+    it('does not offer the retired project renewal flow', async () => {
         mocks.consent.mockResolvedValue({ ...view, credentialMode: 'service-token-v1' }); let renderer: any;
         await act(async () => { renderer = create(React.createElement(AutomationConnections)); });
-        await act(async () => { button(renderer, 'settings.automation.editReauthorize').props.onPress(); });
-        expect(mocks.push).toHaveBeenCalledWith('/settings/automation-service?from=connection_1');
+        expect(button(renderer, 'settings.automation.editReauthorize')).toBeUndefined();
+        expect(mocks.push).not.toHaveBeenCalled();
         await act(async () => renderer.unmount());
     });
 });

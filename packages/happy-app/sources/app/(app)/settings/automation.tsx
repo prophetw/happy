@@ -268,7 +268,6 @@ export default function AutomationConnections() {
                         <Text style={styles.description}>登录后重新打开助手发来的批准链接。账号密钥不会交给云端助手。</Text>
                         <Action label="前往 Happy 登录" onPress={() => router.push('/')} />
                     </View>}
-                    {signedIn && <Action label="为后端创建服务授权" onPress={() => router.push('/settings/automation-service')} />}
                     {!!error && <Text accessibilityRole="alert" style={styles.error}>{error}</Text>}
                     {busy && <ActivityIndicator accessibilityLabel="正在读取连接" color={theme.colors.textSecondary} />}
                     {consent && <>
@@ -340,7 +339,6 @@ export default function AutomationConnections() {
                             <Action label={bypass ? '关闭 CodeBuddy Yolo 授权' : '授权 CodeBuddy Yolo（bypassPermissions）'} disabled={busy} onPress={() => void changeCodeBuddy('bypassPermissions', !bypass)} />
                         </>}
                         {state === 'approved' && !unknownMutation && !deletionUnknown && consent.credentialMode === 'service-token-v1' && <ServiceTokenDelivery key={consent.id} consent={consent} api={api} disabled={busy} />}
-                        {!deletionUnknown && consent.credentialMode === 'service-token-v1' && <Action label={state === 'approved' ? '续期 / 编辑授权（令牌不变）' : t('settings.automation.editReauthorize')} disabled={busy} onPress={() => router.push(`/settings/automation-service?from=${encodeURIComponent(consent.id)}`)} />}
                         {!deletionUnknown && <Action destructive label={t('settings.automation.deleteRecord')} disabled={busy} onPress={() => void remove()} />}
                     </>}
                 </View>

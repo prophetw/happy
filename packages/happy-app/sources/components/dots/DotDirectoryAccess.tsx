@@ -46,7 +46,7 @@ export function DotDirectoryAccess({ sessionId, dotId, current }: Props) {
             <Pressable accessibilityRole="button" accessibilityLabel="刷新目录范围" disabled={busy} onPress={() => void load(data?.dotId ?? dotId)}
                 style={{ padding: 10 }}><Text style={{ color: c.textLink }}>刷新</Text></Pressable>
         </View>
-        <Text style={muted}>默认使用这台电脑上已有的权限。项目只用于快速定位，添加或移除项目不会改变访问范围。</Text>
+        <Text style={muted}>快捷目录仅用于定位。可在这里限制每个 Dot 能访问的目录。</Text>
         {busy && !data && <ActivityIndicator />}
         {!!data?.dots.length && <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
             {data.dots.filter(d => !dotId || d.id === dotId).map(d =>

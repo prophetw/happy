@@ -86,6 +86,12 @@ export function DotsHostReadGrantsSection({ sessionId, dotId, current }: Props) 
     const body = { color: c.text, fontSize: 13, lineHeight: 20 };
     const muted = { color: c.textSecondary, fontSize: 12, lineHeight: 18 };
 
+    if (!error && !notice && !activeGrants.length && !showHistory) {
+        return inactiveGrants.length ? <Pressable accessibilityRole="button" accessibilityLabel="查看已过期或已撤销记录"
+            onPress={() => setShowHistory(true)} style={{ minHeight: 44, justifyContent: 'center' }}>
+            <Text style={{ color: c.textLink, fontSize: 13 }}>临时只读授权历史（{inactiveGrants.length}）</Text>
+        </Pressable> : null;
+    }
     return (
         <View
             testID="dots-host-read-grants-section"
@@ -101,10 +107,10 @@ export function DotsHostReadGrantsSection({ sessionId, dotId, current }: Props) 
             <View style={{ flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                 <View style={{ flexShrink: 1 }}>
                     <Text accessibilityRole="header" style={{ color: c.text, fontSize: 15, fontWeight: '600' }}>
-                        特殊授权 · 临时只读（{activeGrants.length} 条生效中）
+                        临时只读授权（{activeGrants.length} 条生效中）
                     </Text>
                     <Text style={muted}>
-                        保留旧版临时授权，可随时撤销。授权不会自动开始调查。
+                        撤销后将停止自动读取该目录。
                     </Text>
                 </View>
                 <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
@@ -116,7 +122,7 @@ export function DotsHostReadGrantsSection({ sessionId, dotId, current }: Props) 
                             style={{ minHeight: 36, paddingHorizontal: 10, borderRadius: 8, backgroundColor: c.surface, justifyContent: 'center' }}
                         >
                             <Text style={{ color: c.text, fontSize: 12 }}>
-                                {showHistory ? '仅看生效中' : `查看历史 (${inactiveGrants.length})`}
+                                {showHistory ? '收起历史' : `查看历史 (${inactiveGrants.length})`}
                             </Text>
                         </Pressable>
                     )}
