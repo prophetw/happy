@@ -54,6 +54,12 @@ export function encodeAttentionValue(record: SessionAttentionRecord): string {
     return encodeBase64(encodeUTF8(JSON.stringify(AttentionValueSchema.parse(record))), 'base64');
 }
 
+function isSameAttentionEvent(previous: SessionAttentionRecord, incoming: SessionAttentionRecord): boolean {
+    if (previous.eventId === incoming.eventId) return true;
+    if (previous.kind !== incoming.kind || previous.seq === undefined || incoming.seq !== previous.seq) return false;
+    return incoming.eventId.startsWith(`${previous.eventId}:`) || previous.eventId.startsWith(`${incoming.eventId}:`);
+}
+
 /** A read receipt acknowledges one event; a newer event must remain unread. */
 export function mergeAttentionRecord(previous: SessionAttentionRecord | undefined, incoming: SessionAttentionRecord): SessionAttentionRecord {
     if (!previous) return incoming;
@@ -61,11 +67,15 @@ export function mergeAttentionRecord(previous: SessionAttentionRecord | undefine
     if (previous.seq !== undefined && incoming.seq !== undefined && incoming.seq < previous.seq) {
         return { ...previous, version: incoming.version, pendingEvent: true };
     }
-    if (previous.pendingEvent && incoming.eventId !== previous.eventId
-        && (previous.seq === undefined || incoming.seq === undefined || previous.seq >= incoming.seq)) {
-        return { ...previous, version: incoming.version };
+    if (previous.pendingEvent) {
+        if (isSameAttentionEvent(previous, incoming)) {
+            return previous.read && !incoming.read ? { ...incoming, read: true, pendingRead: true } : incoming;
+        }
+        if (previous.seq === undefined || incoming.seq === undefined || previous.seq >= incoming.seq) {
+            return { ...previous, version: incoming.version };
+        }
     }
-    if (previous.pendingRead && incoming.eventId === previous.eventId && !incoming.read) {
+    if (previous.pendingRead && isSameAttentionEvent(previous, incoming) && !incoming.read) {
         return { ...incoming, read: true, pendingRead: true };
     }
     return incoming;

@@ -1668,9 +1668,12 @@ async function unbindThisWorker() {
       return;
     }
     if (data.status === 'unconfirmed') {
-      setMsg('msg4', '旧站连接部分失联，已标为「未确认解绑」并清理本机配对；请按需轮换外部 API Key / Git 凭据，切勿自动重试未知任务。', true);
+      const cleared = Boolean(data.relayConnection && data.relayConnection.localCredentialsCleared);
+      setMsg('msg4', cleared
+        ? '旧站服务器未能确认撤销，已按强制本地清理移除本机配对；请轮换外部 API Key / Git 凭据，切勿自动重试未知任务。'
+        : '旧站服务器尚未确认撤销，已停止本机 Worker 与自启并保留本机配对以便重试；若旧站确认永久失联，可强制清理本地配对并轮换外部凭据。', true);
     } else {
-      setMsg('msg4', '已完成停用并解绑（已关自启、撤旧授权并清本机配对）。');
+      setMsg('msg4', '已完成停用并解绑（已关自启、经服务端确认撤旧授权并清本机配对）。');
     }
     await refresh(true);
   } catch {
@@ -3213,16 +3216,19 @@ const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req).catch(() => ({}));
       const unbindArgs = ['unbind'];
       if (body?.cancelInFlight === true) unbindArgs.push('--cancel-inflight');
+      if (body?.forceLocal === true || body?.forceLocalClear === true) unbindArgs.push('--force-local');
       if (body?.dryRun === true) unbindArgs.push('--dry-run');
       const { stdout } = await runWorkerBootstrap(cfg, unbindArgs, 45000);
-      let parsed = { ok: true, status: 'unconfirmed' };
+      let parsed = { ok: false, status: 'unconfirmed' };
       try {
         const lastLine = stdout.trim().split(/\r?\n/).filter(Boolean).at(-1);
         if (lastLine) parsed = JSON.parse(lastLine);
       } catch {}
       if (parsed.status !== 'blocked_inflight' && !body?.dryRun) {
         writeLauncherIntent('stopped', 'api-unbind');
-        writeConfig({ setupCompleted: false }, { port: listenPort });
+        if (parsed.relayConnection?.localCredentialsCleared || parsed.controlConnection?.localConfigCleared) {
+          writeConfig({ setupCompleted: false }, { port: listenPort });
+        }
       }
       sendJson(res, parsed.status === 'blocked_inflight' ? 409 : 200, parsed);
     } catch (err) {

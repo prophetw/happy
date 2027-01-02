@@ -2889,7 +2889,7 @@ async function cmdFactoryReset(cfg) {
   process.stdout.write(JSON.stringify({ ok: true, reset: true, cleared }) + '\n');
 }
 
-async function cmdUnbind(cfg, { cancelInFlight = false, dryRun = false } = {}) {
+async function cmdUnbind(cfg, { cancelInFlight = false, forceLocalClear = false, dryRun = false } = {}) {
   const stateDir = ensurePrivateStateDir(cfg);
   const happyHome = join(stateDir, 'happy');
   const access = await readPrivateJson(join(happyHome, 'access.key'));
@@ -2898,7 +2898,8 @@ async function cmdUnbind(cfg, { cancelInFlight = false, dryRun = false } = {}) {
   const endpoint = workerCfg?.endpoint || cfg.controlEndpoint || (cfg.remoteOrigin ? `${cfg.remoteOrigin}${cfg.controlPath || '/happy-control'}/v1` : null);
   const relayURL = access?.serverUrl || cfg.relayURL || (cfg.remoteOrigin ? `${cfg.remoteOrigin}${cfg.relayPath || '/home-relay'}` : null);
   const workerID = workerCfg?.registration?.id || enrollment?.registration?.id || cfg.workerID || null;
-  const staticWorker = Boolean(workerID && !enrollment?.id);
+  const machineID = workerCfg?.registration?.machineID || enrollment?.registration?.machineID || null;
+  let staticWorker = Boolean(workerID && !enrollment?.id);
 
   // 1. Check in-flight tasks & running child processes.
   const inFlight = [];
@@ -2933,6 +2934,10 @@ async function cmdUnbind(cfg, { cancelInFlight = false, dryRun = false } = {}) {
   const remainingPids = [];
   for (const item of inFlight) {
     try { process.kill(item.pid, 'SIGTERM'); } catch {}
+    const deadline = Date.now() + 2500;
+    while (isPidAlive(item.pid) && Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 50));
+    }
     if (isPidAlive(item.pid)) remainingPids.push(item.pid);
   }
 
@@ -2947,72 +2952,274 @@ async function cmdUnbind(cfg, { cancelInFlight = false, dryRun = false } = {}) {
     }
   }
 
-  // 4. Revoke Control registration (dynamic) or delete grants (static).
+  // 4. Confirm server-side Control revocation FIRST (DELETE /workers/registrations/:id + readback).
+  await configureCustomCa(cfg, stateDir).catch(() => {});
+  const revokedRegistrationIDs = [];
   const grantsDeleted = [];
   const grantsFailed = [];
+  const controlErrors = [];
   let enrollmentRevoked = 'skipped';
   let controlStatus = 'skipped';
+  const hasLocalControlFiles = Boolean(enrollment || workerCfg);
+  const extractErrCode = (body) => (typeof body?.error?.code === 'string' ? body.error.code : typeof body?.error === 'string' ? body.error : typeof body?.code === 'string' ? body.code : '');
+
   if (endpoint && access?.token) {
     const base = endpoint.replace(/\/+$/, '');
-    let reachable = true;
-    if (enrollment?.id) {
+    let controlOrigin = null;
+    try {
+      const parsed = new URL(base);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') controlOrigin = parsed.origin;
+    } catch {}
+    if (!controlOrigin) {
+      enrollmentRevoked = 'unconfirmed';
+      controlErrors.push('invalid_control_endpoint');
+      controlStatus = 'unconfirmed';
+    } else {
+      const ownerHeaders = (withJson = false) => ({
+        Authorization: `Bearer ${access.token}`,
+        Origin: controlOrigin,
+        ...(withJson ? { 'Content-Type': 'application/json' } : {}),
+      });
+      const matchesReg = (reg) => Boolean(
+        (enrollment?.id && reg?.id === enrollment.id)
+        || (workerID && reg?.registration?.id === workerID)
+        || (machineID && reg?.registration?.machineID === machineID),
+      );
+      const matchesHostWorker = (w) => Boolean(
+        (workerID && w?.id === workerID)
+        || (machineID && w?.machineID === machineID),
+      );
+      let reachable = true;
+      let listedRegs = null;
       try {
-        const res = await fetch(`${base}/workers/registrations/${encodeURIComponent(enrollment.id)}/revoke`, {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${access.token}`, 'Content-Type': 'application/json' },
-          body: '{}',
+        const listRegRes = await fetch(`${base}/workers/registrations`, {
+          method: 'GET',
+          headers: ownerHeaders(),
           redirect: 'error',
           signal: AbortSignal.timeout(8000),
         });
-        if (res.ok || res.status === 404) enrollmentRevoked = 'revoked';
-        else if (res.status === 409) enrollmentRevoked = 'static_immutable';
-        else enrollmentRevoked = 'unconfirmed';
-      } catch {
-        reachable = false;
-        enrollmentRevoked = 'unconfirmed';
-      }
-    } else if (staticWorker) {
-      enrollmentRevoked = 'static_immutable';
-    }
-    if (reachable) {
-      try {
-        const listRes = await fetch(`${base}/connections`, {
-          headers: { Authorization: `Bearer ${access.token}` },
-          redirect: 'error',
-          signal: AbortSignal.timeout(8000),
-        });
-        if (listRes.ok) {
-          const payload = await listRes.json().catch(() => null);
-          const items = Array.isArray(payload?.data) ? payload.data : (Array.isArray(payload?.connections) ? payload.connections : []);
-          for (const conn of items) {
-            const grantID = conn?.id ?? conn?.grantID;
-            const connWorker = conn?.workerID ?? conn?.workerId ?? conn?.scope?.workerID;
-            if (!grantID || (workerID && connWorker && connWorker !== workerID)) continue;
-            try {
-              const delRes = await fetch(`${base}/connections/${encodeURIComponent(String(grantID))}`, {
-                method: 'DELETE',
-                headers: { Authorization: `Bearer ${access.token}` },
-                redirect: 'error',
-                signal: AbortSignal.timeout(8000),
-              });
-              if (delRes.ok || delRes.status === 404) grantsDeleted.push(String(grantID));
-              else grantsFailed.push(String(grantID));
-            } catch {
-              grantsFailed.push(String(grantID));
-            }
-          }
-        } else if (listRes.status !== 404) {
-          reachable = false;
+        const listRegBody = await listRegRes.json().catch(() => null);
+        if (listRegRes.ok && listRegBody?.ok === true && Array.isArray(listRegBody?.data)) {
+          listedRegs = listRegBody.data;
+        } else {
+          controlErrors.push(`list_registrations_http_${listRegRes.status}`);
+          enrollmentRevoked = 'unconfirmed';
         }
       } catch {
         reachable = false;
+        controlErrors.push('control_unreachable');
+        enrollmentRevoked = 'unconfirmed';
       }
+
+      if (reachable && listedRegs !== null) {
+        const matchedRegs = listedRegs.filter(matchesReg);
+        const activeRegs = matchedRegs.filter(r => r?.state === 'approved' || r?.state === 'pending');
+        if (activeRegs.length > 0) {
+          staticWorker = false;
+          let sawStaticImmutable = false;
+          for (const reg of activeRegs) {
+            const regId = String(reg.id);
+            try {
+              const delRes = await fetch(`${base}/workers/registrations/${encodeURIComponent(regId)}`, {
+                method: 'DELETE',
+                headers: ownerHeaders(),
+                redirect: 'error',
+                signal: AbortSignal.timeout(8000),
+              });
+              const delBody = await delRes.json().catch(() => null);
+              if (delRes.ok && delBody?.ok === true && delBody?.data?.state === 'revoked') {
+                revokedRegistrationIDs.push(regId);
+              } else if (delRes.status === 409 && extractErrCode(delBody) === 'STATIC_WORKER_IMMUTABLE') {
+                staticWorker = true;
+                sawStaticImmutable = true;
+              } else {
+                const code = extractErrCode(delBody);
+                controlErrors.push(`revoke_registration_${regId}_http_${delRes.status}${code ? `_${code}` : ''}`);
+              }
+            } catch {
+              reachable = false;
+              controlErrors.push(`revoke_registration_${regId}_unreachable`);
+              break;
+            }
+          }
+          if (sawStaticImmutable && controlErrors.length === 0) {
+            enrollmentRevoked = 'static_immutable';
+          } else if (reachable && controlErrors.length === 0) {
+            try {
+              const verifyRes = await fetch(`${base}/workers/registrations`, {
+                method: 'GET',
+                headers: ownerHeaders(),
+                redirect: 'error',
+                signal: AbortSignal.timeout(8000),
+              });
+              const verifyBody = await verifyRes.json().catch(() => null);
+              if (!verifyRes.ok || verifyBody?.ok !== true || !Array.isArray(verifyBody?.data)) {
+                controlErrors.push(`readback_registrations_http_${verifyRes.status}`);
+                enrollmentRevoked = 'unconfirmed';
+              } else {
+                const stillActive = verifyBody.data.filter(r => matchesReg(r) && (r?.state === 'approved' || r?.state === 'pending'));
+                const allRevoked = revokedRegistrationIDs.every(id => verifyBody.data.find(r => String(r?.id) === id)?.state === 'revoked');
+                if (stillActive.length > 0 || !allRevoked) {
+                  controlErrors.push('registration_still_active_on_readback');
+                  enrollmentRevoked = 'unconfirmed';
+                } else {
+                  const machRes = await fetch(`${base}/host-read/machines`, {
+                    method: 'GET',
+                    headers: ownerHeaders(),
+                    redirect: 'error',
+                    signal: AbortSignal.timeout(8000),
+                  });
+                  const machBody = await machRes.json().catch(() => null);
+                  if (!machRes.ok || machBody?.ok !== true || !Array.isArray(machBody?.data?.workers)) {
+                    controlErrors.push(`readback_machines_http_${machRes.status}`);
+                    enrollmentRevoked = 'unconfirmed';
+                  } else if (machBody.data.workers.some(matchesHostWorker)) {
+                    controlErrors.push('worker_still_active_on_readback');
+                    enrollmentRevoked = 'unconfirmed';
+                  } else {
+                    enrollmentRevoked = 'revoked';
+                  }
+                }
+              }
+            } catch {
+              reachable = false;
+              controlErrors.push('readback_unreachable');
+              enrollmentRevoked = 'unconfirmed';
+            }
+          } else {
+            enrollmentRevoked = 'unconfirmed';
+          }
+        } else {
+          try {
+            const machRes = await fetch(`${base}/host-read/machines`, {
+              method: 'GET',
+              headers: ownerHeaders(),
+              redirect: 'error',
+              signal: AbortSignal.timeout(8000),
+            });
+            const machBody = await machRes.json().catch(() => null);
+            if (!machRes.ok || machBody?.ok !== true || !Array.isArray(machBody?.data?.workers)) {
+              controlErrors.push(`list_machines_http_${machRes.status}`);
+              enrollmentRevoked = 'unconfirmed';
+            } else if (machBody.data.workers.some(matchesHostWorker)) {
+              staticWorker = true;
+              enrollmentRevoked = 'static_immutable';
+            } else if (matchedRegs.length > 0) {
+              staticWorker = false;
+              enrollmentRevoked = 'revoked';
+            } else {
+              staticWorker = false;
+              enrollmentRevoked = 'not_found';
+            }
+          } catch {
+            reachable = false;
+            controlErrors.push('list_machines_unreachable');
+            enrollmentRevoked = 'unconfirmed';
+          }
+        }
+      }
+
+      if (reachable) {
+        try {
+          const listRes = await fetch(`${base}/connections`, {
+            method: 'GET',
+            headers: ownerHeaders(),
+            redirect: 'error',
+            signal: AbortSignal.timeout(8000),
+          });
+          const payload = await listRes.json().catch(() => null);
+          if (listRes.ok && payload?.ok === true && Array.isArray(payload?.data)) {
+            for (const conn of payload.data) {
+              if (conn?.state === 'revoked' || conn?.state === 'expired') continue;
+              const grantID = conn?.id ?? conn?.grantID;
+              const connWorker = conn?.workerID ?? conn?.workerId ?? conn?.scope?.workerID;
+              const connMachine = conn?.machineID ?? conn?.machineId;
+              if (!grantID) continue;
+              if (workerID && connWorker && connWorker !== workerID) continue;
+              if (!connWorker && machineID && connMachine && connMachine !== machineID) continue;
+              if (!workerID && !machineID) continue;
+              try {
+                const delRes = await fetch(`${base}/connections/${encodeURIComponent(String(grantID))}`, {
+                  method: 'DELETE',
+                  headers: ownerHeaders(),
+                  redirect: 'error',
+                  signal: AbortSignal.timeout(8000),
+                });
+                const delBody = await delRes.json().catch(() => null);
+                if (delRes.ok && delBody?.ok === true && (!delBody?.data?.state || delBody.data.state === 'revoked')) {
+                  grantsDeleted.push(String(grantID));
+                } else {
+                  grantsFailed.push(String(grantID));
+                }
+              } catch {
+                grantsFailed.push(String(grantID));
+              }
+            }
+          } else {
+            controlErrors.push(`list_connections_http_${listRes.status}`);
+          }
+        } catch {
+          reachable = false;
+          controlErrors.push('list_connections_unreachable');
+        }
+      }
+
+      if (reachable) {
+        try {
+          const hrQuery = machineID ? `?machineID=${encodeURIComponent(machineID)}` : '';
+          const hrRes = await fetch(`${base}/host-read/grants${hrQuery}`, {
+            method: 'GET',
+            headers: ownerHeaders(),
+            redirect: 'error',
+            signal: AbortSignal.timeout(8000),
+          });
+          const hrPayload = await hrRes.json().catch(() => null);
+          if (hrRes.ok && hrPayload?.ok === true && Array.isArray(hrPayload?.data?.grants)) {
+            for (const grant of hrPayload.data.grants) {
+              if (grant?.state !== 'active') continue;
+              if (workerID && grant?.workerID && grant.workerID !== workerID) continue;
+              if (machineID && grant?.machineID && grant.machineID !== machineID) continue;
+              const gid = String(grant.id);
+              try {
+                const revRes = await fetch(`${base}/host-read/grants/${encodeURIComponent(gid)}/revoke`, {
+                  method: 'POST',
+                  headers: ownerHeaders(true),
+                  body: '{}',
+                  redirect: 'error',
+                  signal: AbortSignal.timeout(8000),
+                });
+                const revBody = await revRes.json().catch(() => null);
+                if (revRes.ok && revBody?.ok === true && revBody?.data?.state === 'revoked') {
+                  grantsDeleted.push(`host-read:${gid}`);
+                } else {
+                  grantsFailed.push(`host-read:${gid}`);
+                }
+              } catch {
+                grantsFailed.push(`host-read:${gid}`);
+              }
+            }
+          } else {
+            controlErrors.push(`list_host_read_grants_http_${hrRes.status}`);
+          }
+        } catch {
+          reachable = false;
+          controlErrors.push('list_host_read_grants_unreachable');
+        }
+      }
+
+      controlStatus = reachable && controlErrors.length === 0 && grantsFailed.length === 0 && enrollmentRevoked !== 'unconfirmed'
+        ? 'confirmed'
+        : 'unconfirmed';
     }
-    controlStatus = reachable && grantsFailed.length === 0 && enrollmentRevoked !== 'unconfirmed' ? 'confirmed' : 'unconfirmed';
+  } else if (hasLocalControlFiles) {
+    enrollmentRevoked = 'unconfirmed';
+    controlErrors.push(!endpoint ? 'missing_control_endpoint' : 'missing_access_token');
+    controlStatus = 'unconfirmed';
   }
 
-  // 5. Check Relay reachability & clear local old-site pairing credentials (preserving projects/code!).
+  // 5. Check Relay reachability BEFORE clearing local old-site pairing credentials.
   let relayStatus = 'skipped';
+  let relayDetail;
   if (relayURL && access?.token) {
     try {
       const r = await fetch(`${relayURL.replace(/\/+$/, '')}/v1/account/profile`, {
@@ -3020,27 +3227,72 @@ async function cmdUnbind(cfg, { cancelInFlight = false, dryRun = false } = {}) {
         redirect: 'error',
         signal: AbortSignal.timeout(8000),
       });
-      relayStatus = r.ok ? 'confirmed' : 'unconfirmed';
+      if (r.ok) {
+        relayStatus = 'confirmed';
+      } else {
+        relayStatus = 'unconfirmed';
+        relayDetail = `relay_profile_http_${r.status}`;
+      }
     } catch {
       relayStatus = 'unconfirmed';
+      relayDetail = 'relay_unreachable';
+    }
+  } else if (relayURL && !access?.token) {
+    relayStatus = 'unconfirmed';
+    relayDetail = 'missing_access_token';
+  }
+
+  const serverConfirmed = controlStatus !== 'unconfirmed' && relayStatus !== 'unconfirmed';
+  const shouldClearLocal = serverConfirmed || forceLocalClear === true;
+  let localCredentialsCleared = false;
+  let localConfigCleared = false;
+  if (shouldClearLocal) {
+    for (const rel of ['enrollment.json', 'registration.json', 'worker.json', 'owner.json', 'dot-enabled.json', 'dot-status.json']) {
+      const target = join(stateDir, rel);
+      if (existsSync(target)) {
+        rmSync(target, { force: true });
+        localConfigCleared = true;
+      }
+    }
+    const keyPath = join(happyHome, 'access.key');
+    if (existsSync(keyPath)) {
+      rmSync(keyPath, { force: true });
+      localCredentialsCleared = true;
     }
   }
-  for (const rel of ['enrollment.json', 'registration.json', 'worker.json', 'owner.json', 'dot-enabled.json', 'dot-status.json']) {
-    rmSync(join(stateDir, rel), { force: true });
-  }
-  rmSync(join(happyHome, 'access.key'), { force: true });
 
   const status = remainingPids.length === 0 && controlStatus !== 'unconfirmed' && relayStatus !== 'unconfirmed'
     ? 'confirmed'
     : 'unconfirmed';
+  const controlDetail = controlErrors.length
+    ? controlErrors.join('; ')
+    : enrollmentRevoked === 'static_immutable'
+      ? 'static_worker_grants_revoked_host_config_immutable'
+      : undefined;
   const result = {
-    ok: true,
+    ok: status === 'confirmed',
     status,
     checkedAt: new Date().toISOString(),
     autostartDisabled,
     remainingChildPids: remainingPids,
-    controlConnection: { endpoint, workerID, staticWorker, enrollmentRevoked, grantsDeleted, grantsFailed, status: controlStatus },
-    relayConnection: { relayURL, status: relayStatus, localCredentialsCleared: true },
+    controlConnection: {
+      endpoint,
+      workerID,
+      staticWorker,
+      enrollmentRevoked,
+      revokedRegistrationIDs,
+      grantsDeleted,
+      grantsFailed,
+      localConfigCleared,
+      ...(controlDetail ? { detail: controlDetail } : {}),
+      status: controlStatus,
+    },
+    relayConnection: {
+      relayURL,
+      status: relayStatus,
+      localCredentialsCleared,
+      ...(relayDetail ? { detail: relayDetail } : {}),
+    },
     unknownTasksPendingManualReconcile: inFlight,
     credentialsToRotateIfOldHostUnreachable: [
       '模型 API Key（OPENAI_API_KEY / 供应商密钥）',
@@ -3078,7 +3330,7 @@ try {
   else if (cmd === 'worker-status') await cmdWorkerStatus(cfg);
   else if (cmd === 'stop-dots' && IS_WIN) await stopOwnedHostedDotsSafely(ensurePrivateStateDir(cfg));
   else if (cmd === 'stop-worker') await cmdStopWorker(cfg);
-  else if (cmd === 'unbind') await cmdUnbind(cfg, { cancelInFlight: Boolean(flags['cancel-inflight']), dryRun: Boolean(flags['dry-run']) });
+  else if (cmd === 'unbind') await cmdUnbind(cfg, { cancelInFlight: Boolean(flags['cancel-inflight']), forceLocalClear: Boolean(flags['force-local']), dryRun: Boolean(flags['dry-run']) });
   else if (cmd === 'factory-reset') await cmdFactoryReset(cfg);
   else throw new Error('Usage: worker-bootstrap.mjs <init|probe|repair-acl|web-pair|activate-dot|enroll|set-model-key|list-providers|save-provider|bind-provider|delete-provider|test-provider|pair|run|worker-status|stop-worker|unbind|factory-reset> --config <path>');
 } catch (err) {

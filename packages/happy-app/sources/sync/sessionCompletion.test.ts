@@ -251,4 +251,126 @@ describe('completion state through the real session store', () => {
         expect(selectMobileSessionAttention({ ...state, sessionAttention: {}, appIsActive: false }))
             .toEqual([expect.objectContaining({ id: 'a', status: 'input_required' })]);
     });
+
+    it('hydrates server attention versions before kvMutate and avoids 409 version-mismatch on fresh load and turn completion', async () => {
+        const { SESSION_ATTENTION_PREFIX, decodeAttentionItem, encodeAttentionValue } = await import('./sessionAttention');
+        const parsed = ts.createSourceFile('sync.ts', readFileSync(new URL('./sync.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true);
+        const klass = parsed.statements.find((node): node is ts.ClassDeclaration => ts.isClassDeclaration(node) && node.name?.text === 'Sync')!;
+        const methods = klass.members
+            .filter(member => member.name && ['fetchSessionAttention', 'flushAttentionReads', 'publishSessionResult', 'handleUpdate'].includes(member.name.getText(parsed)))
+            .map(member => member.getText(parsed)).join('\n');
+
+        // Simulated server KV store with strict optimistic concurrency (returns 409-style error on mismatch).
+        const serverKv = new Map<string, { value: string; version: number }>();
+        serverKv.set(`${SESSION_ATTENTION_PREFIX}a`, {
+            version: 2,
+            value: encodeAttentionValue({
+                kind: 'permission',
+                eventId: 'action:3',
+                at: 50,
+                read: true,
+                version: 2,
+                visibility: 'normal',
+                action: { kind: 'permission', version: 3, at: 50 },
+            }),
+        });
+        let conflicts = 0;
+        let mutateCalls = 0;
+        const kvBulkGet = async (_creds: unknown, keys: string[]) => ({
+            values: keys.flatMap(key => {
+                const row = serverKv.get(key);
+                return row ? [{ key, value: row.value, version: row.version }] : [];
+            }),
+        });
+        const kvMutate = async (_creds: unknown, mutations: Array<{ key: string; value: string | null; version: number }>) => {
+            mutateCalls++;
+            const errors: Array<{ key: string; error: 'version-mismatch'; version: number; value: string | null }> = [];
+            for (const m of mutations) {
+                const existing = serverKv.get(m.key);
+                const cur = existing?.version ?? -1;
+                if (cur !== m.version) {
+                    errors.push({ key: m.key, error: 'version-mismatch', version: cur, value: existing?.value ?? null });
+                }
+            }
+            if (errors.length) {
+                conflicts++;
+                return { success: false as const, errors };
+            }
+            const results = mutations.map(m => {
+                const next = m.version + 1;
+                serverKv.set(m.key, { value: m.value ?? '', version: next });
+                return { key: m.key, version: next };
+            });
+            return { success: true as const, results };
+        };
+
+        const Harness = new Function(
+            'ApiUpdateContainerSchema', 'normalizeRawMessage', 'storage', 'isMeaningfulSessionMessage', 'normalizeActivityTimestamp',
+            'SESSION_ATTENTION_PREFIX', 'decodeAttentionItem', 'encodeAttentionValue', 'kvBulkGet', 'kvMutate', 'dotDrafts',
+            ts.transpile(`class Sync { ${methods} }; return Sync;`, { target: ts.ScriptTarget.ES2022 }),
+        )(
+            ApiUpdateContainerSchema, normalizeRawMessage, storage, isMeaningfulSessionMessage, normalizeActivityTimestamp,
+            SESSION_ATTENTION_PREFIX, decodeAttentionItem, encodeAttentionValue, kvBulkGet, kvMutate, { changed() {} },
+        );
+        const sync = new Harness();
+        Object.assign(sync, {
+            credentials: { token: 'tok', secret: 'sec' },
+            attentionScope: 'https://dot.test|u1',
+            attentionHydratedIds: new Set<string>(),
+            refreshMobileSessionAttention() {},
+        });
+
+        // 1. Fresh load: applySessions runs reconcileSessionAttention BEFORE fetchSessionAttention completes,
+        //    leaving a version=-1 pendingProjection record while server is already at version=2!
+        storage.getState().applySessions([session('a', {
+            metadata: {} as Session['metadata'],
+            metadataVersion: 1,
+            agentStateVersion: 3,
+            agentState: permission,
+            updatedAt: 50,
+        })]);
+        expect(storage.getState().sessionAttention.a).toMatchObject({ version: -1, pendingProjection: true });
+
+        // flushAttentionReads MUST hydrate from server first -> discovers server already has action v3 -> 0 mutates, 0 conflicts!
+        await sync.flushAttentionReads();
+        expect(conflicts).toBe(0);
+        expect(mutateCalls).toBe(0);
+        expect(storage.getState().sessionAttention.a).toMatchObject({ version: 2 });
+
+        // 2. Turn completion race: client publishSessionResult sets done:5 (pendingEvent), while server
+        //    writes done:5:3 at version=3 and delivers kv-batch-update before flush runs.
+        const serverDoneVal = encodeAttentionValue({
+            kind: 'done',
+            eventId: 'done:5:3',
+            seq: 5,
+            at: 100,
+            read: false,
+            version: 3,
+            visibility: 'normal',
+            action: { kind: null, version: 3, at: 100 },
+        });
+        serverKv.set(`${SESSION_ATTENTION_PREFIX}a`, { value: serverDoneVal, version: 3 });
+
+        await sync.publishSessionResult('a', 'done', 5, 100);
+        await sync.handleUpdate({
+            id: 'upd-kv-1',
+            seq: 10,
+            createdAt: 101,
+            body: {
+                t: 'kv-batch-update',
+                changes: [{ key: `${SESSION_ATTENTION_PREFIX}a`, value: serverDoneVal, version: 3 }],
+            },
+        });
+        await sync.flushAttentionReads();
+        expect(conflicts).toBe(0);
+        expect(mutateCalls).toBe(0);
+        expect(storage.getState().sessionAttention.a).toMatchObject({ eventId: 'done:5:3', version: 3, read: false });
+
+        // 3. Explicit user read receipt now writes cleanly at exact server version 3 -> 200 OK, 0 conflicts!
+        storage.getState().markSessionRead('a');
+        await sync.flushAttentionReads();
+        expect(conflicts).toBe(0);
+        expect(mutateCalls).toBe(1);
+        expect(storage.getState().sessionAttention.a).toMatchObject({ eventId: 'done:5:3', version: 4, read: true });
+    });
 });

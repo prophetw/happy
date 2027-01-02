@@ -386,9 +386,16 @@ export async function runPersonalDataExport(deps: PersonalExportDeps): Promise<P
                             decrypted = dec ?? null;
                         }
                     } catch {}
-                    const text = typeof decrypted?.content?.text === 'string'
+                    const ev = decrypted?.content?.data?.ev ?? decrypted?.data?.ev ?? decrypted?.ev;
+                    const text = typeof decrypted?.content?.text === 'string' && decrypted.content.text
                         ? decrypted.content.text
-                        : (typeof decrypted?.content?.data?.message === 'string' ? decrypted.content.data.message : '');
+                        : typeof decrypted?.content?.data?.message === 'string' && decrypted.content.data.message
+                            ? decrypted.content.data.message
+                            : ev && typeof ev === 'object' && (ev.t === 'text' || ev.t === 'service') && typeof ev.text === 'string' && ev.text
+                                ? ev.text
+                                : typeof decrypted?.content?.data?.text === 'string' && decrypted.content.data.text
+                                    ? decrypted.content.data.text
+                                    : '';
                     const row = {
                         id: m.id,
                         seq: m.seq,

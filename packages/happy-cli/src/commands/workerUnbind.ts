@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync, type Dirent } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 
 export interface InFlightTaskSummary {
     id: string;
@@ -16,6 +16,11 @@ export interface WorkerUnbindOptions {
     enrollmentPath?: string;
     /** Force unbind even when in-flight tasks/child processes are still running (cancels/stops them). */
     cancelInFlight?: boolean;
+    /**
+     * Explicitly clear local old-site credentials/config even when Control or Relay cannot confirm revocation
+     * (e.g. old host permanently lost/unreachable). Result status still remains 'unconfirmed'.
+     */
+    forceLocalClear?: boolean;
     /** Optional dry-run inspection without mutating state. */
     dryRun?: boolean;
     /** Disable systemd/Windows autostart entries (default true). */
@@ -28,6 +33,8 @@ export interface WorkerUnbindOptions {
     stopDaemonFn?: () => Promise<{ attempted: boolean; stopped: boolean; detail: string }>;
     /** Injectable process liveness probe. */
     isPidAliveFn?: (pid: number) => boolean;
+    /** Injectable sleep for deterministic tests. */
+    sleepFn?: (ms: number) => Promise<void>;
 }
 
 export interface WorkerUnbindResult {
@@ -42,9 +49,12 @@ export interface WorkerUnbindResult {
         endpoint: string | null;
         workerID: string | null;
         staticWorker: boolean;
-        enrollmentRevoked: 'revoked' | 'static_immutable' | 'skipped' | 'unconfirmed';
+        enrollmentRevoked: 'revoked' | 'static_immutable' | 'not_found' | 'skipped' | 'unconfirmed';
+        revokedRegistrationIDs: string[];
         grantsDeleted: string[];
         grantsFailed: string[];
+        localConfigCleared: boolean;
+        detail?: string;
         status: 'confirmed' | 'unconfirmed' | 'skipped';
     };
     relayConnection: {
@@ -52,6 +62,7 @@ export interface WorkerUnbindResult {
         machineId: string | null;
         reachable: boolean | null;
         localCredentialsCleared: boolean;
+        detail?: string;
         status: 'confirmed' | 'unconfirmed' | 'skipped';
     };
     unknownTasksPendingManualReconcile: InFlightTaskSummary[];
@@ -65,6 +76,10 @@ const DEFAULT_ROTATE_CHECKLIST = [
     '旧站可能留存的外部 REST / MCP 服务令牌',
 ];
 
+function defaultSleep(ms: number): Promise<void> {
+    return new Promise(resolveTimer => setTimeout(resolveTimer, ms));
+}
+
 function defaultIsPidAlive(pid: number): boolean {
     if (!Number.isInteger(pid) || pid <= 0) return false;
     try {
@@ -75,10 +90,42 @@ function defaultIsPidAlive(pid: number): boolean {
     }
 }
 
+async function waitForPidExit(
+    pid: number,
+    timeoutMs: number,
+    isPidAlive: (pid: number) => boolean,
+    sleepFn: (ms: number) => Promise<void>,
+): Promise<boolean> {
+    if (!isPidAlive(pid)) return true;
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+        await sleepFn(50);
+        if (!isPidAlive(pid)) return true;
+    }
+    return !isPidAlive(pid);
+}
+
 function readJsonSafe(filePath: string): any {
     try {
         if (!existsSync(filePath)) return null;
         return JSON.parse(readFileSync(filePath, 'utf8'));
+    } catch {
+        return null;
+    }
+}
+
+function extractApiErrorCode(body: any): string {
+    if (typeof body?.error?.code === 'string') return body.error.code;
+    if (typeof body?.error === 'string') return body.error;
+    if (typeof body?.code === 'string') return body.code;
+    return '';
+}
+
+function resolveControlOrigin(controlBase: string): string | null {
+    try {
+        const parsed = new URL(controlBase);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+        return parsed.origin;
     } catch {
         return null;
     }
@@ -176,7 +223,11 @@ async function defaultDisableAutostart(): Promise<{ attempted: boolean; disabled
     return { attempted: false, disabled: false, detail: `platform ${process.platform} autostart handled by launcher` };
 }
 
-async function defaultStopDaemon(happyHomeDir: string): Promise<{ attempted: boolean; stopped: boolean; detail: string }> {
+async function defaultStopDaemon(
+    happyHomeDir: string,
+    isPidAlive: (pid: number) => boolean = defaultIsPidAlive,
+    sleepFn: (ms: number) => Promise<void> = defaultSleep,
+): Promise<{ attempted: boolean; stopped: boolean; detail: string }> {
     const stateFile = join(happyHomeDir, 'daemon.state.json');
     const state = readJsonSafe(stateFile);
     if (!state) return { attempted: false, stopped: true, detail: 'no daemon.state.json' };
@@ -186,47 +237,56 @@ async function defaultStopDaemon(happyHomeDir: string): Promise<{ attempted: boo
         try {
             await fetch(`http://127.0.0.1:${port}/stop`, { method: 'POST', signal: AbortSignal.timeout(3000) });
         } catch {}
+        if (Number.isInteger(pid) && pid > 0) {
+            await waitForPidExit(pid, 2500, isPidAlive, sleepFn);
+        }
     }
-    if (Number.isInteger(pid) && pid > 0 && defaultIsPidAlive(pid)) {
+    if (Number.isInteger(pid) && pid > 0 && isPidAlive(pid)) {
         try { process.kill(pid, 'SIGTERM'); } catch {}
+        await waitForPidExit(pid, 2500, isPidAlive, sleepFn);
     }
-    const stillAlive = Number.isInteger(pid) && pid > 0 && defaultIsPidAlive(pid);
+    const stillAlive = Number.isInteger(pid) && pid > 0 && isPidAlive(pid);
     return { attempted: true, stopped: !stillAlive, detail: stillAlive ? `pid ${pid} still alive` : 'daemon stopped' };
 }
 
 /**
  * Standard five-layer deactivate & unbind for a Happy Worker:
  * 1. Check in-flight tasks & child processes (block unless cancelInFlight is explicitly approved).
- * 2. Stop daemon & disable autostart.
- * 3. Revoke Control registration (dynamic revoke OR static-worker grant deletion + disable static config).
- * 4. Disconnect Relay Machine RPC & clear local old-site pairing credentials.
- * 5. If old site/Control/Relay is unreachable or static config cannot be confirmed stopped,
- *    explicitly report status='unconfirmed' with external credential rotation guidance and NEVER auto-retry unknown tasks.
+ * 2. Stop daemon (awaiting exit) & disable autostart.
+ * 3. Confirm server-side Control revocation FIRST (DELETE /workers/registrations/:id + readback
+ *    verification for dynamic workers; grant deletion + host-read revocation for static workers).
+ * 4. Verify Relay reachability and ONLY clear local old-site pairing credentials/configs after
+ *    server revocation is confirmed (unless forceLocalClear is explicitly requested for a permanently
+ *    lost old host, in which case status still remains 'unconfirmed').
+ * 5. Never accept 404/error as revoked and never misreport confirmed when the server did not confirm.
  */
 export async function executeWorkerUnbind(options: WorkerUnbindOptions): Promise<WorkerUnbindResult> {
     const home = resolve(options.happyHomeDir);
     const fetchFn = options.fetchFn ?? fetch;
     const isPidAlive = options.isPidAliveFn ?? defaultIsPidAlive;
+    const sleepFn = options.sleepFn ?? defaultSleep;
     const dryRun = options.dryRun === true;
     const checkedAt = new Date().toISOString();
 
     const accessKeyPath = join(home, 'access.key');
     const settingsPath = join(home, 'settings.json');
-    const workerConfigPath = options.workerConfigPath ?? join(home, 'worker.json');
-    const enrollmentPath = options.enrollmentPath ?? join(home, 'enrollment.json');
+    const workerConfigPath = options.workerConfigPath ? resolve(options.workerConfigPath) : join(home, 'worker.json');
+    const enrollmentPath = options.enrollmentPath
+        ? resolve(options.enrollmentPath)
+        : (existsSync(join(home, 'enrollment.json')) ? join(home, 'enrollment.json') : join(dirname(workerConfigPath), 'enrollment.json'));
 
     const access = readJsonSafe(accessKeyPath);
     const settings = readJsonSafe(settingsPath);
     const workerConfig = readJsonSafe(workerConfigPath);
     const enrollment = readJsonSafe(enrollmentPath);
 
-    const token = typeof access?.token === 'string' ? access.token : null;
+    const token = typeof access?.token === 'string' && access.token.trim() ? access.token.trim() : null;
     const relayURL: string | null = workerConfig?.relayURL ?? access?.serverUrl ?? settings?.serverUrl ?? null;
-    const machineId: string | null = workerConfig?.registration?.machineID ?? settings?.machineId ?? null;
+    const machineId: string | null = workerConfig?.registration?.machineID ?? enrollment?.registration?.machineID ?? settings?.machineId ?? null;
     const endpoint: string | null = workerConfig?.endpoint ?? null;
     const workerID: string | null = workerConfig?.registration?.id ?? enrollment?.registration?.id ?? null;
-    const enrollmentID: string | null = enrollment?.id ?? null;
-    const staticWorker = Boolean(workerConfig?.registration?.id && !enrollmentID);
+    const enrollmentID: string | null = typeof enrollment?.id === 'string' && enrollment.id.trim() ? enrollment.id.trim() : null;
+    let staticWorker = Boolean(workerID && !enrollmentID);
 
     // 1. Inspect in-flight tasks & child processes.
     const { inFlightTasks, aliveChildPids } = inspectWorkerInFlightState(home, isPidAlive);
@@ -244,8 +304,10 @@ export async function executeWorkerUnbind(options: WorkerUnbindOptions): Promise
                 workerID,
                 staticWorker,
                 enrollmentRevoked: 'skipped',
+                revokedRegistrationIDs: [],
                 grantsDeleted: [],
                 grantsFailed: [],
+                localConfigCleared: false,
                 status: 'skipped',
             },
             relayConnection: {
@@ -275,8 +337,10 @@ export async function executeWorkerUnbind(options: WorkerUnbindOptions): Promise
                 workerID,
                 staticWorker,
                 enrollmentRevoked: 'skipped',
+                revokedRegistrationIDs: [],
                 grantsDeleted: [],
                 grantsFailed: [],
+                localConfigCleared: false,
                 status: 'skipped',
             },
             relayConnection: {
@@ -292,116 +356,302 @@ export async function executeWorkerUnbind(options: WorkerUnbindOptions): Promise
         };
     }
 
-    // 2. Stop daemon and any remaining child processes when explicitly cancelled, then disable autostart.
+    // 2. Stop daemon (waiting for graceful exit) and any remaining child processes, then disable autostart.
     const daemonStop = options.stopDaemonFn
         ? await options.stopDaemonFn()
-        : await defaultStopDaemon(home);
+        : await defaultStopDaemon(home, isPidAlive, sleepFn);
 
     const remainingAlive: number[] = [];
     for (const pid of aliveChildPids) {
         try { process.kill(pid, 'SIGTERM'); } catch {}
-        if (isPidAlive(pid)) remainingAlive.push(pid);
+        const exited = await waitForPidExit(pid, 2500, isPidAlive, sleepFn);
+        if (!exited) remainingAlive.push(pid);
     }
 
     const autostart = options.disableAutostart === false
         ? { attempted: false, disabled: false, detail: 'skipped by option' }
         : (options.disableAutostartFn ? await options.disableAutostartFn() : await defaultDisableAutostart());
 
-    // 3. Control connection & static/dynamic Worker revocation.
+    // 3. Server-side Control revocation & readback verification (BEFORE clearing any local credentials).
     let enrollmentRevoked: WorkerUnbindResult['controlConnection']['enrollmentRevoked'] = 'skipped';
+    const revokedRegistrationIDs: string[] = [];
     const grantsDeleted: string[] = [];
     const grantsFailed: string[] = [];
+    const controlErrors: string[] = [];
     let controlStatus: WorkerUnbindResult['controlConnection']['status'] = 'skipped';
 
+    const hasLocalControlFiles = existsSync(workerConfigPath) || existsSync(enrollmentPath);
     if (endpoint && token) {
         const controlBase = endpoint.replace(/\/+$/, '');
-        const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
-        let controlReachable = true;
+        const controlOrigin = resolveControlOrigin(controlBase);
+        if (!controlOrigin) {
+            enrollmentRevoked = 'unconfirmed';
+            controlErrors.push('invalid_control_endpoint');
+            controlStatus = 'unconfirmed';
+        } else {
+            const ownerHeaders = (withJson = false): Record<string, string> => ({
+                Authorization: `Bearer ${token}`,
+                Origin: controlOrigin,
+                ...(withJson ? { 'Content-Type': 'application/json' } : {}),
+            });
+            const matchesThisWorker = (reg: any): boolean => Boolean(
+                (enrollmentID && reg?.id === enrollmentID)
+                || (workerID && reg?.registration?.id === workerID)
+                || (machineId && reg?.registration?.machineID === machineId),
+            );
+            const matchesHostWorker = (w: any): boolean => Boolean(
+                (workerID && w?.id === workerID)
+                || (machineId && w?.machineID === machineId),
+            );
 
-        // 3a. Dynamic registration revoke if an enrollment ID exists.
-        if (enrollmentID) {
+            let controlReachable = true;
+
+            // 3a. List owner registrations, DELETE active dynamic registrations, and verify via readback.
+            let listedRegs: any[] | null = null;
             try {
-                const res = await fetchFn(`${controlBase}/workers/registrations/${encodeURIComponent(enrollmentID)}/revoke`, {
-                    method: 'POST',
-                    headers,
-                    body: '{}',
+                const listRegRes = await fetchFn(`${controlBase}/workers/registrations`, {
+                    method: 'GET',
+                    headers: ownerHeaders(),
                     redirect: 'error',
                     signal: AbortSignal.timeout(8000),
                 });
-                if (res.ok || res.status === 404) {
-                    enrollmentRevoked = 'revoked';
-                } else if (res.status === 409) {
-                    const body = await res.json().catch(() => null) as any;
-                    if (body?.error === 'STATIC_WORKER_IMMUTABLE' || body?.code === 'STATIC_WORKER_IMMUTABLE') {
-                        enrollmentRevoked = 'static_immutable';
-                    } else {
-                        enrollmentRevoked = 'unconfirmed';
-                    }
+                const listRegBody = await listRegRes.json().catch(() => null) as any;
+                if (listRegRes.ok && listRegBody?.ok === true && Array.isArray(listRegBody?.data)) {
+                    listedRegs = listRegBody.data;
                 } else {
+                    controlErrors.push(`list_registrations_http_${listRegRes.status}`);
                     enrollmentRevoked = 'unconfirmed';
                 }
             } catch {
                 controlReachable = false;
+                controlErrors.push('control_unreachable');
                 enrollmentRevoked = 'unconfirmed';
             }
-        } else if (staticWorker) {
-            enrollmentRevoked = 'static_immutable';
-        }
 
-        // 3b. Enumerate & delete all Control connection grants targeting this worker (essential for static workers!).
-        if (controlReachable) {
-            try {
-                const listRes = await fetchFn(`${controlBase}/connections`, {
-                    method: 'GET',
-                    headers: { Authorization: `Bearer ${token}` },
-                    redirect: 'error',
-                    signal: AbortSignal.timeout(8000),
-                });
-                if (listRes.ok) {
-                    const payload = await listRes.json().catch(() => null) as any;
-                    const items = Array.isArray(payload?.data) ? payload.data : (Array.isArray(payload?.connections) ? payload.connections : []);
-                    for (const conn of items) {
-                        const connWorker = conn?.workerID ?? conn?.workerId ?? conn?.scope?.workerID;
-                        const grantID = conn?.id ?? conn?.grantID;
-                        if (!grantID) continue;
-                        if (workerID && connWorker && connWorker !== workerID) continue;
+            if (controlReachable && listedRegs !== null) {
+                const matchedRegs = listedRegs.filter(matchesThisWorker);
+                const activeRegs = matchedRegs.filter(r => r?.state === 'approved' || r?.state === 'pending');
+
+                if (activeRegs.length > 0) {
+                    staticWorker = false;
+                    let sawStaticImmutable = false;
+                    for (const reg of activeRegs) {
+                        const regId = String(reg.id);
                         try {
-                            const delRes = await fetchFn(`${controlBase}/connections/${encodeURIComponent(String(grantID))}`, {
+                            const delRes = await fetchFn(`${controlBase}/workers/registrations/${encodeURIComponent(regId)}`, {
                                 method: 'DELETE',
-                                headers: { Authorization: `Bearer ${token}` },
+                                headers: ownerHeaders(),
                                 redirect: 'error',
                                 signal: AbortSignal.timeout(8000),
                             });
-                            if (delRes.ok || delRes.status === 404) grantsDeleted.push(String(grantID));
-                            else grantsFailed.push(String(grantID));
+                            const delBody = await delRes.json().catch(() => null) as any;
+                            if (delRes.ok && delBody?.ok === true && delBody?.data?.state === 'revoked') {
+                                revokedRegistrationIDs.push(regId);
+                            } else if (delRes.status === 409 && extractApiErrorCode(delBody) === 'STATIC_WORKER_IMMUTABLE') {
+                                staticWorker = true;
+                                sawStaticImmutable = true;
+                            } else {
+                                const code = extractApiErrorCode(delBody);
+                                controlErrors.push(`revoke_registration_${regId}_http_${delRes.status}${code ? `_${code}` : ''}`);
+                            }
                         } catch {
-                            grantsFailed.push(String(grantID));
+                            controlReachable = false;
+                            controlErrors.push(`revoke_registration_${regId}_unreachable`);
+                            break;
                         }
                     }
-                } else if (listRes.status !== 404) {
-                    controlReachable = false;
+
+                    if (sawStaticImmutable && controlErrors.length === 0) {
+                        enrollmentRevoked = 'static_immutable';
+                    } else if (controlReachable && controlErrors.length === 0) {
+                        // Readback verification: confirm no matching registration remains approved/pending.
+                        try {
+                            const verifyRegRes = await fetchFn(`${controlBase}/workers/registrations`, {
+                                method: 'GET',
+                                headers: ownerHeaders(),
+                                redirect: 'error',
+                                signal: AbortSignal.timeout(8000),
+                            });
+                            const verifyRegBody = await verifyRegRes.json().catch(() => null) as any;
+                            if (!verifyRegRes.ok || verifyRegBody?.ok !== true || !Array.isArray(verifyRegBody?.data)) {
+                                controlErrors.push(`readback_registrations_http_${verifyRegRes.status}`);
+                                enrollmentRevoked = 'unconfirmed';
+                            } else {
+                                const stillActive = verifyRegBody.data.filter((r: any) =>
+                                    matchesThisWorker(r) && (r?.state === 'approved' || r?.state === 'pending'));
+                                const allRevokedConfirmed = revokedRegistrationIDs.every(id => {
+                                    const found = verifyRegBody.data.find((r: any) => String(r?.id) === id);
+                                    return found?.state === 'revoked';
+                                });
+                                if (stillActive.length > 0 || !allRevokedConfirmed) {
+                                    controlErrors.push('registration_still_active_on_readback');
+                                    enrollmentRevoked = 'unconfirmed';
+                                } else {
+                                    // Also verify worker is no longer active in /host-read/machines.
+                                    const machRes = await fetchFn(`${controlBase}/host-read/machines`, {
+                                        method: 'GET',
+                                        headers: ownerHeaders(),
+                                        redirect: 'error',
+                                        signal: AbortSignal.timeout(8000),
+                                    });
+                                    const machBody = await machRes.json().catch(() => null) as any;
+                                    if (!machRes.ok || machBody?.ok !== true || !Array.isArray(machBody?.data?.workers)) {
+                                        controlErrors.push(`readback_machines_http_${machRes.status}`);
+                                        enrollmentRevoked = 'unconfirmed';
+                                    } else if (machBody.data.workers.some(matchesHostWorker)) {
+                                        controlErrors.push('worker_still_active_on_readback');
+                                        enrollmentRevoked = 'unconfirmed';
+                                    } else {
+                                        enrollmentRevoked = 'revoked';
+                                    }
+                                }
+                            }
+                        } catch {
+                            controlReachable = false;
+                            controlErrors.push('readback_unreachable');
+                            enrollmentRevoked = 'unconfirmed';
+                        }
+                    } else {
+                        enrollmentRevoked = 'unconfirmed';
+                    }
+                } else {
+                    // No active dynamic registration in /workers/registrations; check /host-read/machines
+                    // to distinguish an immutable static worker from an already-revoked or absent dynamic worker.
+                    try {
+                        const machRes = await fetchFn(`${controlBase}/host-read/machines`, {
+                            method: 'GET',
+                            headers: ownerHeaders(),
+                            redirect: 'error',
+                            signal: AbortSignal.timeout(8000),
+                        });
+                        const machBody = await machRes.json().catch(() => null) as any;
+                        if (!machRes.ok || machBody?.ok !== true || !Array.isArray(machBody?.data?.workers)) {
+                            controlErrors.push(`list_machines_http_${machRes.status}`);
+                            enrollmentRevoked = 'unconfirmed';
+                        } else if (machBody.data.workers.some(matchesHostWorker)) {
+                            staticWorker = true;
+                            enrollmentRevoked = 'static_immutable';
+                        } else if (matchedRegs.length > 0) {
+                            staticWorker = false;
+                            enrollmentRevoked = 'revoked';
+                        } else {
+                            staticWorker = false;
+                            enrollmentRevoked = 'not_found';
+                        }
+                    } catch {
+                        controlReachable = false;
+                        controlErrors.push('list_machines_unreachable');
+                        enrollmentRevoked = 'unconfirmed';
+                    }
                 }
-            } catch {
-                controlReachable = false;
             }
+
+            // 3b. Enumerate & delete all active Control connection grants targeting this worker.
+            if (controlReachable) {
+                try {
+                    const listRes = await fetchFn(`${controlBase}/connections`, {
+                        method: 'GET',
+                        headers: ownerHeaders(),
+                        redirect: 'error',
+                        signal: AbortSignal.timeout(8000),
+                    });
+                    const payload = await listRes.json().catch(() => null) as any;
+                    if (listRes.ok && payload?.ok === true && Array.isArray(payload?.data)) {
+                        for (const conn of payload.data) {
+                            if (conn?.state === 'revoked' || conn?.state === 'expired') continue;
+                            const connWorker = conn?.workerID ?? conn?.workerId ?? conn?.scope?.workerID;
+                            const connMachine = conn?.machineID ?? conn?.machineId;
+                            const grantID = conn?.id ?? conn?.grantID;
+                            if (!grantID) continue;
+                            if (workerID && connWorker && connWorker !== workerID) continue;
+                            if (!connWorker && machineId && connMachine && connMachine !== machineId) continue;
+                            if (!workerID && !machineId) continue;
+                            try {
+                                const delRes = await fetchFn(`${controlBase}/connections/${encodeURIComponent(String(grantID))}`, {
+                                    method: 'DELETE',
+                                    headers: ownerHeaders(),
+                                    redirect: 'error',
+                                    signal: AbortSignal.timeout(8000),
+                                });
+                                const delBody = await delRes.json().catch(() => null) as any;
+                                if (delRes.ok && delBody?.ok === true && (!delBody?.data?.state || delBody.data.state === 'revoked')) {
+                                    grantsDeleted.push(String(grantID));
+                                } else {
+                                    grantsFailed.push(String(grantID));
+                                }
+                            } catch {
+                                grantsFailed.push(String(grantID));
+                            }
+                        }
+                    } else {
+                        controlErrors.push(`list_connections_http_${listRes.status}`);
+                    }
+                } catch {
+                    controlReachable = false;
+                    controlErrors.push('list_connections_unreachable');
+                }
+            }
+
+            // 3c. Enumerate & revoke any active host-read grants targeting this worker.
+            if (controlReachable) {
+                try {
+                    const hrQuery = machineId ? `?machineID=${encodeURIComponent(machineId)}` : '';
+                    const hrRes = await fetchFn(`${controlBase}/host-read/grants${hrQuery}`, {
+                        method: 'GET',
+                        headers: ownerHeaders(),
+                        redirect: 'error',
+                        signal: AbortSignal.timeout(8000),
+                    });
+                    const hrPayload = await hrRes.json().catch(() => null) as any;
+                    if (hrRes.ok && hrPayload?.ok === true && Array.isArray(hrPayload?.data?.grants)) {
+                        for (const grant of hrPayload.data.grants) {
+                            if (grant?.state !== 'active') continue;
+                            if (workerID && grant?.workerID && grant.workerID !== workerID) continue;
+                            if (machineId && grant?.machineID && grant.machineID !== machineId) continue;
+                            const gid = String(grant.id);
+                            try {
+                                const revRes = await fetchFn(`${controlBase}/host-read/grants/${encodeURIComponent(gid)}/revoke`, {
+                                    method: 'POST',
+                                    headers: ownerHeaders(true),
+                                    body: '{}',
+                                    redirect: 'error',
+                                    signal: AbortSignal.timeout(8000),
+                                });
+                                const revBody = await revRes.json().catch(() => null) as any;
+                                if (revRes.ok && revBody?.ok === true && revBody?.data?.state === 'revoked') {
+                                    grantsDeleted.push(`host-read:${gid}`);
+                                } else {
+                                    grantsFailed.push(`host-read:${gid}`);
+                                }
+                            } catch {
+                                grantsFailed.push(`host-read:${gid}`);
+                            }
+                        }
+                    } else {
+                        controlErrors.push(`list_host_read_grants_http_${hrRes.status}`);
+                    }
+                } catch {
+                    controlReachable = false;
+                    controlErrors.push('list_host_read_grants_unreachable');
+                }
+            }
+
+            controlStatus = controlReachable
+                && controlErrors.length === 0
+                && grantsFailed.length === 0
+                && enrollmentRevoked !== 'unconfirmed'
+                ? 'confirmed'
+                : 'unconfirmed';
         }
-
-        // Clear local static worker.json & enrollment.json so a local restart cannot re-register or re-poll old Control.
-        if (existsSync(workerConfigPath)) rmSync(workerConfigPath, { force: true });
-        if (existsSync(enrollmentPath)) rmSync(enrollmentPath, { force: true });
-
-        controlStatus = controlReachable && grantsFailed.length === 0 && enrollmentRevoked !== 'unconfirmed'
-            ? 'confirmed'
-            : 'unconfirmed';
-    } else if (existsSync(workerConfigPath) || existsSync(enrollmentPath)) {
-        if (existsSync(workerConfigPath)) rmSync(workerConfigPath, { force: true });
-        if (existsSync(enrollmentPath)) rmSync(enrollmentPath, { force: true });
+    } else if (hasLocalControlFiles) {
+        enrollmentRevoked = 'unconfirmed';
+        controlErrors.push(!endpoint ? 'missing_control_endpoint' : 'missing_access_token');
         controlStatus = 'unconfirmed';
     }
 
-    // 4. Relay connection check + clear local Relay pairing credentials.
+    // 4. Verify Relay reachability BEFORE clearing local credentials.
     let relayReachable: boolean | null = null;
-    let localCredentialsCleared = false;
+    let relayDetail: string | undefined;
     let relayStatus: WorkerUnbindResult['relayConnection']['status'] = 'skipped';
 
     if (relayURL && token) {
@@ -412,33 +662,68 @@ export async function executeWorkerUnbind(options: WorkerUnbindOptions): Promise
                 redirect: 'error',
                 signal: AbortSignal.timeout(8000),
             });
-            relayReachable = res.ok;
+            relayReachable = true;
+            if (res.ok) {
+                relayStatus = 'confirmed';
+            } else {
+                relayStatus = 'unconfirmed';
+                relayDetail = `relay_profile_http_${res.status}`;
+            }
         } catch {
             relayReachable = false;
+            relayStatus = 'unconfirmed';
+            relayDetail = 'relay_unreachable';
         }
+    } else if (relayURL && !token) {
+        relayReachable = null;
+        relayStatus = 'unconfirmed';
+        relayDetail = 'missing_access_token';
+    } else if (existsSync(accessKeyPath) || Boolean(settings?.serverUrl) || Boolean(settings?.machineId)) {
+        relayStatus = 'confirmed';
     }
 
-    if (existsSync(accessKeyPath)) {
-        rmSync(accessKeyPath, { force: true });
-        localCredentialsCleared = true;
-    }
-    if (existsSync(settingsPath) && settings) {
-        const nextSettings = { ...settings };
-        delete nextSettings.serverUrl;
-        delete nextSettings.machineId;
-        const tmp = `${settingsPath}.unbind.tmp`;
-        writeFileSync(tmp, JSON.stringify(nextSettings, null, 2) + '\n', { mode: 0o600 });
-        renameSync(tmp, settingsPath);
-        localCredentialsCleared = true;
-    }
-    if (relayURL || localCredentialsCleared) {
-        relayStatus = relayReachable === false ? 'unconfirmed' : 'confirmed';
+    // 5. Confirmation order: only clear local pairing/worker files AFTER server confirmation,
+    //    unless forceLocalClear is explicitly requested (e.g. permanently lost old host).
+    const serverConfirmed = controlStatus !== 'unconfirmed' && relayStatus !== 'unconfirmed';
+    const shouldClearLocal = serverConfirmed || options.forceLocalClear === true;
+
+    let localConfigCleared = false;
+    let localCredentialsCleared = false;
+
+    if (shouldClearLocal) {
+        if (existsSync(workerConfigPath)) {
+            rmSync(workerConfigPath, { force: true });
+            localConfigCleared = true;
+        }
+        if (existsSync(enrollmentPath)) {
+            rmSync(enrollmentPath, { force: true });
+            localConfigCleared = true;
+        }
+        if (existsSync(accessKeyPath)) {
+            rmSync(accessKeyPath, { force: true });
+            localCredentialsCleared = true;
+        }
+        if (existsSync(settingsPath) && settings && (Object.hasOwn(settings, 'serverUrl') || Object.hasOwn(settings, 'machineId'))) {
+            const nextSettings = { ...settings };
+            delete nextSettings.serverUrl;
+            delete nextSettings.machineId;
+            const tmp = `${settingsPath}.unbind.tmp`;
+            writeFileSync(tmp, JSON.stringify(nextSettings, null, 2) + '\n', { mode: 0o600 });
+            renameSync(tmp, settingsPath);
+            localCredentialsCleared = true;
+        }
     }
 
     const allConfirmed = daemonStop.stopped
         && remainingAlive.length === 0
         && controlStatus !== 'unconfirmed'
         && relayStatus !== 'unconfirmed';
+
+    const controlDetail = controlErrors.length
+        ? controlErrors.join('; ')
+        : enrollmentRevoked === 'static_immutable'
+            ? 'static_worker_grants_revoked_host_config_immutable'
+            : undefined;
 
     const receiptDir = join(home, 'unbind-receipts');
     mkdirSync(receiptDir, { recursive: true, mode: 0o700 });
@@ -457,8 +742,11 @@ export async function executeWorkerUnbind(options: WorkerUnbindOptions): Promise
             workerID,
             staticWorker,
             enrollmentRevoked,
+            revokedRegistrationIDs,
             grantsDeleted,
             grantsFailed,
+            localConfigCleared,
+            ...(controlDetail ? { detail: controlDetail } : {}),
             status: controlStatus,
         },
         relayConnection: {
@@ -466,6 +754,7 @@ export async function executeWorkerUnbind(options: WorkerUnbindOptions): Promise
             machineId,
             reachable: relayReachable,
             localCredentialsCleared,
+            ...(relayDetail ? { detail: relayDetail } : {}),
             status: relayStatus,
         },
         unknownTasksPendingManualReconcile: inFlightTasks,

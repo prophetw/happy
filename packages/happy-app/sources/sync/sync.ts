@@ -230,6 +230,8 @@ class Sync {
     private mobileAttentionSync: InvalidateSync;
     private attentionUnsubscribe?: () => void;
     private attentionScope = '';
+    private attentionHydratedIds = new Set<string>();
+    private attentionFlushTimer?: ReturnType<typeof setTimeout>;
     private projectsSync: InvalidateSync;
     private historyReads = new Map<string, AbortController>();
     private messagesSync = new Map<string, InvalidateSync>();
@@ -423,15 +425,34 @@ class Sync {
 
     private fetchSessionAttention = async () => {
         const credentials = this.credentials;
-        if (!credentials || !this.attentionScope) return;
+        const scope = this.attentionScope;
+        if (!credentials || !scope) return;
         const ids = Object.keys(storage.getState().sessions);
         for (let offset = 0; offset < ids.length; offset += 100) {
-            const result = await kvBulkGet(credentials, ids.slice(offset, offset + 100).map(id => SESSION_ATTENTION_PREFIX + id));
-            if (this.credentials !== credentials) return;
+            const chunk = ids.slice(offset, offset + 100);
+            const result = await kvBulkGet(credentials, chunk.map(id => SESSION_ATTENTION_PREFIX + id));
+            if (this.credentials !== credentials || this.attentionScope !== scope) return;
+            for (const id of chunk) this.attentionHydratedIds.add(id);
             const records = Object.fromEntries(result.values.map(decodeAttentionItem).filter(item => item !== null));
             if (Object.keys(records).length) storage.getState().applySessionAttention(records);
         }
     };
+
+    private scheduleAttentionFlush() {
+        const pending = Object.values(storage.getState().sessionAttention)
+            .filter(record => record.pendingRead || record.pendingEvent || record.pendingProjection);
+        if (!pending.length) return;
+        // Server-side update-state / session-alive / push-event emit kv-batch-update right
+        // alongside session updates. Brief coalescing lets authoritative server KV updates
+        // land first and avoids racing POST /v1/kv with stale versions (HTTP 409).
+        const hasServerOwnedPending = pending.some(record => record.pendingProjection || record.pendingEvent);
+        const delayMs = hasServerOwnedPending ? 300 : 50;
+        if (this.attentionFlushTimer) clearTimeout(this.attentionFlushTimer);
+        this.attentionFlushTimer = setTimeout(() => {
+            this.attentionFlushTimer = undefined;
+            this.attentionReadSync.invalidate();
+        }, delayMs);
+    }
 
     private refreshMobileSessionAttention() {
         if (Platform.OS === 'ios' && storage.getState().appIsActive) this.mobileAttentionSync.invalidate();
@@ -456,12 +477,32 @@ class Sync {
 
     private flushAttentionReads = async () => {
         const credentials = this.credentials;
-        if (!credentials) return;
-        const pending = Object.entries(storage.getState().sessionAttention).filter(([, record]) => record.pendingRead || record.pendingEvent || record.pendingProjection);
+        const scope = this.attentionScope;
+        if (!credentials || !scope) return;
+        const initialPending = Object.entries(storage.getState().sessionAttention)
+            .filter(([, record]) => record.pendingRead || record.pendingEvent || record.pendingProjection);
+        if (!initialPending.length) return;
+
+        // Hydrate any unhydrated or unknown-version (-1) session attention keys before
+        // mutating so fresh page loads never send stale version=-1 writes (HTTP 409).
+        const toHydrate = initialPending
+            .filter(([id, record]) => !this.attentionHydratedIds.has(id) || record.version < 0)
+            .map(([id]) => id);
+        for (let offset = 0; offset < toHydrate.length; offset += 100) {
+            const chunk = toHydrate.slice(offset, offset + 100);
+            const fetched = await kvBulkGet(credentials, chunk.map(id => SESSION_ATTENTION_PREFIX + id));
+            if (this.credentials !== credentials || this.attentionScope !== scope) return;
+            for (const id of chunk) this.attentionHydratedIds.add(id);
+            const records = Object.fromEntries(fetched.values.map(decodeAttentionItem).filter(item => item !== null));
+            if (Object.keys(records).length) storage.getState().applySessionAttention(records);
+        }
+
+        const pending = Object.entries(storage.getState().sessionAttention)
+            .filter(([, record]) => record.pendingRead || record.pendingEvent || record.pendingProjection);
         for (let offset = 0; offset < pending.length; offset += 100) {
             const batch = pending.slice(offset, offset + 100);
             const result = await kvMutate(credentials, batch.map(([id, record]) => ({ key: SESSION_ATTENTION_PREFIX + id, value: encodeAttentionValue(record), version: record.version })));
-            if (this.credentials !== credentials) return;
+            if (this.credentials !== credentials || this.attentionScope !== scope) return;
             if (result.success) {
                 const records: SessionAttentionRecords = {};
                 for (const item of result.results) {
@@ -543,6 +584,11 @@ class Sync {
     async #init() {
 
         this.attentionUnsubscribe?.();
+        if (this.attentionFlushTimer) {
+            clearTimeout(this.attentionFlushTimer);
+            this.attentionFlushTimer = undefined;
+        }
+        this.attentionHydratedIds.clear();
         this.attentionScope = `${getServerUrl()}|${this.serverID}`;
         const account = this.encryption;
         // The generic KV backoff replays requests forever. Drafts always restart
@@ -563,7 +609,7 @@ class Sync {
         this.attentionUnsubscribe = storage.subscribe((state, previous) => {
             if (state.sessionAttention !== previous.sessionAttention || state.unreadSessionIds !== previous.unreadSessionIds) {
                 saveSessionAttention(this.attentionScope, state.sessionAttention, state.unreadSessionIds);
-                if (Object.values(state.sessionAttention).some(record => record.pendingRead || record.pendingEvent || record.pendingProjection)) this.attentionReadSync.invalidate();
+                if (Object.values(state.sessionAttention).some(record => record.pendingRead || record.pendingEvent || record.pendingProjection)) this.scheduleAttentionFlush();
             }
             if (state.currentViewingSessionId !== previous.currentViewingSessionId
                 || state.settings.alwaysPushToPhone !== previous.settings.alwaysPushToPhone || state.appIsActive !== previous.appIsActive) {
@@ -589,7 +635,7 @@ class Sync {
         log.log('🔄 #init: Invalidating all syncs');
         this.sessionsSync.invalidate();
         this.attentionSync.invalidate();
-        this.attentionReadSync.invalidate();
+        this.scheduleAttentionFlush();
         this.refreshMobileSessionAttention();
         this.settingsSync.invalidate();
         this.profileSync.invalidate();
@@ -3631,8 +3677,9 @@ class Sync {
         });
         apiSocket.onReconnected(() => {
             dotDrafts.refresh();
+            this.attentionHydratedIds.clear();
             this.attentionSync.invalidate();
-            this.attentionReadSync.invalidate();
+            this.scheduleAttentionFlush();
             this.refreshMobileSessionAttention();
             log.log('🔌 Socket reconnected');
             if (this.credentials && this.serverID) {
@@ -3695,6 +3742,7 @@ class Sync {
             for (const change of updateData.body.changes) dotDrafts.changed(change.key);
             const records = Object.fromEntries(updateData.body.changes.filter(item => item.value !== null)
                 .map(item => decodeAttentionItem({ ...item, value: item.value! })).filter(item => item !== null));
+            for (const id of Object.keys(records)) this.attentionHydratedIds?.add(id);
             if (Object.keys(records).length) storage.getState().applySessionAttention(records);
             if (updateData.body.changes.some(item => item.key.startsWith(SESSION_ATTENTION_PREFIX))) this.refreshMobileSessionAttention();
         } else if (updateData.body.t === 'new-message') {

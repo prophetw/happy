@@ -23,7 +23,7 @@
 
 5. **新电脑默认纯 Worker 与五层停用解绑**
    - Windows/桌面客户端启动器（[server.mjs](file:///home/dev/code/happy/deploy/win-client-worker/launcher/server.mjs)、[worker-bootstrap.mjs](file:///home/dev/code/happy/deploy/win-client-worker/worker/worker-bootstrap.mjs)）默认以纯 Worker 接入已有站点；创建本地工作台必须显式确认（`explicitCreateWorkbench: true`）。
-   - `happy worker unbind`（[workerUnbind.ts](file:///home/dev/code/happy/packages/happy-cli/src/commands/workerUnbind.ts)）按五层核对并清理：在途任务/子进程检查 → 停止守护进程 → 关闭开机自启 → 撤销动态注册或在静态 Worker 不可变时删除 Control 授权 → 核对并清理旧站 Relay + Control 双连接；旧站失联时标记为 `unconfirmed` 并输出凭据轮换清单，不自动重试未知任务。
+   - `happy worker unbind`（[workerUnbind.ts](file:///home/dev/code/happy/packages/happy-cli/src/commands/workerUnbind.ts)）按五层核对并清理：在途任务/子进程检查 → 停止守护进程并等待退出 → 关闭开机自启 → 先经 Control 服务端确认撤销动态注册（`DELETE /workers/registrations/:id` 并回读核验）或在静态 Worker 不可变时删除 Control 与 host-read 授权 → 核对旧站 Relay 后再清理本地配对。服务器失败或失联未确认时默认保留本地配对便于重试并标为 `unconfirmed`（退出码非 0），仅在显式传 `--force-local` 时强制清理本地配对并输出凭据轮换清单，不自动重试未知任务。
 
 ## V1.1 个人完整导出与离线阅读
 

@@ -56,6 +56,17 @@ describe('attention event reconciliation', () => {
         expect(mergeAttentionRecord(record({ seq: 7, eventId: 'done:7:1' }), record({ kind: 'failed', seq: 3, eventId: 'failed:3', version: 1 })))
             .toMatchObject({ kind: 'done', seq: 7, version: 1, pendingEvent: true });
     });
+    it('treats client done:seq and server done:seq:version as the same event without redundant pendingEvent writes', () => {
+        const localUnread = record({ kind: 'done', eventId: 'done:12', seq: 12, read: false, pendingEvent: true, version: 0 });
+        const serverUnread = record({ kind: 'done', eventId: 'done:12:3', seq: 12, read: false, version: 1 });
+        expect(mergeAttentionRecord(localUnread, serverUnread)).toEqual(serverUnread);
+
+        const localRead = record({ kind: 'done', eventId: 'done:12', seq: 12, read: true, pendingEvent: true, version: 0 });
+        expect(mergeAttentionRecord(localRead, serverUnread)).toEqual({ ...serverUnread, read: true, pendingRead: true });
+
+        const serverRead = record({ kind: 'done', eventId: 'done:12:3', seq: 12, read: true, version: 1 });
+        expect(mergeAttentionRecord(localRead, serverRead)).toEqual(serverRead);
+    });
     it('rejects malformed optional metadata without replacing valid session state', () => {
         const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
         expect(decodeAttentionItem({ key: 'session-attention-v1:s', value: 'invalid', version: 0 })).toBeNull();

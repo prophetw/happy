@@ -90,7 +90,7 @@ export function buildOfflineArchiveReaderHtml(): string {
     }
     if (children) {
       for (const child of children) {
-        if (child === null || child === undefined || child === false) continue;
+        if (child === null || child === undefined || child === false || child === '') continue;
         node.appendChild(typeof child === 'string' ? document.createTextNode(child) : child);
       }
     }
@@ -297,11 +297,55 @@ export function buildOfflineArchiveReaderHtml(): string {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
+  function formatChatMessage(msg) {
+    if (typeof msg.text === 'string' && msg.text.trim()) return msg.text;
+    const c = msg.content;
+    const ev = (c && c.content && c.content.data && c.content.data.ev)
+      || (c && c.data && c.data.ev)
+      || (c && c.ev)
+      || null;
+    if (ev && typeof ev === 'object') {
+      if ((ev.t === 'text' || ev.t === 'service') && typeof ev.text === 'string' && ev.text.trim()) {
+        return ev.t === 'service' ? '[系统] ' + ev.text : ev.text;
+      }
+      if (ev.t === 'tool-call-start') {
+        const label = ev.title || ev.name || ev.call || 'tool';
+        const args = ev.args && Object.keys(ev.args).length ? '\\n' + JSON.stringify(ev.args, null, 2) : '';
+        return '[工具调用] ' + label + args;
+      }
+      if (ev.t === 'tool-call-end') {
+        const head = '[工具结束' + (ev.isError ? ' · 失败' : '') + '] ' + (ev.call || '');
+        return typeof ev.result === 'string' && ev.result.trim() ? head + '\\n' + ev.result : head;
+      }
+      if (ev.t === 'tool-call-update') {
+        const head = '[工具更新] ' + (ev.name || ev.call || '');
+        const term = ev.terminal && (ev.terminal.output || ev.terminal.stdout || ev.terminal.stderr || ev.terminal.error);
+        return term ? head + '\\n' + term : head;
+      }
+      if (ev.t === 'file') {
+        return '[附件] ' + (ev.name || ev.ref || '') + (ev.size ? ' (' + ev.size + ' bytes)' : '');
+      }
+      if (ev.t === 'turn-start') return '[事件] 轮次开始';
+      if (ev.t === 'turn-end') return '[事件] 轮次结束' + (ev.status ? '（' + ev.status + '）' : '');
+      if (typeof ev.t === 'string') return '[事件] ' + ev.t + '\\n' + JSON.stringify(ev, null, 2);
+    }
+    const inner = c && c.content;
+    if (inner && typeof inner === 'object') {
+      if (typeof inner.text === 'string' && inner.text.trim()) return inner.text;
+      if (inner.data && typeof inner.data === 'object') {
+        if (typeof inner.data.message === 'string' && inner.data.message.trim()) return inner.data.message;
+        if (typeof inner.data.text === 'string' && inner.data.text.trim()) return inner.data.text;
+      }
+    }
+    const serialized = JSON.stringify(c ?? msg, null, 2);
+    return serialized && serialized !== 'null' ? serialized : '（无内容）';
+  }
+
   function renderSummary() {
     const m = state.manifest;
     const omissions = readJson('omissions.json', {});
     const card = $('summaryCard');
-    card.replaceChildren(
+    const summaryNodes = [
       el('div', { className: 'row' }, [
         el('strong', { textContent: '归档已通过全量 SHA-256 校验' }),
         el('span', { className: 'badge', textContent: 'ID: ' + m.archiveId }),
@@ -313,15 +357,20 @@ export function buildOfflineArchiveReaderHtml(): string {
           + ' · 用户记忆: ' + m.counts.userMemories + ' · 会话: ' + m.counts.sessions + ' · 消息: ' + m.counts.messages
           + ' · 附件: ' + m.counts.attachments + ' · 任务历史: ' + m.counts.tasks + ' · 遗漏项: ' + m.counts.omissions,
       }),
-      m.counts.omissions > 0 && el('div', {
+    ];
+    if (m.counts.omissions > 0) {
+      summaryNodes.push(el('div', {
         className: 'warn',
         textContent: '本归档记录了 ' + m.counts.omissions + ' 项遗漏或未覆盖项（如离线宿主、缺失附件或未推送代码），请点击「遗漏与风险清单」标签逐项核对。',
-      }),
-      Array.isArray(omissions.externalCredentialsToRotate) && omissions.externalCredentialsToRotate.length > 0 && el('div', {
+      }));
+    }
+    if (Array.isArray(omissions.externalCredentialsToRotate) && omissions.externalCredentialsToRotate.length > 0) {
+      summaryNodes.push(el('div', {
         className: 'muted',
         textContent: '安全提示：本归档不包含执行凭据秘密值；迁入新站后请重新授权 Worker 与模型。',
-      }),
-    );
+      }));
+    }
+    card.replaceChildren(...summaryNodes);
   }
 
   function renderTabs() {
@@ -453,11 +502,27 @@ export function buildOfflineArchiveReaderHtml(): string {
         const matched = lines.map(l => { try { return JSON.parse(l); } catch { return { raw: l }; } })
           .filter(m => !q || JSON.stringify(m).toLowerCase().includes(q));
         if (!matched.length && q) continue;
-        const items = matched.slice(0, 200).map(msg => {
+        const visible = (() => {
+          if (matched.length <= 200) return matched;
+          const hitIndex = highlightTarget && highlightTarget.messageId
+            ? matched.findIndex(m => m.id === highlightTarget.messageId)
+            : -1;
+          if (hitIndex >= 200) {
+            const start = Math.max(0, hitIndex - 50);
+            return matched.slice(start, start + 200);
+          }
+          return matched.slice(0, 200);
+        })();
+        const items = visible.map(msg => {
           const isHit = highlightTarget && highlightTarget.messageId && msg.id === highlightTarget.messageId;
+          const header = (isHit ? '★ 原文定位 · ' : '')
+            + 'seq=' + (msg.seq ?? '')
+            + (msg.role ? ' · ' + msg.role : '')
+            + ' · id=' + (msg.id ?? '')
+            + (msg.createdAt ? ' · ' + msg.createdAt : '');
           return el('div', { className: 'item', style: isHit ? 'border-color:#2563eb;background:#eff6ff;' : '' }, [
-            el('div', { className: 'muted', textContent: (isHit ? '★ 原文定位 · ' : '') + 'seq=' + (msg.seq ?? '') + ' · id=' + (msg.id ?? '') + ' · ' + (msg.createdAt || '') }),
-            el('pre', { textContent: typeof msg.text === 'string' ? msg.text : JSON.stringify(msg.content ?? msg, null, 2) }),
+            el('div', { className: 'muted', textContent: header }),
+            el('pre', { textContent: formatChatMessage(msg) }),
           ]);
         });
         pane.appendChild(el('div', { className: 'item' }, [

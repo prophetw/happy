@@ -150,6 +150,7 @@ Conversation history is preserved on the server, but in-flight tool calls are in
           workerConfigPath: flagVal('--worker-config'),
           enrollmentPath: flagVal('--enrollment'),
           cancelInFlight: rest.includes('--cancel-inflight'),
+          forceLocalClear: rest.includes('--force-local'),
           dryRun: rest.includes('--dry-run'),
           disableAutostart: !rest.includes('--keep-autostart'),
         });
@@ -160,16 +161,21 @@ Conversation history is preserved on the server, but in-flight tool calls are in
           if (result.status === 'blocked_inflight') {
             console.log(`存在 ${result.inFlightTasks.length} 个在途任务 / ${result.aliveChildPids.length} 个运行中子进程。确认后请加 --cancel-inflight 执行。`);
           } else if (result.status === 'unconfirmed') {
-            console.log('旧站连接未能全部确认撤销（已标为未确认，不会自动重试未知任务）。若旧机失联请轮换以下凭据：');
+            const keptLocal = !result.relayConnection.localCredentialsCleared && !result.controlConnection.localConfigCleared;
+            console.log(keptLocal
+              ? '旧站服务器尚未确认撤销，已停用守护进程与自启并保留本地配对以便重试；若旧机确认失联且不再恢复，请加 --force-local 清理本地配对并轮换以下凭据：'
+              : '旧站连接未能全部确认撤销（已按 --force-local 清理本地配对，未自动重试未知任务）。请轮换以下凭据：');
+            if (result.controlConnection.detail) console.log(`  Control 状态说明：${result.controlConnection.detail}`);
+            if (result.relayConnection.detail) console.log(`  Relay 状态说明：${result.relayConnection.detail}`);
             for (const item of result.credentialsToRotateIfOldHostUnreachable) console.log(`  - ${item}`);
           } else {
-            console.log('已停用自启、撤销旧站连接并清理本机配对，可安全配对到新站点。');
+            console.log('已停用自启、经服务端确认撤销旧站连接并清理本机配对，可安全配对到新站点。');
           }
           if (result.receiptPath) console.log(`解绑回执：${result.receiptPath}`);
         }
-        process.exit(result.status === 'blocked_inflight' ? 2 : 0);
+        process.exit(result.status === 'confirmed' ? 0 : result.status === 'blocked_inflight' ? 2 : 1);
       }
-      console.error('用法: happy worker unbind [--cancel-inflight] [--dry-run] [--json] [--home <dir>] [--worker-config <file>]');
+      console.error('用法: happy worker unbind [--cancel-inflight] [--force-local] [--dry-run] [--json] [--home <dir>] [--worker-config <file>] [--enrollment <file>]');
       process.exit(2);
     } catch (error) {
       console.error(chalk.red('Error:'), error instanceof Error ? error.message : 'Unknown error');

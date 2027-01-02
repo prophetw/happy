@@ -1,11 +1,22 @@
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync, statfsSync } from 'node:fs';
 import { lstat, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { MetadataStore } from './store';
 import { ApiError } from './schema';
 import type { TaskQueue, Workspace } from './taskQueue';
 import { sameHostPath } from './win32Process';
+
+const OVERLAYFS_SUPER_MAGIC = 0x794c7630;
+
+function isOverlayFs(path: string): boolean {
+    if (process.platform !== 'linux') return false;
+    try {
+        return Number(statfsSync(path).type) === OVERLAYFS_SUPER_MAGIC;
+    } catch {
+        return false;
+    }
+}
 
 export function isSleepWorkspace(w: Workspace) {
     const { mode, candidate, handoff } = w.execution;
@@ -16,7 +27,13 @@ export function isSleepWorkspace(w: Workspace) {
 const directoryIdentity = (path: string) => {
     const stat = lstatSync(path, { bigint: true });
     if (!stat.isDirectory() || !sameHostPath(realpathSync(path), path)) throw new ApiError('WORKTREE_BINDING_CHANGED', 403);
-    return [process.platform === 'win32' ? path.toLowerCase() : path, String(stat.dev), String(stat.ino), String(stat.birthtimeNs)];
+    const normalized = process.platform === 'win32' ? path.toLowerCase() : path;
+    // On Linux OverlayFS (e.g. a fresh container's /tmp in lowerdir), the first write copies the
+    // directory up to upperdir: dev and ino remain stable while birthtimeNs changes from the image
+    // timestamp to the copy-up time. Directory replacement or recreation still changes ino.
+    return isOverlayFs(path)
+        ? [normalized, String(stat.dev), String(stat.ino)]
+        : [normalized, String(stat.dev), String(stat.ino), String(stat.birthtimeNs)];
 };
 
 const binding = (w: Workspace) => JSON.stringify([w.fingerprint, w.execution.mode,

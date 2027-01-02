@@ -85,7 +85,16 @@ async function validateSetupAccount(account) {
         if (typeof validatedProject !== 'string' || !validatedProject.startsWith('/projects/')) throw Error('INVALID_SETUP_PROJECT');
         if (await realpath(validatedProject) !== validatedProject || !(await stat(validatedProject)).isDirectory()) throw Error('INVALID_SETUP_PROJECT');
     }
-    const publicOrigin = normalizePublicOrigin(envPublicOrigin || account.publicOrigin || '');
+    let effectivePublicOrigin = envPublicOrigin;
+    if (!effectivePublicOrigin) {
+        const restoreAudit = await readJSON(join(setup, 'restore-audit.json')).catch(() => null);
+        if (restoreAudit && typeof restoreAudit.newPublicOrigin === 'string') {
+            effectivePublicOrigin = restoreAudit.newPublicOrigin.trim();
+        } else {
+            effectivePublicOrigin = account.publicOrigin || '';
+        }
+    }
+    const publicOrigin = normalizePublicOrigin(effectivePublicOrigin);
     return { projectPath: validatedProject, enableWorker, publicOrigin };
 }
 

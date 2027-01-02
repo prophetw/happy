@@ -142,6 +142,14 @@ describe('V1.1 Desktop Web personal export & offline reader', () => {
             role: 'user',
             content: { type: 'text', text: '这是随记的原始聊天内容，用于验证断源后离线原文跳转' },
         });
+        const dotEventEnc = await encA.getSessionEncryption('sess-dot')!.encryptRaw({
+            role: 'session',
+            content: { type: 'session', data: { ev: { t: 'service', text: '任务已派发至 Worker' } } },
+        });
+        const dotToolEnc = await encA.getSessionEncryption('sess-dot')!.encryptRaw({
+            role: 'session',
+            content: { type: 'session', data: { ev: { t: 'tool-call-start', call: 'c-1', name: 'read', title: 'Read marker', description: '', args: { path: 'install-marker.txt' } } } },
+        });
 
         // Build a v2 happy-file attachment with 0 machines (owner box ONLY!) and 1.5 MiB binary payload!
         const fileId = 'att-large-v2';
@@ -208,7 +216,11 @@ describe('V1.1 Desktop Web personal export & offline reader', () => {
                 const afterSeq = Number(url.searchParams.get('after_seq') || '0');
                 if (afterSeq > 0) return Response.json({ messages: [], hasMore: false });
                 return Response.json({
-                    messages: [{ id: 'msg-orig-1', seq: 1, createdAt: 1700000001000, content: { t: 'encrypted', c: dotMsgEnc } }],
+                    messages: [
+                        { id: 'msg-orig-1', seq: 1, createdAt: 1700000001000, content: { t: 'encrypted', c: dotMsgEnc } },
+                        { id: 'msg-srv-2', seq: 2, createdAt: 1700000002000, content: { t: 'encrypted', c: dotEventEnc } },
+                        { id: 'msg-tool-3', seq: 3, createdAt: 1700000003000, content: { t: 'encrypted', c: dotToolEnc } },
+                    ],
                     hasMore: false,
                 });
             }
@@ -298,7 +310,7 @@ describe('V1.1 Desktop Web personal export & offline reader', () => {
         expect(res.manifest.counts.kv).toBe(1050);
         expect(res.manifest.counts.artifacts).toBe(215);
         expect(res.manifest.counts.sessions).toBe(3);
-        expect(res.manifest.counts.messages).toBe(1);
+        expect(res.manifest.counts.messages).toBe(3);
         expect(res.manifest.counts.attachments).toBe(1);
         expect(res.manifest.counts.omissions).toBe(2); // offline workspace + missing attachment
 
@@ -321,6 +333,11 @@ describe('V1.1 Desktop Web personal export & offline reader', () => {
         expect(attArchivePath).toBe(`attachments/sess-dot/${fileId}-report.bin`);
         expect(await sha256Hex(files.get(attArchivePath)!)).toBe(largeSha);
         expect(index.messages['msg-orig-1'].sessionId).toBe('sess-dot');
+        const exportedLines = new TextDecoder().decode(files.get('history/sessions/sess-dot.jsonl')!).trim().split('\n').map(l => JSON.parse(l));
+        expect(exportedLines[0].text).toBe('这是随记的原始聊天内容，用于验证断源后离线原文跳转');
+        expect(exportedLines[1].text).toBe('任务已派发至 Worker');
+        expect(exportedLines[2].text).toBe('');
+        expect(exportedLines[2].content.content.data.ev.t).toBe('tool-call-start');
 
         // Verify omissions record offline host AND missing attachment
         const omissionsDoc = JSON.parse(new TextDecoder().decode(files.get('omissions.json')!));
@@ -329,11 +346,14 @@ describe('V1.1 Desktop Web personal export & offline reader', () => {
         expect(omissionsDoc.excludedCredentialNames).toEqual(['prod-api-key']);
     });
 
-    it('generates a strictly zero-network XSS-safe offline archive reader HTML', () => {
+    it('generates a strictly zero-network XSS-safe offline archive reader HTML without raw false nodes or blank non-text chat rendering', () => {
         const html = buildOfflineArchiveReaderHtml();
         expect(html).toContain('Content-Security-Policy');
         expect(html).toContain("connect-src 'none'");
         expect(html).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(/);
         expect(html).not.toMatch(/https?:\/\//);
+        expect(html).toContain('function formatChatMessage(msg)');
+        expect(html).toContain('card.replaceChildren(...summaryNodes)');
+        expect(html).not.toContain('m.counts.omissions > 0 && el(');
     });
 });
