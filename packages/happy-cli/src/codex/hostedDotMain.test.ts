@@ -1365,7 +1365,9 @@ it('mounts the dedicated memory gateway on an existing thread without replacing 
         expect(instructions).toMatch(/dot_dispatch_context.*勿复制.*按需用 dot_plan_read/);
         expect(instructions).toMatch(/重新派一次.*原用户消息.*新的稳定 requestID.*不继承.*同一请求重放保留原 ID 与载荷/);
         expect(instructions).toMatch(/普通派活和持续授权.*省略 options.permissionMode.*不为权限追问.*只讨论、调研.*评审.*firstMessage.*happy_send.text.*不推断 read-only.*明确要求只读权限才填 read-only.*不得覆盖/);
-        expect(instructions).toMatch(/持续授权（仅当[\s\S]*纯文本答复.*textOnly=true.*不改变权限.*验证改动[\s\S]*quotes/);
+        expect(instructions).toMatch(/持续授权（仅当[\s\S]*纯文本答复.*textOnly=true.*不改变权限.*验证改动[\s\S]*核实实际结果.*summary.*evidenceTaskIds/);
+        expect(instructions).not.toContain('quotes');
+        expect(instructions).toMatch(/仅新建会话先用 happy_host_task_options[\s\S]*原会话直接用.*happy_send.*当前 mandateId.*不查选项.*旧会话/);
         expect(instructions).not.toContain('必须使用实际 read-only 权限');
         expect(instructions).toMatch(/首派.*happy_send.*title.*用户明确指定.*本次交办.*重新派.*本轮目标.*标题不授权.*可省略/);
         expect(instructions).toMatch(/data.receipt.stage.*retryable=false.*原会话运行不能证明本次送达.*不能从回执推断配置是否改变/);
@@ -2287,7 +2289,7 @@ it('forwards mandate wakeup events as task-result turns without status-notice su
         expect(f.state().inputs.map((row: any) => row.origin)).toEqual(['task-result', 'task-result']);
         expect(h.send.mock.calls.map(([prompt]) => prompt)).toEqual([mandateEvent, mandateResult]);
         expect(h.start).toHaveBeenCalledWith(expect.objectContaining({
-            developerInstructions: expect.stringMatching(/happy_host_machines 查当前快捷目录.*dot_host_mandate_start.*happy_host_task.*happy_host_task_follow.*dot_host_mandate_finish.*原范围续办.*拒绝后不换入口/),
+            developerInstructions: expect.stringMatching(/绝对目录明确.*dot_host_mandate_start.*无需收藏.*happy_host_task.*happy_host_task_follow.*dot_host_mandate_finish.*原范围续办.*拒绝后不换入口/),
         }));
         expect(h.start).toHaveBeenCalledWith(expect.objectContaining({
             developerInstructions: expect.stringMatching(/持续授权和普通派活.*逐字段优先级.*autoOptions.*执行机器与权限.*retryable=false.*不建空会话或自动重试/),
