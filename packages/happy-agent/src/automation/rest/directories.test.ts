@@ -55,9 +55,21 @@ describe('owner-selected directories: fixture-only worker, Happy identity and en
         for (const p of c.projects) {
             const create = { machineID: 'machineA', projectID: p.id, requestID: 'create_' + p.id };
             const [a, b] = await Promise.all([request(r, token, '/tasks', 'POST', create), request(r, token, '/tasks', 'POST', create)]);
-            expect(a.status).toBe(200); expect(b.status).toBe(200); const sid = a.body.data.sessionID;
-            expect((await r.transport.sessions()).sessions.find((s: any) => s.id === sid)?.metadata.path).toBe(p.directory);
-            expect((await request(r, token, '/requests/' + create.requestID)).body.data.sessionID).toBe(sid);
+            expect(a.status).toBe(200);
+            const sid = a.body.data.sessionID;
+            // An identical request can arrive before the Worker picks up the original.
+            // Reconcile by the original receipt without posting a third create.
+            if (b.status === 202) {
+                expect(b.body).toMatchObject({ ok: false, error: { code: 'UNAVAILABLE_OR_UNKNOWN' } });
+            } else {
+                expect(b.status).toBe(200);
+                expect(b.body.data.sessionID).toBe(sid);
+            }
+            const receipt = await request(r, token, '/requests/' + create.requestID);
+            expect(receipt.status).toBe(200);
+            expect(receipt.body.data).toMatchObject({ requestID: create.requestID, sessionID: sid });
+            expect((await r.transport.sessions()).sessions.filter((s: any) => s.metadata.path === p.directory)
+                .map((s: any) => s.id)).toEqual([sid]);
             expect((await request(r, token, `/sessions/${sid}/messages`, 'POST', { requestID: 'send_' + p.id, text: 'fixture directory task' })).body.data.state).toBe('queued');
             await r.waitForSubmitted('', 'send_'+p.id,async()=>(await request(r,token,'/requests/send_'+p.id)).body);
             r.complete(sid, p.id); expect((await request(r, token, `/sessions/${sid}/result?turnID=${p.id}`)).body.data.outcome).toBe('completed');
