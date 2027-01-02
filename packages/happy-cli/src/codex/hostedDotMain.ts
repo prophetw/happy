@@ -17,6 +17,7 @@ import { acquireHostedFileLock, assertSafeHostedPath, hostedAbsolutePathSchema, 
 import { mkdirSync, existsSync, lstatSync, realpathSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { classifyCodexErrorInfo, classifyExecutorServiceError, createEnvelope, executorFailureWire, isMeaningfulSessionMessage, normalizeActivityTimestamp, readDotGlobalInstructions, type DotGlobalInstructions } from '@slopus/happy-wire';
+import { createNodeDotKvOpenCrypto } from '../api/dotKvCrypto';
 import { readCodexModelCatalog } from './discoverModels';
 import { CodexAppServerClient, CodexRpcError, CodexTurnSpeedError } from './codexAppServerClient';
 import { ApiClient } from '../api/api';
@@ -1146,9 +1147,38 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
         mkdirSync(join(dir, 'workspace'), { recursive: true, mode: 0o700 });
         const modelsFile = join(dir, 'models.json');
         let models: HostedModelOption[] = [];
+        const readKvRecipientKeys = (): Uint8Array[] => {
+            const keys: Uint8Array[] = [new Uint8Array(key)];
+            const seen = new Set<string>([key.toString('base64')]);
+            const addBase64 = (raw: unknown) => {
+                if (typeof raw !== 'string' || !raw || seen.has(raw)) return;
+                const buf = Buffer.from(raw, 'base64');
+                if (buf.length !== 32) return;
+                seen.add(raw);
+                keys.push(new Uint8Array(buf));
+            };
+            addBase64(credentials?.encryption?.machineKey);
+            for (const name of process.platform === 'win32' ? ['testloop-sessions.json', 'sessions.json'] : ['sessions.json']) {
+                const file = join(config.happyHome, name);
+                if (!existsSync(file)) continue;
+                try {
+                    const cache = readPrivate(file);
+                    if (cache?.sessions && typeof cache.sessions === 'object') {
+                        for (const entry of Object.values(cache.sessions as Record<string, any>)) {
+                            if (entry && entry.encryptionVariant === 'dataKey') addBase64(entry.encryptionKey);
+                        }
+                    }
+                } catch {}
+            }
+            return keys;
+        };
         const readGlobalInstructions = async () => {
             try {
-                return await readDotGlobalInstructions(config.serverUrl, credentials.token, AbortSignal.timeout(5000));
+                const crypto = createNodeDotKvOpenCrypto({ recipientKeys: readKvRecipientKeys() });
+                return await readDotGlobalInstructions(config.serverUrl, credentials.token, AbortSignal.timeout(5000), {
+                    crypto,
+                    requireEncrypted: process.env.DOT_STRICT_KV_E2EE === '1',
+                });
             } catch {
                 throw Error('hosted_global_instructions_unavailable');
             }

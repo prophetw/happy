@@ -2281,7 +2281,14 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
     // ttlMs=0 ensures saving a default permission (e.g. switching back to Workspace)
     // takes effect on the very next dispatch while still falling back on transient errors.
     const dispatchModels = options.automation
-        ? createDotDispatchModelsReader({ machineId, serverUrl: () => relayTransportUrl(configuration.serverUrl, credentials.token), token: () => credentials.token, ttlMs: 0 })
+        ? createDotDispatchModelsReader({
+            machineId,
+            serverUrl: () => relayTransportUrl(configuration.serverUrl, credentials.token),
+            token: () => credentials.token,
+            recipientKeys: () => credentials.encryption.type === 'dataKey' ? [credentials.encryption.machineKey] : [],
+            ownerSecretKey: () => credentials.encryption.type === 'legacy' ? credentials.encryption.secret : undefined,
+            ttlMs: 0,
+        })
         : undefined;
     // Set RPC handlers
     const localAutomationControl = createAutomationControl({

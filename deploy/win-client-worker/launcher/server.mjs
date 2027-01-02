@@ -351,6 +351,19 @@ function mergeLauncherConfig(prev, patch, pkgDefaults, overrides = {}) {
   }
   const fallbackRelayPath = normalizePathPrefix(hasRelayPath ? patch.relayPath : (prev.relayPath ?? '/home-relay')) || '/home-relay';
 
+  // Unified serverOrigin derives remoteOrigin, formalWebUrl, relayURL and controlEndpoint together
+  // so Relay and Control can never drift half-switched.
+  if (Object.prototype.hasOwnProperty.call(patch, 'serverOrigin') && patch.serverOrigin !== undefined) {
+    if (typeof patch.serverOrigin !== 'string') throw new Error('serverOrigin must be a string');
+    const unified = normalizeOrigin(patch.serverOrigin);
+    patch = {
+      ...patch,
+      remoteOrigin: unified,
+      relayURL: `${unified}${fallbackRelayPath}`,
+      formalWebUrl: `${unified}/`,
+    };
+  }
+
   const hasRelayURL = Object.prototype.hasOwnProperty.call(patch, 'relayURL') && patch.relayURL !== undefined;
   const hasRelayUrl = Object.prototype.hasOwnProperty.call(patch, 'relayUrl') && patch.relayUrl !== undefined;
   const hasRemoteOrigin = Object.prototype.hasOwnProperty.call(patch, 'remoteOrigin') && patch.remoteOrigin !== undefined;
@@ -1281,8 +1294,8 @@ function renderOnboardingHtml(cfg, localOrigin) {
 <main>
   <section class="card">
     <header><b aria-hidden="true">H</b>Happy <span id="badge">未配对</span></header>
-    <h1 id="heading">连接这台电脑</h1>
-    <p id="intro">用你的 Happy 账号确认一次，配对和本机 Dot 授权将自动完成。</p>
+    <h1 id="heading">将这台电脑接入为纯 Worker</h1>
+    <p id="intro">默认作为纯执行机（Worker）接入已有站点工作台，避免重复创建孤立工作台。仅在你明确选择时才在本机初始化独立 Dot 工作台。</p>
     <button id="btnPair" onclick="startPair()" disabled>配对这台电脑</button>
     <div id="pairStatus" class="msg" role="status"></div>
     <div id="model" hidden>
@@ -1310,16 +1323,21 @@ function renderOnboardingHtml(cfg, localOrigin) {
     <div id="msg4" class="msg" role="status"></div>
     <div id="pairedActions" hidden>
       <div class="row">
-        <button id="btnRetryActivate" onclick="retryActivateDot()" hidden>重试连接</button>
-        <button id="btnEnableDot" onclick="maybeAutoEnter(true)" hidden>重新进入工作台</button>
-        <button class="secondary" onclick="finishWorkerOnly()">仅使用本机服务</button>
+        <button id="btnJoinPureWorker" onclick="finishWorkerOnly()">作为纯 Worker 接入已有站点（默认推荐）</button>
+        <button id="btnCreateLocalWorkbench" class="secondary" onclick="explicitCreateLocalWorkbench()">在本机新建独立 Dot 工作台（高级）</button>
+      </div>
+      <div class="row">
+        <button id="btnRetryActivate" onclick="retryActivateDot()" hidden>重试授权</button>
+        <button id="btnUnbind" class="secondary" onclick="unbindThisWorker()">停用并解绑本机 Worker</button>
       </div>
     </div>
     <details id="advancedSite">
       <summary>站点与工作目录</summary>
-      <label>正式 Happy Web 地址</label>
+      <label>统一站点根地址（自动派生 Web / Relay / Control，避免半切）</label>
+      <input id="serverOrigin" type="text" value="${esc(cfg.remoteOrigin || '')}" placeholder="https://your-host.tailnet.ts.net" />
+      <label>正式 Happy Web 地址（可选覆盖）</label>
       <input id="formalWebUrl" type="text" value="${esc(resolveFormalWebUrl(cfg))}" placeholder="https://your-domain:7100/happy/" />
-      <label>Relay 地址</label>
+      <label>Relay 地址（可选覆盖）</label>
       <input id="relayUrl" type="text" value="${esc(effectiveRelay)}" placeholder="https://your-domain:7100/home-relay/" />
       <label>本机授权工作目录（不会自动改成其他目录）</label>
       <input id="projectDir" type="text" value="${esc(cfg.windowsProjectDir)}" placeholder="例如 D:\\happy-workspace" />
@@ -1369,9 +1387,12 @@ function renderSteps(data) {
   const approved = activationApproved || enrollmentApproved(st);
   const needsModel = paired && approved && !modelReady(st);
   $('badge').textContent = paired ? '已配对' : '未配对';
-  $('heading').textContent = !paired ? '连接这台电脑' : needsModel ? '连接你的模型' : '正在连接工作台';
-  $('intro').textContent = !paired ? '用你的 Happy 账号确认一次，配对和本机 Dot 授权将自动完成。'
-    : needsModel ? '已完成配对。登录 Codex 或使用已有的 API Key 即可继续。' : '这台电脑已连接你的账号，无需重复配对。';
+  $('heading').textContent = !paired ? '将这台电脑接入为纯 Worker' : needsModel ? '连接你的模型' : '已配对：默认纯 Worker 接入';
+  $('intro').textContent = !paired
+    ? '默认作为纯执行机（Worker）接入已有站点工作台，不会自动另建第二个工作台。'
+    : needsModel
+      ? '已完成配对。登录 Codex 或使用已有的 API Key 后即可作为纯 Worker 接活。'
+      : '这台电脑已连接你的账号。默认作为纯 Worker 接入已有站点；只有明确点击下方高级选项才在本机新建工作台。';
   $('btnPair').hidden = paired;
   $('btnPair').disabled = pairStarting || !data.config?.remoteOrigin || !latestFormal;
   $('advancedSite').hidden = paired;
@@ -1379,7 +1400,6 @@ function renderSteps(data) {
   $('model').hidden = !needsModel;
   $('pairedActions').hidden = !paired || activating || entering;
   $('btnRetryActivate').hidden = !lastActivationFailed || lastActivationFailed === 'DOT_APPROVAL_REVOKED';
-  $('btnEnableDot').hidden = !approved || needsModel;
 }
 
 async function refresh(probe, confirmed) {
@@ -1396,13 +1416,11 @@ async function refresh(probe, confirmed) {
     }
     const st = data.worker.status;
     setMsg('pairStatus', '');
-    if (enrollmentApproved(st) || activationApproved) {
-      void maybeAutoEnter(false);
-    } else if (!activating && !lastActivationKey) {
-      // Only the completion of this request can lift a previous revocation.
-      const pairedHere = confirmed?.status === 'paired' && confirmed.userID === st.userID
-        && confirmed.machineID === st.machineID;
-      void activateDot({ pairingConfirmed: pairedHere });
+    // V1.0: New computer defaults to pure Worker joining existing site; never auto-create a local Dot workbench.
+    if (data.localHost && data.localHost.workspaceId && (enrollmentApproved(st) || activationApproved)) {
+      setMsg('msg4', '检测到本机已有独立 Dot 工作台，可点击接入或继续使用已有站点。');
+    } else {
+      setMsg('msg4', '已配对。点击「作为纯 Worker 接入已有站点」即可加入中心工作台，不会另建第二个工作台。');
     }
   } catch {
     setMsg('pairStatus', '暂时无法连接本机服务，请从托盘重启服务。', true);
@@ -1473,18 +1491,27 @@ async function startPair() {
 async function saveInstance() {
   setMsg('msg1', '正在保存并检测连通性…');
   try {
+    const unifiedOrigin = (document.getElementById('serverOrigin')?.value || '').trim();
+    const payload = unifiedOrigin
+      ? {
+          serverOrigin: unifiedOrigin,
+          windowsProjectDir: document.getElementById('projectDir').value.trim(),
+        }
+      : {
+          formalWebUrl: document.getElementById('formalWebUrl').value.trim(),
+          relayURL: document.getElementById('relayUrl').value.trim(),
+          windowsProjectDir: document.getElementById('projectDir').value.trim(),
+        };
     const res = await fetch('/api/local/config', {
       method: 'POST', headers: LOCAL_HDR,
-      body: JSON.stringify({
-        formalWebUrl: document.getElementById('formalWebUrl').value.trim(),
-        relayURL: document.getElementById('relayUrl').value.trim(),
-        windowsProjectDir: document.getElementById('projectDir').value.trim(),
-      }),
+      body: JSON.stringify(payload),
     });
     const data = await res.json();
     if (!res.ok) { setMsg('msg1', '保存失败：' + (data.error || res.status), true); return; }
     latestFormal = data.config.formalWebUrl || latestFormal;
-    setMsg('msg1', '已保存。');
+    if (document.getElementById('formalWebUrl') && data.config.formalWebUrl) document.getElementById('formalWebUrl').value = data.config.formalWebUrl;
+    if (document.getElementById('relayUrl') && data.config.relayURL) document.getElementById('relayUrl').value = data.config.relayURL;
+    setMsg('msg1', '已保存（Web / Relay / Control 已统一指向同一站点）。');
     await refresh(true);
   } catch (e) { setMsg('msg1', '保存失败：' + (e && e.message || e), true); }
 }
@@ -1620,14 +1647,44 @@ async function activateDot({ pairingConfirmed }) {
     renderSteps(currentData || {});
   }
 }
+async function explicitCreateLocalWorkbench() {
+  if (activating || entering) return;
+  const st = currentData && currentData.worker && currentData.worker.status;
+  if (!st || !st.paired) return;
+  if (!enrollmentApproved(st) && !activationApproved) {
+    await activateDot({ pairingConfirmed: false });
+    if (!activationApproved && !enrollmentApproved(currentData?.worker?.status)) return;
+  }
+  await maybeAutoEnter(true);
+}
+async function unbindThisWorker() {
+  if (entering) return;
+  setMsg('msg4', '正在核对在途任务并停用解绑本机 Worker…');
+  try {
+    const res = await fetch('/api/local/unbind', { method: 'POST', headers: LOCAL_HDR, body: JSON.stringify({}) });
+    const data = await res.json();
+    if (data.status === 'blocked_inflight') {
+      setMsg('msg4', '存在运行中任务子进程，未强制解绑；请先等待任务结束或在控制台确认取消后再解绑。', true);
+      return;
+    }
+    if (data.status === 'unconfirmed') {
+      setMsg('msg4', '旧站连接部分失联，已标为「未确认解绑」并清理本机配对；请按需轮换外部 API Key / Git 凭据，切勿自动重试未知任务。', true);
+    } else {
+      setMsg('msg4', '已完成停用并解绑（已关自启、撤旧授权并清本机配对）。');
+    }
+    await refresh(true);
+  } catch {
+    setMsg('msg4', '解绑请求失败，请检查本机服务状态。', true);
+  }
+}
 async function maybeAutoEnter(force) {
-  if (entering || autoEntered) return;
+  if (!force || entering || autoEntered) return;
   const data = currentData;
   const st = data && data.worker && data.worker.status;
   if (!st || !st.paired) return;
   if (!enrollmentApproved(st) && !activationApproved) return;
   if (!modelReady(st)) {
-    if (!force) setMsg('msg3', '配对与 Dot 授权已完成。请完成 Codex 登录或模型配置后自动进入正式站点。');
+    setMsg('msg3', '请先完成 Codex 登录或模型配置后再初始化本机工作台。');
     return;
   }
   if (data.launcherIntent && data.launcherIntent.workerDesired === 'stopped') {
@@ -1636,10 +1693,10 @@ async function maybeAutoEnter(force) {
   }
   entering = true;
   renderSteps(data);
-  setMsg('msg4', '正在启动本机 Worker 与 Dot 工作台…');
+  setMsg('msg4', '正在按明确选择初始化本机独立 Dot 工作台…');
   try {
     const res = await fetch('/api/local/dot/start', {
-      method: 'POST', headers: LOCAL_HDR, body: JSON.stringify({ account: st.userID }),
+      method: 'POST', headers: LOCAL_HDR, body: JSON.stringify({ account: st.userID, explicitCreateWorkbench: true }),
     });
     const out = await res.json();
     if (!res.ok || !out.ok) {
@@ -3087,6 +3144,10 @@ const server = http.createServer(async (req, res) => {
       if (pathname === '/api/local/dot/start') {
         if (typeof account !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(account) ||
             !worker?.paired || worker.userID !== account) throw Error('DOT_PAIR_REQUIRED');
+        const hasExistingWorkbench = hasExistingLocalDotState(cfg);
+        if (!hasExistingWorkbench && body?.explicitCreateWorkbench !== true) {
+          throw Error('LOCAL_WORKBENCH_EXPLICIT_OPT_IN_REQUIRED');
+        }
         const currentIntent = launcherIntent;
         if (expectedIntent && (expectedIntent.workerDesired !== currentIntent.workerDesired || expectedIntent.updatedAt !== currentIntent.updatedAt))
           throw Error('DOT_INTENT_CHANGED');
@@ -3125,7 +3186,7 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 200, { ok: true, executor, ...started });
       }
     } catch (err) {
-      const error = err.message.match(/FORBIDDEN_ORIGIN|STATE_ACL_EPERM|UNSUPPORTED_EXECUTOR|EXECUTOR_NOT_INSTALLED:[a-z]+|DOT_(?:INTENT_CHANGED|ACCOUNT_CHANGED|PAIR_REQUIRED|APPROVAL_REQUIRED|CODEX_REQUIRED)/)?.[0];
+      const error = err.message.match(/FORBIDDEN_ORIGIN|STATE_ACL_EPERM|LOCAL_WORKBENCH_EXPLICIT_OPT_IN_REQUIRED|UNSUPPORTED_EXECUTOR|EXECUTOR_NOT_INSTALLED:[a-z]+|DOT_(?:INTENT_CHANGED|ACCOUNT_CHANGED|PAIR_REQUIRED|APPROVAL_REQUIRED|CODEX_REQUIRED)/)?.[0];
       sendJson(res, error === 'FORBIDDEN_ORIGIN' ? 403 : 400, { ok: false, error: error || 'DOT_START_FAILED' });
     }
     return;
@@ -3139,6 +3200,33 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 200, { ok: true, output });
     } catch (err) {
       sendJson(res, err.message === 'FORBIDDEN_ORIGIN' ? 403 : 400, { error: err.message, errorCode: extractBootstrapErrorCode(err.message) });
+    }
+    return;
+  }
+
+  if (pathname === '/api/local/unbind' && req.method === 'POST') {
+    try {
+      assertLocalMutationOrigin(req, localOrigin, listenPort);
+      if (req.headers.origin && req.headers['x-happy-local'] !== '1') {
+        throw new Error('FORBIDDEN_ORIGIN');
+      }
+      const body = await readJsonBody(req).catch(() => ({}));
+      const unbindArgs = ['unbind'];
+      if (body?.cancelInFlight === true) unbindArgs.push('--cancel-inflight');
+      if (body?.dryRun === true) unbindArgs.push('--dry-run');
+      const { stdout } = await runWorkerBootstrap(cfg, unbindArgs, 45000);
+      let parsed = { ok: true, status: 'unconfirmed' };
+      try {
+        const lastLine = stdout.trim().split(/\r?\n/).filter(Boolean).at(-1);
+        if (lastLine) parsed = JSON.parse(lastLine);
+      } catch {}
+      if (parsed.status !== 'blocked_inflight' && !body?.dryRun) {
+        writeLauncherIntent('stopped', 'api-unbind');
+        writeConfig({ setupCompleted: false }, { port: listenPort });
+      }
+      sendJson(res, parsed.status === 'blocked_inflight' ? 409 : 200, parsed);
+    } catch (err) {
+      sendJson(res, err.message === 'FORBIDDEN_ORIGIN' ? 403 : 400, { ok: false, error: err.message });
     }
     return;
   }

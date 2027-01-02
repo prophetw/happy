@@ -2889,6 +2889,170 @@ async function cmdFactoryReset(cfg) {
   process.stdout.write(JSON.stringify({ ok: true, reset: true, cleared }) + '\n');
 }
 
+async function cmdUnbind(cfg, { cancelInFlight = false, dryRun = false } = {}) {
+  const stateDir = ensurePrivateStateDir(cfg);
+  const happyHome = join(stateDir, 'happy');
+  const access = await readPrivateJson(join(happyHome, 'access.key'));
+  const enrollment = await readPrivateJson(join(stateDir, 'enrollment.json'));
+  const workerCfg = await readPrivateJson(join(stateDir, 'worker.json'));
+  const endpoint = workerCfg?.endpoint || cfg.controlEndpoint || (cfg.remoteOrigin ? `${cfg.remoteOrigin}${cfg.controlPath || '/happy-control'}/v1` : null);
+  const relayURL = access?.serverUrl || cfg.relayURL || (cfg.remoteOrigin ? `${cfg.remoteOrigin}${cfg.relayPath || '/home-relay'}` : null);
+  const workerID = workerCfg?.registration?.id || enrollment?.registration?.id || cfg.workerID || null;
+  const staticWorker = Boolean(workerID && !enrollment?.id);
+
+  // 1. Check in-flight tasks & running child processes.
+  const inFlight = [];
+  const procDir = join(happyHome, 'sessions.json.processes');
+  if (existsSync(procDir)) {
+    for (const file of readdirSync(procDir)) {
+      if (!file.endsWith('.json')) continue;
+      const data = await readPrivateJson(join(procDir, file));
+      const pid = Number(data?.pid ?? data?.hostPid ?? data?.metadata?.hostPid);
+      if (Number.isInteger(pid) && pid > 0 && isPidAlive(pid)) {
+        inFlight.push({ id: String(data?.sessionID || file.replace(/\.json$/, '')), pid, state: 'running_process' });
+      }
+    }
+  }
+  if (inFlight.length > 0 && !cancelInFlight) {
+    const out = {
+      ok: false,
+      status: 'blocked_inflight',
+      inFlightTasks: inFlight,
+      message: '检测到运行中的任务子进程，未强制中断；请先确认任务状态或传 cancelInFlight=true。',
+    };
+    process.stdout.write(JSON.stringify(out) + '\n');
+    return;
+  }
+  if (dryRun) {
+    process.stdout.write(JSON.stringify({ ok: true, status: 'confirmed', dryRun: true, inFlightTasks: inFlight, endpoint, relayURL, staticWorker }) + '\n');
+    return;
+  }
+
+  // 2. Stop worker daemon & owned dots, and stop cancelled child tasks if explicitly confirmed.
+  await cmdStopWorker(cfg);
+  const remainingPids = [];
+  for (const item of inFlight) {
+    try { process.kill(item.pid, 'SIGTERM'); } catch {}
+    if (isPidAlive(item.pid)) remainingPids.push(item.pid);
+  }
+
+  // 3. Disable Windows HKCU Run autostart if on Windows.
+  let autostartDisabled = false;
+  if (IS_WIN) {
+    try {
+      execFileSync('reg.exe', ['delete', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run', '/v', 'HappyClientWorker', '/f'], { stdio: 'ignore', timeout: 5000 });
+      autostartDisabled = true;
+    } catch {
+      autostartDisabled = true; // entry absent
+    }
+  }
+
+  // 4. Revoke Control registration (dynamic) or delete grants (static).
+  const grantsDeleted = [];
+  const grantsFailed = [];
+  let enrollmentRevoked = 'skipped';
+  let controlStatus = 'skipped';
+  if (endpoint && access?.token) {
+    const base = endpoint.replace(/\/+$/, '');
+    let reachable = true;
+    if (enrollment?.id) {
+      try {
+        const res = await fetch(`${base}/workers/registrations/${encodeURIComponent(enrollment.id)}/revoke`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${access.token}`, 'Content-Type': 'application/json' },
+          body: '{}',
+          redirect: 'error',
+          signal: AbortSignal.timeout(8000),
+        });
+        if (res.ok || res.status === 404) enrollmentRevoked = 'revoked';
+        else if (res.status === 409) enrollmentRevoked = 'static_immutable';
+        else enrollmentRevoked = 'unconfirmed';
+      } catch {
+        reachable = false;
+        enrollmentRevoked = 'unconfirmed';
+      }
+    } else if (staticWorker) {
+      enrollmentRevoked = 'static_immutable';
+    }
+    if (reachable) {
+      try {
+        const listRes = await fetch(`${base}/connections`, {
+          headers: { Authorization: `Bearer ${access.token}` },
+          redirect: 'error',
+          signal: AbortSignal.timeout(8000),
+        });
+        if (listRes.ok) {
+          const payload = await listRes.json().catch(() => null);
+          const items = Array.isArray(payload?.data) ? payload.data : (Array.isArray(payload?.connections) ? payload.connections : []);
+          for (const conn of items) {
+            const grantID = conn?.id ?? conn?.grantID;
+            const connWorker = conn?.workerID ?? conn?.workerId ?? conn?.scope?.workerID;
+            if (!grantID || (workerID && connWorker && connWorker !== workerID)) continue;
+            try {
+              const delRes = await fetch(`${base}/connections/${encodeURIComponent(String(grantID))}`, {
+                method: 'DELETE',
+                headers: { Authorization: `Bearer ${access.token}` },
+                redirect: 'error',
+                signal: AbortSignal.timeout(8000),
+              });
+              if (delRes.ok || delRes.status === 404) grantsDeleted.push(String(grantID));
+              else grantsFailed.push(String(grantID));
+            } catch {
+              grantsFailed.push(String(grantID));
+            }
+          }
+        } else if (listRes.status !== 404) {
+          reachable = false;
+        }
+      } catch {
+        reachable = false;
+      }
+    }
+    controlStatus = reachable && grantsFailed.length === 0 && enrollmentRevoked !== 'unconfirmed' ? 'confirmed' : 'unconfirmed';
+  }
+
+  // 5. Check Relay reachability & clear local old-site pairing credentials (preserving projects/code!).
+  let relayStatus = 'skipped';
+  if (relayURL && access?.token) {
+    try {
+      const r = await fetch(`${relayURL.replace(/\/+$/, '')}/v1/account/profile`, {
+        headers: { Authorization: `Bearer ${access.token}` },
+        redirect: 'error',
+        signal: AbortSignal.timeout(8000),
+      });
+      relayStatus = r.ok ? 'confirmed' : 'unconfirmed';
+    } catch {
+      relayStatus = 'unconfirmed';
+    }
+  }
+  for (const rel of ['enrollment.json', 'registration.json', 'worker.json', 'owner.json', 'dot-enabled.json', 'dot-status.json']) {
+    rmSync(join(stateDir, rel), { force: true });
+  }
+  rmSync(join(happyHome, 'access.key'), { force: true });
+
+  const status = remainingPids.length === 0 && controlStatus !== 'unconfirmed' && relayStatus !== 'unconfirmed'
+    ? 'confirmed'
+    : 'unconfirmed';
+  const result = {
+    ok: true,
+    status,
+    checkedAt: new Date().toISOString(),
+    autostartDisabled,
+    remainingChildPids: remainingPids,
+    controlConnection: { endpoint, workerID, staticWorker, enrollmentRevoked, grantsDeleted, grantsFailed, status: controlStatus },
+    relayConnection: { relayURL, status: relayStatus, localCredentialsCleared: true },
+    unknownTasksPendingManualReconcile: inFlight,
+    credentialsToRotateIfOldHostUnreachable: [
+      '模型 API Key（OPENAI_API_KEY / 供应商密钥）',
+      'Git 推送凭据 / SSH Key / PAT',
+      '旧站可能留存的外部 REST / MCP 服务令牌',
+    ],
+  };
+  await writePrivate(join(stateDir, 'last-unbind-receipt.json'), JSON.stringify(result, null, 2) + '\n');
+  logEvent('WORKER_UNBIND', { status });
+  process.stdout.write(JSON.stringify(result) + '\n');
+}
+
 const { cmd, flags } = parseArgs(process.argv.slice(2));
 try {
   if (!flags.config) throw new Error('CONFIG_FLAG_REQUIRED');
@@ -2914,8 +3078,9 @@ try {
   else if (cmd === 'worker-status') await cmdWorkerStatus(cfg);
   else if (cmd === 'stop-dots' && IS_WIN) await stopOwnedHostedDotsSafely(ensurePrivateStateDir(cfg));
   else if (cmd === 'stop-worker') await cmdStopWorker(cfg);
+  else if (cmd === 'unbind') await cmdUnbind(cfg, { cancelInFlight: Boolean(flags['cancel-inflight']), dryRun: Boolean(flags['dry-run']) });
   else if (cmd === 'factory-reset') await cmdFactoryReset(cfg);
-  else throw new Error('Usage: worker-bootstrap.mjs <init|probe|repair-acl|web-pair|activate-dot|enroll|set-model-key|list-providers|save-provider|bind-provider|delete-provider|test-provider|pair|run|worker-status|stop-worker|factory-reset> --config <path>');
+  else throw new Error('Usage: worker-bootstrap.mjs <init|probe|repair-acl|web-pair|activate-dot|enroll|set-model-key|list-providers|save-provider|bind-provider|delete-provider|test-provider|pair|run|worker-status|stop-worker|unbind|factory-reset> --config <path>');
 } catch (err) {
   logEvent('ERROR', { message: err?.message || String(err) });
   process.stderr.write((err?.stack || String(err)) + '\n');

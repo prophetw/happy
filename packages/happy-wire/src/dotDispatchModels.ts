@@ -1,4 +1,10 @@
 import { z } from 'zod';
+import {
+    decodeBase64Bytes,
+    isEncryptedDotKvBytes,
+    openEncryptedDotKvValue,
+    type DotKvReadOptions,
+} from './dotKvEncryption';
 
 /** Model picks and visibility belong to the account. Machines retain only
  * their own permission restrictions and explicit executor approvals. */
@@ -307,13 +313,35 @@ export function dotDispatchModelsHasHiding(policy: DotDispatchModelsPolicy | und
 }
 
 function decodeRecord(value: string): unknown {
-    const bytes = Uint8Array.from(atob(value), char => char.charCodeAt(0));
+    const bytes = decodeBase64Bytes(value);
+    if (isEncryptedDotKvBytes(bytes)) throw Error('dot_kv_decryption_failed');
     if (bytes.byteLength > DOT_DISPATCH_MODELS_MAX_BYTES) throw Error('dot_dispatch_models_read_failed');
-    return JSON.parse(new TextDecoder().decode(bytes));
+    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+}
+
+async function decodeRecordAsync(key: string, value: string, options?: DotKvReadOptions): Promise<unknown> {
+    if (!options?.crypto && options?.requireEncrypted !== true) {
+        return decodeRecord(value);
+    }
+    return openEncryptedDotKvValue({
+        key,
+        encoded: value,
+        crypto: options?.crypto,
+        requireEncrypted: options?.requireEncrypted,
+        maxPlainBytes: DOT_DISPATCH_MODELS_MAX_BYTES,
+    });
 }
 
 export function decodeDotDispatchModels(value: string): DotDispatchModelsPolicy {
     return dotDispatchModelsPolicySchema.parse(decodeRecord(value));
+}
+
+export async function decodeDotDispatchModelsEncrypted(
+    key: string,
+    value: string,
+    options: DotKvReadOptions,
+): Promise<DotDispatchModelsPolicy> {
+    return dotDispatchModelsPolicySchema.parse(await decodeRecordAsync(key, value, options));
 }
 
 const bulkRecords = z.object({ values: z.array(z.object({
@@ -328,6 +356,7 @@ export async function readDotDispatchModels(
     token: string,
     signal: RequestInit['signal'],
     machineId?: string,
+    options?: DotKvReadOptions,
 ): Promise<DotDispatchModelsRecord> {
     const keys = [DOT_DISPATCH_MODELS_KEY, DOT_DISPATCH_DEFAULTS_KEY];
     const machineKey = machineId === undefined ? undefined : dotDispatchMachineKey(machineId);
@@ -342,20 +371,22 @@ export async function readDotDispatchModels(
     const response = await fetch(`${serverUrl.replace(/\/$/, '')}/v1/kv/bulk`, request);
     if (!response.ok) throw Error('dot_dispatch_models_read_failed');
     const text = await response.text();
-    if (text.length > 1.5 * keys.length * DOT_DISPATCH_MODELS_MAX_BYTES) throw Error('dot_dispatch_models_read_failed');
+    if (text.length > 2 * keys.length * DOT_DISPATCH_MODELS_MAX_BYTES) throw Error('dot_dispatch_models_read_failed');
     const { values } = bulkRecords.parse(JSON.parse(text));
     if (values.some(row => !keys.includes(row.key)) || new Set(values.map(row => row.key)).size !== values.length) {
         throw Error('dot_dispatch_models_read_failed');
     }
     const machine = machineKey ? values.find(row => row.key === machineKey) : undefined;
-    const override = machine && dotDispatchModelsPolicySchema.nullable().parse(decodeRecord(machine.value));
+    const override = machine && dotDispatchModelsPolicySchema.nullable().parse(await decodeRecordAsync(machine.key, machine.value, options));
     const visibility = values.find(row => row.key === DOT_DISPATCH_MODELS_KEY);
     const defaults = values.find(row => row.key === DOT_DISPATCH_DEFAULTS_KEY);
-    const policy = visibility ? decodeDotDispatchModels(visibility.value) : { version: 1 as const, agents: [] as DotDispatchModelsAgent[] };
+    const policy = visibility
+        ? dotDispatchModelsPolicySchema.parse(await decodeRecordAsync(visibility.key, visibility.value, options))
+        : { version: 1 as const, agents: [] as DotDispatchModelsAgent[] };
     // An account preference must never authorize installed CLIs on every machine.
     if (policy.agents.some(row => row.approvedModes || row.disabled)) throw Error('dot_dispatch_machine_policy_required');
     if (defaults) {
-        for (const row of modelDefaults.parse(decodeRecord(defaults.value)).agents) {
+        for (const row of modelDefaults.parse(await decodeRecordAsync(defaults.key, defaults.value, options)).agents) {
             const existing = policy.agents.find(item => item.agent === row.agent);
             if (existing) Object.assign(existing, row);
             else policy.agents.push({ ...row, hiddenModels: [], hiddenEfforts: {}, hiddenPermissionModes: [] });

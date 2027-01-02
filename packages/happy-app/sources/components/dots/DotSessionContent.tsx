@@ -61,7 +61,7 @@ import { ToolCallRendererContext, type ToolCallRenderer } from '@/components/too
 import { dotMemoryHint, type DotMemoryTarget } from '@/utils/dotMemoryTool';
 import { DotClipBody, DotClipContext } from './DotClipBody';
 import { DotClipMenu } from './DotClipMenu';
-import { clipLabels, quoteClip, type ClipAction, type ClipSource } from '@/sync/dotClip';
+import { buildClipSourceSnapshot, clipLabels, quoteClip, type ClipAction, type ClipSource } from '@/sync/dotClip';
 import { readDotsWorkspace } from '@/sync/dotsWorkspaceRead';
 import * as Clipboard from 'expo-clipboard';
 import { writeDotPlan, noteDisplayTitle } from '@/sync/dotPlans';
@@ -810,7 +810,9 @@ export function DotSessionContent({ session, metadata, active, children, search,
             await sync.ensureSessionReady(source.sessionId).catch(() => undefined);
             if (!memoryIsCurrent()) return;
             if (!storage.getState().sessions[source.sessionId]) {
-                setNotice('原会话暂时不可用，已保留摘录。');
+                setNotice(source.archiveHint
+                    ? `原文见离线备份（${source.archiveHint}），已保留独立摘录。`
+                    : '原文见离线备份（原会话暂时不可用，已保留摘录）。');
                 return;
             }
         }
@@ -826,7 +828,9 @@ export function DotSessionContent({ session, metadata, active, children, search,
         const found = await sync.ensureSessionMessage(source.sessionId, source.id).catch(() => false);
         if (!memoryIsCurrent()) return;
         if (!found) {
-            setNotice('原消息缺失或暂时不可用，已保留摘录。');
+            setNotice(source.archiveHint
+                ? `原文见离线备份（${source.archiveHint}），已保留独立摘录。`
+                : '原文见离线备份（原消息缺失或暂时不可用，已保留摘录）。');
             return;
         }
         router.push({ pathname: '/session/[id]/message/[messageId]', params: { id: source.sessionId, messageId: source.id } });
@@ -1137,7 +1141,7 @@ export function DotSessionContent({ session, metadata, active, children, search,
         if (text.length > 40000) { setNotice('选文超过 40000 字符，请缩短后再保存。'); return; }
         const id = randomUUID();
         if (label === '存随记') {
-            setNoteClip({ binding: memoryBinding, id, title, text, source });
+            setNoteClip({ binding: memoryBinding, id, title, text, source: buildClipSourceSnapshot(source, text) });
             return;
         }
         void runClipWrite(async () => {

@@ -16,6 +16,7 @@ export function accountRoutes(app: Fastify) {
         const user = await db.account.findUniqueOrThrow({
             where: { id: userId },
             select: {
+                publicKey: true,
                 firstName: true,
                 lastName: true,
                 username: true,
@@ -26,6 +27,7 @@ export function accountRoutes(app: Fastify) {
         const connectedVendors = new Set((await db.serviceAccountToken.findMany({ where: { accountId: userId } })).map(t => t.vendor));
         return reply.send({
             id: userId,
+            publicKey: user.publicKey,
             timestamp: Date.now(),
             firstName: user.firstName,
             lastName: user.lastName,

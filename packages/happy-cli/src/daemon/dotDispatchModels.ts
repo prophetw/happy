@@ -1,4 +1,5 @@
 import { readDotDispatchModels, type DotDispatchModelsPolicy } from '@slopus/happy-wire';
+import { createNodeDotKvOpenCrypto } from '../api/dotKvCrypto';
 
 /**
  * Effective Dot dispatch policy for this daemon, read from the Happy KV store.
@@ -28,6 +29,9 @@ export function createDotDispatchModelsReader(deps: {
     machineId?: string;
     serverUrl: () => string;
     token: () => string;
+    recipientKeys?: () => readonly Uint8Array[];
+    ownerSecretKey?: () => Uint8Array | undefined;
+    requireEncrypted?: boolean;
     now?: () => number;
     ttlMs?: number;
     timeoutMs?: number;
@@ -42,7 +46,17 @@ export function createDotDispatchModelsReader(deps: {
         const serverUrl = deps.serverUrl().replace(/\/$/, ''), token = deps.token();
         let policy: DotDispatchModelsPolicy | undefined;
         try {
-            const result = await readDotDispatchModels(serverUrl, token, AbortSignal.timeout(timeoutMs), machineId);
+            const recipientKeys = deps.recipientKeys?.() ?? [];
+            const ownerSecretKey = deps.ownerSecretKey?.();
+            const hasCrypto = recipientKeys.length > 0 || Boolean(ownerSecretKey);
+            const requireEncrypted = deps.requireEncrypted ?? (process.env.DOT_STRICT_KV_E2EE === '1');
+            const options = hasCrypto || requireEncrypted
+                ? {
+                    crypto: hasCrypto ? createNodeDotKvOpenCrypto({ recipientKeys, ownerSecretKey }) : undefined,
+                    requireEncrypted,
+                }
+                : undefined;
+            const result = await readDotDispatchModels(serverUrl, token, AbortSignal.timeout(timeoutMs), machineId, options);
             policy = result.policy;
         } catch {
             // A cached selection remains useful for discovery, but cannot prove current approval.

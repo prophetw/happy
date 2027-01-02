@@ -193,6 +193,25 @@ export class Encryption {
         return this.machineDataKeys.get(machineId) ?? null;
     }
 
+    /** Copy of all known machine data keys for multi-recipient KV/file sealing. */
+    getAllMachineDataKeys(): Uint8Array[] {
+        return Array.from(this.machineDataKeys.values(), key => key.slice());
+    }
+
+    /** Copy of all known per-session data keys (workspaces & Dots) for authorized offline KV sealing. */
+    getAllSessionDataKeys(): Map<string, Uint8Array> {
+        const out = new Map<string, Uint8Array>();
+        for (const [id, key] of this.sessionDataKeys.entries()) {
+            out.set(id, key.slice());
+        }
+        return out;
+    }
+
+    /** Decrypt an owner-addressed X25519 box (e.g. Dot file v2 owner slot or HKE1 KV owner slot). */
+    decryptOwnerBox(encryptedBundle: Uint8Array): Uint8Array | null {
+        return decryptBox(encryptedBundle, this.contentKeyPair.privateKey);
+    }
+
     /**
      * Remove machine encryption from memory when the machine is deleted
      */

@@ -2,24 +2,32 @@ import { useFocusEffect } from '@react-navigation/native';
 import { useCallback, useMemo, useState } from 'react';
 import { z } from 'zod';
 import {
-    decodeDotGlobalInstructions,
-    decodeDotWorkerInstructions,
+    decodeDotGlobalInstructionsEncrypted,
+    decodeDotWorkerInstructionsEncrypted,
     DOT_GLOBAL_INSTRUCTIONS_KEY,
     DOT_WORKER_INSTRUCTIONS_KEY,
     dotGlobalInstructionsText,
     dotWorkerInstructionsText,
     readDotGlobalInstructions,
     readDotWorkerInstructions,
+    sealEncryptedDotKvValue,
     type DotGlobalInstructions,
+    type DotKvReadOptions,
     type DotWorkerInstructions,
 } from '@slopus/happy-wire';
-import { encodeBase64 } from '@/encryption/base64';
-import { encodeUTF8 } from '@/encryption/text';
+import {
+    collectAuthorizedDotKvRecipientKeys,
+    createAppDotKvOpenCrypto,
+    createAppDotKvSealCrypto,
+    getAppDotKvReadOptions,
+    shouldRequireStrictDotKvEncryption,
+} from './dotKvCrypto';
+import { sync } from './sync';
 
 type InstructionValue = { text: string; version: number };
 
 function useInstructionKV(
-    readFn: (server: string, token: string, signal: AbortSignal) => Promise<InstructionValue>,
+    readFn: (server: string, token: string, signal: AbortSignal, options?: DotKvReadOptions) => Promise<InstructionValue>,
     server: string,
     token: string | undefined,
 ) {
@@ -32,7 +40,8 @@ function useInstructionKV(
         let focused = true;
         const timer = setTimeout(() => controller.abort(), 8000);
         setResult(undefined);
-        readFn(scope.server, scope.token, controller.signal).then(
+        const readOptions = getAppDotKvReadOptions(sync.encryption);
+        readFn(scope.server, scope.token, controller.signal, readOptions).then(
             value => { if (focused) setResult({ scope, value }); },
             () => { if (focused) setResult({ scope, value: null }); },
         ).finally(() => clearTimeout(timer));
@@ -68,14 +77,25 @@ const conflictFor = <K extends string>(key: K) => z.object({
 async function saveInstructionKV<K extends string>(
     key: K,
     textSchema: z.ZodType<string>,
-    decodeFn: (raw: string) => string,
+    decodeFn: (raw: string, options: DotKvReadOptions) => Promise<string>,
     errorCode: string,
+    includeDotSessions: boolean,
     server: string,
     token: string,
     version: number,
     text: string,
 ): Promise<{ saved: boolean; current: InstructionValue }> {
-    const value = encodeBase64(encodeUTF8(JSON.stringify(textSchema.parse(text))));
+    const encryption = sync.encryption;
+    const open = createAppDotKvOpenCrypto(encryption);
+    if (!encryption || !open) throw Error(errorCode);
+    const parsedText = textSchema.parse(text);
+    const value = await sealEncryptedDotKvValue({
+        key,
+        value: parsedText,
+        ownerPublicKey: encryption.contentDataKey,
+        recipientKeys: collectAuthorizedDotKvRecipientKeys(encryption, { includeDotSessions }),
+        crypto: createAppDotKvSealCrypto(),
+    });
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 8000);
     try {
@@ -87,12 +107,14 @@ async function saveInstructionKV<K extends string>(
         });
         if (response.status === 409) {
             const [current] = conflictFor(key).parse(await response.json()).errors;
-            const currentText = current.value === null ? '' : decodeFn(current.value);
-            return { saved: currentText === text, current: { text: currentText, version: current.version } };
+            const currentText = current.value === null
+                ? ''
+                : await decodeFn(current.value, { crypto: open, requireEncrypted: shouldRequireStrictDotKvEncryption() });
+            return { saved: currentText === parsedText, current: { text: currentText, version: current.version } };
         }
         if (!response.ok) throw Error(errorCode);
         const [item] = savedFor(key).parse(await response.json()).results;
-        return { saved: true, current: { text, version: item.version } };
+        return { saved: true, current: { text: parsedText, version: item.version } };
     } finally { clearTimeout(timer); }
 }
 
@@ -100,8 +122,9 @@ export function saveDotGlobalInstructions(server: string, token: string, version
     return saveInstructionKV(
         DOT_GLOBAL_INSTRUCTIONS_KEY,
         dotGlobalInstructionsText,
-        decodeDotGlobalInstructions,
+        decodeDotGlobalInstructionsEncrypted,
         'dot_global_instructions_save_failed',
+        true,
         server,
         token,
         version,
@@ -114,8 +137,9 @@ export function saveDotWorkerInstructions(server: string, token: string, version
     return saveInstructionKV(
         DOT_WORKER_INSTRUCTIONS_KEY,
         dotWorkerInstructionsText,
-        decodeDotWorkerInstructions,
+        decodeDotWorkerInstructionsEncrypted,
         'dot_worker_instructions_save_failed',
+        false,
         server,
         token,
         version,

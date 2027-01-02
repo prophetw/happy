@@ -13,6 +13,8 @@ const credentialsDirectory = join(worker, 'credentials');
 const controlFile = join(setup, 'control-ready.json');
 const origin = process.env.DOT_INTERNAL_ORIGIN;
 const webOrigin = process.env.DOT_WEB_ORIGIN;
+const envPublicOrigin = (process.env.DOT_PUBLIC_ORIGIN || '').trim();
+const envEnableWorker = process.env.DOT_ENABLE_WORKER !== '0';
 const relayURL = `${origin}/home-relay`;
 const endpoint = `${origin}/happy-control/v1`;
 const workerID = 'single-host-worker';
@@ -25,6 +27,20 @@ process.umask(0o077);
 
 function report(code) {
     process.stdout.write(JSON.stringify({ event: 'dot-single-host', code }) + '\n');
+}
+
+function normalizePublicOrigin(raw) {
+    if (!raw) return '';
+    let parsed;
+    try {
+        parsed = new URL(raw);
+    } catch {
+        throw Error('INVALID_SETUP_ORIGIN');
+    }
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.search || parsed.hash || parsed.pathname !== '/') {
+        throw Error('INVALID_SETUP_ORIGIN');
+    }
+    return parsed.origin;
 }
 
 async function readJSON(path) {
@@ -57,14 +73,20 @@ async function waitForJSON(path) {
     return data;
 }
 
-async function accountProject(account) {
-    const { projectPath, userID, token, secret, apiKey } = account;
+async function validateSetupAccount(account) {
+    const { projectPath, userID, token, contentPublicKey, apiKey } = account;
+    const enableWorker = envEnableWorker && account.enableWorker !== false;
     if (typeof userID !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(userID)
-        || typeof projectPath !== 'string' || !projectPath.startsWith('/projects/')
-        || typeof token !== 'string' || !token || typeof secret !== 'string' || Buffer.from(secret, 'base64').length !== 32
+        || typeof token !== 'string' || !token
+        || typeof contentPublicKey !== 'string' || Buffer.from(contentPublicKey, 'base64').length !== 32
         || typeof apiKey !== 'string' || !apiKey) throw Error('INVALID_SETUP_ACCOUNT');
-    if (await realpath(projectPath) !== projectPath || !(await stat(projectPath)).isDirectory()) throw Error('INVALID_SETUP_PROJECT');
-    return projectPath;
+    let validatedProject = projectPath || '/projects/default';
+    if (enableWorker) {
+        if (typeof validatedProject !== 'string' || !validatedProject.startsWith('/projects/')) throw Error('INVALID_SETUP_PROJECT');
+        if (await realpath(validatedProject) !== validatedProject || !(await stat(validatedProject)).isDirectory()) throw Error('INVALID_SETUP_PROJECT');
+    }
+    const publicOrigin = normalizePublicOrigin(envPublicOrigin || account.publicOrigin || '');
+    return { projectPath: validatedProject, enableWorker, publicOrigin };
 }
 
 async function prepareIdentity() {
@@ -88,7 +110,15 @@ async function prepareIdentity() {
         keys: { worker: { encryptedPKCS8, passphraseCredential } } } };
 }
 
-async function startWorker(account, projectPath) {
+async function startWorker(account, projectPath, enableWorker) {
+    if (!enableWorker) {
+        report('WORKER_DISABLED');
+        await unlink(join(setup, 'worker.json')).catch(error => { if (error.code !== 'ENOENT') throw error; });
+        const stop = new AbortController();
+        for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => stop.abort());
+        await new Promise(resolve => stop.signal.aborted ? resolve() : stop.signal.addEventListener('abort', resolve, { once: true }));
+        return;
+    }
     process.env.HAPPY_HOME_DIR = happyHomeDirectory;
     process.env.HAPPY_SERVER_URL = relayURL;
     const { automationWorkerMain, registerSingleHostWorker } = await import('../packages/happy-cli/dist/daemon/automationMain.mjs');
@@ -110,8 +140,15 @@ async function startWorker(account, projectPath) {
             'wire_api = "responses"', 'env_key = "OPENAI_API_KEY"');
     }
     await writePrivate(join(codexHome, 'config.toml'), modelConfig.join('\n') + '\n');
-    await registerSingleHostWorker({ relayURL, happyHomeDirectory, token: account.token, secret: Buffer.from(account.secret, 'base64'),
-        machineId: identity.machineID, machineKey: Buffer.from(identity.machineKey, 'base64') });
+    // Bind Worker purely with verified contentPublicKey (no recovery secret stored on host).
+    await registerSingleHostWorker({
+        relayURL,
+        happyHomeDirectory,
+        token: account.token,
+        contentPublicKey: Buffer.from(account.contentPublicKey, 'base64'),
+        machineId: identity.machineID,
+        machineKey: Buffer.from(identity.machineKey, 'base64'),
+    });
     const registration = { id: workerID, userID: account.userID, name: '本机 Codex', publicKey: identity.publicKey,
         machineID: identity.machineID, projects: [{ id: projectID, directory: projectPath, sessionIDs: [] }], methods, protocol: 1,
         launchOptions, machineConcurrency: 1 };
@@ -132,21 +169,32 @@ async function directoryWorkerReady(account, registration) {
         && w.machineID === registration.machineID && w.online && w.hostReadSupported && w.ownerPaths);
 }
 
-async function startControl(account, projectPath) {
-    const registration = await waitForJSON(join(setup, 'worker.json'));
-    if (registration.userID !== account.userID || registration.projects?.[0]?.directory !== projectPath) throw Error('WORKER_SETUP_BINDING_CHANGED');
+async function startControl(account, projectPath, enableWorker, publicOrigin) {
+    let workers = [];
+    let registration = null;
+    if (enableWorker) {
+        registration = await waitForJSON(join(setup, 'worker.json'));
+        if (registration.userID !== account.userID || registration.projects?.[0]?.directory !== projectPath) throw Error('WORKER_SETUP_BINDING_CHANGED');
+        workers = [registration];
+    }
+    const additionalBrowserOrigins = [webOrigin, ...(publicOrigin ? [publicOrigin] : [])];
     const { startHost } = await import('../packages/happy-agent/dist/automation/production/index.mjs');
     await unlink(controlFile).catch(error => { if (error.code !== 'ENOENT') throw error; });
     const host = await startHost({ version: 1, role: 'host', listen: { host: '127.0.0.1', port: 9010 },
-        origin, additionalBrowserOrigins: [webOrigin], relayURL, stateDirectory: control,
-        clients: [], workers: [registration], serviceTokens: { clients: [] },
+        origin, additionalBrowserOrigins, relayURL, stateDirectory: control,
+        clients: [], workers, serviceTokens: { clients: [] },
         mcp: { mode: 'service-token-v1' } }, event => process.stdout.write(JSON.stringify({ event: 'happy-control', ...event }) + '\n'));
     const stop = new AbortController();
     for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => stop.abort());
     try {
+        if (!enableWorker) {
+            await writeJSON(controlFile, { status: 'ready', workerMode: 'external-only', ...(publicOrigin ? { publicOrigin } : {}) });
+            await new Promise(resolve => stop.signal.aborted ? resolve() : stop.signal.addEventListener('abort', resolve, { once: true }));
+            return;
+        }
         while (!stop.signal.aborted) {
             if (await directoryWorkerReady(account, registration).catch(() => false)) {
-                await writeJSON(controlFile, { status: 'ready', machineID: registration.machineID });
+                await writeJSON(controlFile, { status: 'ready', machineID: registration.machineID, ...(publicOrigin ? { publicOrigin } : {}) });
                 await new Promise(resolve => stop.signal.aborted ? resolve() : stop.signal.addEventListener('abort', resolve, { once: true }));
                 break;
             }
@@ -160,12 +208,13 @@ async function startControl(account, projectPath) {
 const mode = process.argv[2];
 try {
     if (!/^https:\/\/127\.0\.0\.1:\d+$/.test(origin || '') || !/^http:\/\/127\.0\.0\.1:\d+$/.test(webOrigin || '')) throw Error('INVALID_SETUP_ORIGIN');
+    if (envPublicOrigin) normalizePublicOrigin(envPublicOrigin);
     if (mode !== 'worker' && mode !== 'control') throw Error('RUNTIME_ROLE_REQUIRED');
     report('WAITING_FOR_SETUP');
     const account = await waitForJSON(join(setup, 'account.json'));
-    const projectPath = await accountProject(account);
-    if (mode === 'worker') await startWorker(account, projectPath);
-    else await startControl(account, projectPath);
+    const { projectPath, enableWorker, publicOrigin } = await validateSetupAccount(account);
+    if (mode === 'worker') await startWorker(account, projectPath, enableWorker);
+    else await startControl(account, projectPath, enableWorker, publicOrigin);
 } catch (error) {
     const safe = ['INVALID_SETUP_ORIGIN', 'INVALID_SETUP_ACCOUNT', 'INVALID_SETUP_PROJECT', 'INVALID_MODEL_ENDPOINT', 'UNSAFE_SETUP_FILE', 'WORKER_SETUP_BINDING_CHANGED', 'RUNTIME_ROLE_REQUIRED',
         'CONTROL_STARTUP_REJECTED', 'CONTROL_LISTEN_FAILED', 'AUTOMATION_HAPPY_HOME_MISMATCH', 'AUTOMATION_EXISTING_MACHINE_UNVERIFIED',

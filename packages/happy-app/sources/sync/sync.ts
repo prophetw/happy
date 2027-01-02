@@ -78,6 +78,9 @@ import { resolveMessageDeliveryMeta, resolveMessageModeMeta, UnsupportedPermissi
 import type { AttachmentPreview, UploadedAttachment } from './attachmentTypes';
 import { downloadEncryptedAttachment, requestAttachmentUpload, uploadEncryptedBlob } from './apiAttachments';
 import { decryptBlob, encryptBlob } from '@/encryption/blob';
+import { encryptBox } from '@/encryption/libsodium';
+import { dotFileOwnerContextBytes } from '@slopus/happy-wire';
+import { sha256Bytes } from './dotKvCrypto';
 import { readFileBytes } from '@/utils/readFileBytes';
 import { Modal } from '@/modal';
 import { t } from '@/text';
@@ -1084,12 +1087,13 @@ class Sync {
             if (this.credentials !== credentials || getServerUrl() !== server || current?.kind !== 'dot'
                 || current.dotId !== dot.dotId || current.workspaceId !== dot.workspaceId) throw new Error('Dot changed');
         };
-        // Encrypt only for the machines currently enabled for this Dot.
+        // Encrypt for the account owner (independent decryption without machines)
+        // AND for the machines currently enabled for this Dot (0..32).
         await this.ensureSessionReady(dot.workspaceSessionId);
         check();
         const recipients = await dotFileRecipients(dot.workspaceSessionId, dot.dotId);
         check();
-        const keys = dotFileMachines(recipients, dot.dotId).map(id => {
+        const keys = dotFileMachines(recipients, dot.dotId, { allowEmpty: true }).map(id => {
             const key = this.encryption.getMachineDataKey(id);
             if (!key) throw new Error('Missing Dot machine key');
             return key;
@@ -1099,25 +1103,33 @@ class Sync {
             ? new Uint8Array(await file.arrayBuffer())
             : await readFileBytes((file as { uri: string }).uri);
         if (bytes.length !== file.size || filename.length > 400) throw new Error('File changed');
-        // [version, recipient count, 72-byte secretboxes..., secretbox(name length, name, bytes)]
+        // v2 envelope: [2, machineCount (0..32), 72-byte machine secretboxes..., 136-byte owner box, secretbox(name length, name, bytes)]
         const plain = new Uint8Array(2 + filename.length + bytes.length);
         new DataView(plain.buffer).setUint16(0, filename.length);
         plain.set(filename, 2);
         plain.set(bytes, 2 + filename.length);
         const key = getRandomBytes(32);
         const payload = encryptBlob(plain, key);
-        const blob = new Uint8Array(2 + keys.length * 72 + payload.length);
+        const ownerSlotBytes = 136;
+        const blob = new Uint8Array(2 + keys.length * 72 + ownerSlotBytes + payload.length);
         check();
         const upload = await requestAttachmentUpload(credentials, sessionId, 'file.enc', blob.length);
         const id = upload.ref.split('/').pop()?.replace(/\.enc$/, '');
         if (upload.method !== 'PUT' || !id || !/^[a-f0-9-]{36}$/.test(id)
             || upload.ref !== `sessions/${sessionId}/attachments/${id}.enc`) throw new Error('Invalid Dot upload');
-        blob.set([1, keys.length]);
+        blob.set([2, keys.length]);
         for (const [index, machineKey] of keys.entries()) {
             const wrappingKey = await deriveKey(machineKey, 'Happy Dot File', [dot.workspaceId, dot.dotId, sessionId, id]);
             blob.set(encryptBlob(key, wrappingKey), 2 + index * 72);
         }
-        blob.set(payload, 2 + keys.length * 72);
+        const ownerContext = await sha256Bytes(dotFileOwnerContextBytes(dot.workspaceId, dot.dotId, sessionId, id));
+        const ownerPlain = new Uint8Array(64);
+        ownerPlain.set(key, 0);
+        ownerPlain.set(ownerContext, 32);
+        const ownerSlot = encryptBox(ownerPlain, this.encryption.contentDataKey);
+        if (ownerSlot.length !== ownerSlotBytes) throw new Error('Invalid Dot owner slot');
+        blob.set(ownerSlot, 2 + keys.length * 72);
+        blob.set(payload, 2 + keys.length * 72 + ownerSlotBytes);
         check();
         await uploadEncryptedBlob(
             { ...upload, uploadUrl: `${server}/v1/${upload.ref}` },
@@ -1129,7 +1141,7 @@ class Sync {
         return `happy-file:${sessionId}/${id}`;
     }
 
-    /** Download and decrypt a Dot attachment (`happy-file:<session>/<uuid>`) using the account's machine keys. */
+    /** Download and decrypt a Dot attachment (`happy-file:<session>/<uuid>`) via owner slot (v2) or machine keys (v1/v2). */
     async downloadDotFile(
         sessionId: string,
         ref: string,
@@ -1142,28 +1154,46 @@ class Sync {
         if (!credentials || dot?.kind !== 'dot') throw new Error('Invalid Dot session');
         const storageRef = `sessions/${sourceSessionId}/attachments/${fileId}.enc`;
         const blob = await downloadEncryptedAttachment(credentials, sourceSessionId, storageRef);
+        const version = blob[0];
         const count = blob[1];
-        if (blob[0] !== 1 || !count || count > 32 || blob.length < 2 + 72 * count + 43) {
+        const ownerSlotBytes = version === 2 ? 136 : 0;
+        if ((version !== 1 && version !== 2) || (version === 1 && !count) || count > 32
+            || blob.length < 2 + 72 * count + ownerSlotBytes + 43) {
             throw new Error('Invalid Dot file envelope');
         }
+        const payloadOffset = 2 + count * 72 + ownerSlotBytes;
+        let plain: Uint8Array | null = null;
+        if (version === 2) {
+            const ownerSlot = blob.slice(2 + count * 72, payloadOffset);
+            const opened = this.encryption.decryptOwnerBox(ownerSlot);
+            if (opened && opened.length === 64) {
+                const expected = await sha256Bytes(dotFileOwnerContextBytes(dot.workspaceId, dot.dotId, sourceSessionId, fileId));
+                let diff = 0;
+                for (let i = 0; i < 32; i++) diff |= opened[32 + i]! ^ expected[i]!;
+                if (diff === 0) {
+                    plain = decryptBlob(blob.slice(payloadOffset), opened.slice(0, 32));
+                }
+            }
+        }
         const tryDecryptWithKnownMachines = async (): Promise<Uint8Array | null> => {
+            if (!count) return null;
             const machineIds = Object.keys(storage.getState().machines);
             for (const machineId of machineIds) {
                 const machineKey = this.encryption.getMachineDataKey(machineId);
                 if (!machineKey) continue;
                 const wrappingKey = await deriveKey(machineKey, 'Happy Dot File', [dot.workspaceId, dot.dotId, sourceSessionId, fileId]);
                 for (let i = 0; i < count; i++) {
-                    const slot = blob.subarray(2 + i * 72, 2 + (i + 1) * 72);
+                    const slot = blob.slice(2 + i * 72, 2 + (i + 1) * 72);
                     const fileKey = decryptBlob(slot, wrappingKey);
                     if (fileKey && fileKey.length === 32) {
-                        return decryptBlob(blob.subarray(2 + count * 72), fileKey);
+                        return decryptBlob(blob.slice(payloadOffset), fileKey);
                     }
                 }
             }
             return null;
         };
-        let plain = await tryDecryptWithKnownMachines();
-        if (!plain) {
+        if (!plain) plain = await tryDecryptWithKnownMachines();
+        if (!plain && count > 0) {
             await this.fetchMachines();
             plain = await tryDecryptWithKnownMachines();
         }

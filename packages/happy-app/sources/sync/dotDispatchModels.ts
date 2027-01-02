@@ -1,9 +1,47 @@
 import { useFocusEffect } from '@react-navigation/native';
 import { useCallback, useMemo, useState } from 'react';
-import { readDotDispatchModels } from '@slopus/happy-wire';
-import type { DotDispatchModelsValue } from './dotDispatchModelsKv';
+import { readDotDispatchModels, type DotDispatchModelsPolicy } from '@slopus/happy-wire';
+import {
+    saveDotDispatchModelsPolicy as saveDotDispatchModelsPolicyRaw,
+    type DotDispatchModelsSaveCrypto,
+    type DotDispatchModelsValue,
+} from './dotDispatchModelsKv';
+import {
+    collectAuthorizedDotKvRecipientKeys,
+    createAppDotKvOpenCrypto,
+    createAppDotKvSealCrypto,
+    getAppDotKvReadOptions,
+    shouldRequireStrictDotKvEncryption,
+} from './dotKvCrypto';
+import { sync } from './sync';
 
-export { saveDotDispatchModelsPolicy, type DotDispatchModelsValue } from './dotDispatchModelsKv';
+export type { DotDispatchModelsSaveCrypto, DotDispatchModelsValue };
+
+export async function saveDotDispatchModelsPolicy(
+    server: string,
+    token: string,
+    version: number,
+    policy: DotDispatchModelsPolicy | null,
+    defaultsVersion?: number,
+    machineId?: string,
+    cryptoOverride?: DotDispatchModelsSaveCrypto,
+): Promise<{ saved: boolean; current: DotDispatchModelsValue }> {
+    let crypto = cryptoOverride;
+    if (!crypto) {
+        const encryption = sync.encryption;
+        if (!encryption) throw Error('dot_dispatch_models_encryption_required');
+        const open = createAppDotKvOpenCrypto(encryption);
+        if (!open) throw Error('dot_dispatch_models_encryption_required');
+        crypto = {
+            ownerPublicKey: encryption.contentDataKey,
+            recipientKeys: collectAuthorizedDotKvRecipientKeys(encryption, { machineId }),
+            seal: createAppDotKvSealCrypto(),
+            open,
+            requireEncrypted: shouldRequireStrictDotKvEncryption(),
+        };
+    }
+    return saveDotDispatchModelsPolicyRaw(server, token, version, policy, defaultsVersion, machineId, crypto);
+}
 
 export function useDotDispatchModelsPolicy(server: string, token: string | undefined, machineId?: string) {
     const scope = useMemo(() => ({ server, token, machineId }), [server, token, machineId]);
@@ -15,7 +53,8 @@ export function useDotDispatchModelsPolicy(server: string, token: string | undef
         let focused = true;
         const timer = setTimeout(() => controller.abort(), 8000);
         setResult(undefined);
-        readDotDispatchModels(scope.server, scope.token, controller.signal, scope.machineId).then(
+        const readOptions = getAppDotKvReadOptions(sync.encryption);
+        readDotDispatchModels(scope.server, scope.token, controller.signal, scope.machineId, readOptions).then(
             value => { if (focused) setResult({ scope, value }); },
             () => { if (focused) setResult({ scope, value: null }); },
         ).finally(() => clearTimeout(timer));

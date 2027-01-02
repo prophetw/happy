@@ -35,8 +35,10 @@ export function dotFileMessage(name: string, ref: string, message: string) {
 }
 
 // The Host already filters these recipients by the Dot's machine switches.
-export function dotFileMachines(access: FileMachines, dotId: string) {
+export function dotFileMachines(access: FileMachines, dotId: string, options?: { allowEmpty?: boolean }) {
     const ids = new Set(access.machineIDs);
-    if (access.dotId !== dotId || !ids.size || ids.size > 32) throw new Error('No eligible Dot file recipients');
+    if (access.dotId !== dotId || (!options?.allowEmpty && !ids.size) || ids.size > 32) {
+        throw new Error('No eligible Dot file recipients');
+    }
     return [...ids];
 }

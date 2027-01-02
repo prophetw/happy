@@ -594,8 +594,31 @@ export function DotPlanPanel({ scope, dotName, visible, refreshKey = 0, onSource
                                 {!!item.tags?.length && <View style={[row, { flexWrap: 'wrap' }]}>
                                     {item.tags.map(name => <TagChip key={name} name={name} />)}
                                 </View>}
-                                {item.source && onSource && button(clipLabels[item.source.kind] + ' · ' + stamp(item.source.at) + ' · 查看原文',
-                                    () => { setItem(undefined); onSource(item.source!); }, '查看原文')}
+                                {item.source && <View style={{ gap: 6, padding: 10, borderRadius: 10, borderWidth: 1, borderColor: colors.divider, backgroundColor: colors.surfaceHigh }}>
+                                    {onSource && button(
+                                        clipLabels[item.source.kind] + ' · ' + stamp(item.source.at) + (item.source.archiveHint ? ' · 原文见离线备份' : ' · 查看原文'),
+                                        () => { setItem(undefined); onSource(item.source!); },
+                                        item.source.archiveHint ? '原文见离线备份' : '查看原文',
+                                    )}
+                                    {!!item.source.archiveHint && (
+                                        <Text selectable style={[muted, { fontSize: 12 }]}>
+                                            原文见离线备份 · {item.source.archiveHint}（原始标识 {item.source.sessionId}/{item.source.id}）
+                                        </Text>
+                                    )}
+                                    {!!item.source.excerpt && (
+                                        <Text selectable style={[muted, { fontSize: 13 }]}>原文摘录：{item.source.excerpt}</Text>
+                                    )}
+                                    {!!item.source.attachments?.length && (
+                                        <View style={{ gap: 4 }}>
+                                            <Text style={[muted, { fontSize: 12 }]}>关联附件引用：</Text>
+                                            {item.source.attachments.map(att => (
+                                                <Text key={att.ref} selectable style={[muted, { fontSize: 12 }]}>
+                                                    • {att.name ? `${att.name} (${att.ref})` : att.ref}
+                                                </Text>
+                                            ))}
+                                        </View>
+                                    )}
+                                </View>}
                                 <MarkdownView markdown={item.body || item.title} preserveWhitespace />
                             </ScrollView>}
                         </View>

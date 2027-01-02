@@ -51,13 +51,16 @@ export async function resolveDotFile(text: string, binding: Binding, machineKey:
     let result = text;
     for (const { ref, source, id } of unique) {
         const blob = await download(`/v1/sessions/${source}/attachments/${id}.enc`);
+        const version = blob[0];
         const count = blob[1];
-        if (blob.length > MAX || blob[0] !== 1 || !count || count > 32 || blob.length < 2 + 72 * count + 43)
+        const ownerSlotBytes = version === 2 ? 136 : 0;
+        if (blob.length > MAX || (version !== 1 && version !== 2) || !count || count > 32
+            || blob.length < 2 + 72 * count + ownerSlotBytes + 43)
             throw new DotFileInvalidError('Invalid file envelope');
         const wrappingKey = deriveKey(machineKey, 'Happy Dot File', [binding.workspaceId, binding.dotId, source, id]);
         let key: Uint8Array | null = null;
         for (let i = 2; !key && i < 2 + count * 72; i += 72) key = open(blob.subarray(i, i + 72), wrappingKey);
-        const plain = key && open(blob.subarray(2 + count * 72), key);
+        const plain = key && open(blob.subarray(2 + count * 72 + ownerSlotBytes), key);
         if (!plain) throw new DotFileInvalidError('File authentication failed');
         const length = plain[0] * 256 + plain[1];
         if (!length || length > 400 || length + 2 > plain.length) throw new DotFileInvalidError('Invalid filename');

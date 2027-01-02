@@ -136,3 +136,33 @@ it('ignores literal happy-file: prose, resolves multiple valid refs, and classif
         await expect(transport.resolveDotFile!(ref, binding, dir, 'missing')).rejects.toBeInstanceOf(DotFileInvalidError);
     } finally { server.close(); }
 });
+
+it('resolves v2 Dot file envelopes with owner box slot for authorized machines and rejects 0-machine v2 envelopes', async () => {
+    const seal = (data: Buffer, key: Uint8Array) => {
+        const nonce = randomBytes(24);
+        return Buffer.concat([nonce, nacl.secretbox(data, nonce, key)]);
+    };
+    const fileKey = randomBytes(32);
+    const ownerKP = nacl.box.keyPair();
+    const ephem = nacl.box.keyPair();
+    const nonce = randomBytes(24);
+    const ctxHash = createHash('sha256').update(`Happy Dot File Owner\0${binding.workspaceId}\0${binding.dotId}\0source\0${id}`).digest();
+    const ownerSlot = Buffer.concat([Buffer.from(ephem.publicKey), nonce, Buffer.from(nacl.box(Buffer.concat([fileKey, ctxHash]), nonce, ownerKP.publicKey, ephem.secretKey))]);
+    expect(ownerSlot.length).toBe(136);
+    const name = Buffer.from('v2-spec.txt');
+    const payload = seal(Buffer.concat([Buffer.from([0, name.length]), name, Buffer.from('v2-owner-and-machine')]), fileKey);
+    const v2Blob = Buffer.concat([
+        Buffer.from([2, 1]),
+        seal(fileKey, deriveKey(keys[0], 'Happy Dot File', [binding.workspaceId, binding.dotId, 'source', id])),
+        ownerSlot,
+        payload,
+    ]);
+    const out = await resolveDotFile(ref, binding, keys[0], async () => v2Blob, dir, 'v2-sess');
+    expect(out).toContain('v2-spec.txt');
+    const cached = join(dir, 'dot-files', hash('v2-sess'), id);
+    expect(readFileSync(cached, 'utf8')).toBe('v2-owner-and-machine');
+
+    // A 0-machine v2 envelope (owner-only) is rejected for Worker execution.
+    const v2OwnerOnly = Buffer.concat([Buffer.from([2, 0]), ownerSlot, payload]);
+    await expect(resolveDotFile(ref, binding, keys[0], async () => v2OwnerOnly, dir, 'v2-none')).rejects.toThrow(DotFileInvalidError);
+});
