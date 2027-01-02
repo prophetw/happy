@@ -602,6 +602,16 @@ describe('DotSetupScreen account mismatch prompt, localization, and retry flows'
         expect(findByTestID(renderer, 'dot-setup-open-workspace')).toBeUndefined();
         expect(pendingTree).toContain('正在启动 Dots 工作台与服务');
 
+        // Even an inconsistent { configured: true, pending: true } MUST NOT unlock completion!
+        statusState = { configured: true, pending: true };
+        await act(async () => {
+            await new Promise(resolve => setTimeout(resolve, 1150));
+        });
+        await flushAsync();
+        expect(JSON.stringify(renderer.toJSON())).not.toContain('配置已完成');
+        expect(findByTestID(renderer, 'dot-setup-recovery-key')).toBeUndefined();
+        expect(findByTestID(renderer, 'dot-setup-open-workspace')).toBeUndefined();
+
         // 3. Once setup actually reports configured=true, pending=false -> page unlocks completion, key, and workspace!
         statusState = { configured: true, pending: false };
         await act(async () => {

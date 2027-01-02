@@ -124,16 +124,17 @@ function DotSetup() {
                 }
                 if (!isCurrentStatusRequest()) return;
                 const data = result as SetupStatusResponse;
-                const isPending = !data.configured && data.pending === true;
+                const isReady = data.configured === true && data.pending === false;
+                const isPending = !isReady && data.pending === true;
                 setStatus({
-                    configured: data.configured,
+                    configured: isReady,
                     pending: isPending,
                     enableWorker: data.enableWorker,
                     publicOrigin: data.publicOrigin,
                     lastBackup: data.lastBackup,
                 });
                 setProjectPath(current => current || data.projectPath);
-                if (typeof data.enableWorker === 'boolean' && !data.configured && !isPending) {
+                if (typeof data.enableWorker === 'boolean' && !isReady && !isPending) {
                     setEnableWorker(data.enableWorker);
                 }
                 const resolvedStatusError = resolveDotSetupStatusError(
@@ -150,7 +151,7 @@ function DotSetup() {
                     setAccountMismatch(false);
                     mismatchedSecretRef.current = null;
                 }
-                if (data.configured) {
+                if (isReady) {
                     setCode('');
                     setApiKey('');
                 } else {
@@ -203,7 +204,8 @@ function DotSetup() {
                 return;
             }
             const data = freshStatus as SetupStatusResponse;
-            if (!data.configured) {
+            const isReady = data.configured === true && data.pending === false;
+            if (!isReady) {
                 const isPending = data.pending === true;
                 setOwnerCheck(null);
                 setStatus({

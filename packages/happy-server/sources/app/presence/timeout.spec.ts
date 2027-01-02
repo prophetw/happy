@@ -171,5 +171,14 @@ describe("Relay presence timeout and disconnect persistence", () => {
         mocks.hasMachineConnection.mockResolvedValue(false);
         await expect(markDisconnectedSessionOffline("user-1", "sess-1", disconnectedAt)).resolves.toBe(false);
         await expect(markDisconnectedMachineOffline("user-1", "mach-1", disconnectedAt)).resolves.toBe(false);
+
+        // Newer buffered heartbeat arrived after disconnectedAt (e.g. fast reconnect before DB flush) -> must NOT flip offline!
+        mocks.isShutdown.mockReturnValue(false);
+        mocks.getSessionLastSeen.mockReturnValue(disconnectedAt + 2000);
+        mocks.getMachineLastSeen.mockReturnValue(disconnectedAt + 2000);
+        await expect(markDisconnectedSessionOffline("user-1", "sess-1", disconnectedAt)).resolves.toBe(false);
+        await expect(markDisconnectedMachineOffline("user-1", "mach-1", disconnectedAt)).resolves.toBe(false);
+        expect(mocks.sessionUpdateManyAndReturn).not.toHaveBeenCalled();
+        expect(mocks.machineUpdateManyAndReturn).not.toHaveBeenCalled();
     });
 });

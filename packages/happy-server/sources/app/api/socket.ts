@@ -20,6 +20,14 @@ import { socketServerOptions } from "./socketConfig";
 
 export function startSocket(app: Fastify) {
     const io = new Server(app.server, socketServerOptions);
+    const pendingOfflineTimers = new Map<string, () => void>();
+    const cancelPendingOffline = (key: string) => {
+        const cancel = pendingOfflineTimers.get(key);
+        if (cancel) {
+            pendingOfflineTimers.delete(key);
+            cancel();
+        }
+    };
 
     // Multi-process support: attach Redis streams adapter when REDIS_URL is set
     if (process.env.REDIS_URL) {
@@ -109,6 +117,7 @@ export function startSocket(app: Fastify) {
         const happyClient = socket.data.happyClient as string | undefined;
         let connection: ClientConnection;
         if (metadata.clientType === 'session-scoped' && sessionId) {
+            cancelPendingOffline(`session:${userId}:${sessionId}`);
             connection = {
                 connectionType: 'session-scoped',
                 socket,
@@ -117,6 +126,7 @@ export function startSocket(app: Fastify) {
                 happyClient
             };
         } else if (metadata.clientType === 'machine-scoped' && machineId) {
+            cancelPendingOffline(`machine:${userId}:${machineId}`);
             connection = {
                 connectionType: 'machine-scoped',
                 socket,
@@ -173,15 +183,21 @@ export function startSocket(app: Fastify) {
             log({ module: 'websocket' }, `User disconnected: ${userId}`);
 
             const disconnectedAt = Date.now();
-            const scheduleOfflinePersistence = (persist: () => Promise<boolean>) => {
+            const scheduleOfflinePersistence = (key: string, persist: () => Promise<boolean>) => {
                 if (isShutdown()) return;
+                cancelPendingOffline(key);
+                const onAbort = () => cancelPendingOffline(key);
                 const timer = setTimeout(() => {
+                    pendingOfflineTimers.delete(key);
                     shutdownSignal.removeEventListener('abort', onAbort);
                     void persist().catch((error) => {
                         log({ module: 'websocket', level: 'error' }, `Disconnect offline persistence failed: ${error}`);
                     });
                 }, DISCONNECT_OFFLINE_GRACE_MS);
-                const onAbort = () => clearTimeout(timer);
+                pendingOfflineTimers.set(key, () => {
+                    clearTimeout(timer);
+                    shutdownSignal.removeEventListener('abort', onAbort);
+                });
                 shutdownSignal.addEventListener('abort', onAbort, { once: true });
                 if (typeof timer === 'object' && timer !== null && 'unref' in timer) {
                     (timer as NodeJS.Timeout).unref();
@@ -199,12 +215,18 @@ export function startSocket(app: Fastify) {
                         payload: machineActivity,
                         recipientFilter: { type: 'user-scoped-only' }
                     });
-                    scheduleOfflinePersistence(() => markDisconnectedMachineOffline(userId, connection.machineId, disconnectedAt));
+                    scheduleOfflinePersistence(
+                        `machine:${userId}:${connection.machineId}`,
+                        () => markDisconnectedMachineOffline(userId, connection.machineId, disconnectedAt),
+                    );
                 }).catch(() => {});
             } else if (connection.connectionType === 'session-scoped') {
                 void eventRouter.hasSessionConnection(userId, connection.sessionId, socket.id).then((stillConnected) => {
                     if (stillConnected) return;
-                    scheduleOfflinePersistence(() => markDisconnectedSessionOffline(userId, connection.sessionId, disconnectedAt));
+                    scheduleOfflinePersistence(
+                        `session:${userId}:${connection.sessionId}`,
+                        () => markDisconnectedSessionOffline(userId, connection.sessionId, disconnectedAt),
+                    );
                 }).catch(() => {});
             }
         });

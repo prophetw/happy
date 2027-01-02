@@ -17,7 +17,9 @@ export const DISCONNECT_OFFLINE_GRACE_MS = 1000 * 15;
 export async function markDisconnectedSessionOffline(userId: string, sessionId: string, disconnectedAt: number): Promise<boolean> {
     if (isShutdown()) return false;
     if (await eventRouter.hasSessionConnection(userId, sessionId)) return false;
-    const lastSeenAt = Math.max(disconnectedAt, activityCache.getSessionLastSeen(sessionId) ?? 0);
+    const cachedLastSeen = activityCache.getSessionLastSeen(sessionId);
+    if (cachedLastSeen !== undefined && cachedLastSeen > disconnectedAt) return false;
+    const lastSeenAt = Math.max(disconnectedAt, cachedLastSeen ?? 0);
     const updated = await db.session.updateManyAndReturn({
         where: {
             id: sessionId,
@@ -43,7 +45,9 @@ export async function markDisconnectedSessionOffline(userId: string, sessionId: 
 export async function markDisconnectedMachineOffline(userId: string, machineId: string, disconnectedAt: number): Promise<boolean> {
     if (isShutdown()) return false;
     if (await eventRouter.hasMachineConnection(userId, machineId)) return false;
-    const lastSeenAt = Math.max(disconnectedAt, activityCache.getMachineLastSeen(machineId) ?? 0);
+    const cachedLastSeen = activityCache.getMachineLastSeen(machineId);
+    if (cachedLastSeen !== undefined && cachedLastSeen > disconnectedAt) return false;
+    const lastSeenAt = Math.max(disconnectedAt, cachedLastSeen ?? 0);
     const updated = await db.machine.updateManyAndReturn({
         where: {
             id: machineId,
