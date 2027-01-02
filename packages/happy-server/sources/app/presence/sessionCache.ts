@@ -5,13 +5,16 @@ import { sessionCacheCounter, databaseUpdatesSkippedCounter } from "@/app/monito
 interface SessionCacheEntry {
     validUntil: number;
     lastUpdateSent: number;
+    lastSeenAt: number;
     pendingUpdate: number | null;
     userId: string;
+    active: boolean;
 }
 
 interface MachineCacheEntry {
     validUntil: number;
     lastUpdateSent: number;
+    lastSeenAt: number;
     pendingUpdate: number | null;
     userId: string;
     active: boolean;
@@ -93,11 +96,14 @@ class ActivityCache {
                 }
 
                 // Cache the result
+                const lastActiveMs = session.lastActiveAt.getTime();
                 this.sessionCache.set(sessionId, {
                     validUntil: now + this.CACHE_TTL,
-                    lastUpdateSent: session.lastActiveAt.getTime(),
+                    lastUpdateSent: lastActiveMs,
+                    lastSeenAt: lastActiveMs,
                     pendingUpdate: null,
-                    userId
+                    userId,
+                    active: session.active ?? true
                 });
                 return true;
             }
@@ -134,9 +140,11 @@ class ActivityCache {
             
             if (machine) {
                 // Cache the result
+                const lastActiveMs = machine.lastActiveAt?.getTime() || 0;
                 this.machineCache.set(machineId, {
                     validUntil: now + this.CACHE_TTL,
-                    lastUpdateSent: machine.lastActiveAt?.getTime() || 0,
+                    lastUpdateSent: lastActiveMs,
+                    lastSeenAt: lastActiveMs,
                     pendingUpdate: null,
                     userId,
                     active: machine.active
@@ -162,10 +170,14 @@ class ActivityCache {
         if (!cached) {
             return false; // Should validate first
         }
+        if (timestamp > cached.lastSeenAt) {
+            cached.lastSeenAt = timestamp;
+        }
         
-        // Only queue if time difference is significant
+        // Always persist a heartbeat that flips an inactive session online (e.g. reconnect
+        // after timeout or disconnect grace), or when time difference exceeds threshold.
         const timeDiff = Math.abs(timestamp - cached.lastUpdateSent);
-        if (timeDiff > this.UPDATE_THRESHOLD) {
+        if (!cached.active || timeDiff > this.UPDATE_THRESHOLD) {
             cached.pendingUpdate = timestamp;
             return true;
         }
@@ -234,14 +246,33 @@ class ActivityCache {
         return this.sessionWakeFence(sessionId, now)?.state === 'stopped';
     }
 
+    /**
+     * Drop cached session activity without installing a stop fence (used by timeout /
+     * disconnect-grace offline transitions so a reconnecting live session revives immediately).
+     */
+    clearSessionCache(sessionId: string): void {
+        this.sessionCache.delete(sessionId);
+    }
+
+    getSessionLastSeen(sessionId: string): number | undefined {
+        return this.sessionCache.get(sessionId)?.lastSeenAt;
+    }
+
     clearMachineCache(machineId: string): void {
         this.machineCache.delete(machineId);
+    }
+
+    getMachineLastSeen(machineId: string): number | undefined {
+        return this.machineCache.get(machineId)?.lastSeenAt;
     }
 
     queueMachineUpdate(machineId: string, timestamp: number): boolean {
         const cached = this.machineCache.get(machineId);
         if (!cached) {
             return false; // Should validate first
+        }
+        if (timestamp > cached.lastSeenAt) {
+            cached.lastSeenAt = timestamp;
         }
         
         // Always persist a heartbeat that flips an inactive machine online.
@@ -266,6 +297,7 @@ class ActivityCache {
             if (entry.pendingUpdate) {
                 sessionUpdates.push({ id: sessionId, timestamp: entry.pendingUpdate });
                 entry.lastUpdateSent = entry.pendingUpdate;
+                entry.active = true;
                 entry.pendingUpdate = null;
             }
         }

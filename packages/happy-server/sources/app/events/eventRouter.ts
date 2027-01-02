@@ -264,8 +264,15 @@ class EventRouter {
     }
 
     async hasMachineConnection(userId: string, machineId: string, excludeSocketId?: string): Promise<boolean> {
+        return this.hasRoomConnection(`user:${userId}:machine:${machineId}`, excludeSocketId);
+    }
+
+    async hasSessionConnection(userId: string, sessionId: string, excludeSocketId?: string): Promise<boolean> {
+        return this.hasRoomConnection(`user:${userId}:session:${sessionId}`, excludeSocketId);
+    }
+
+    private async hasRoomConnection(room: string, excludeSocketId?: string): Promise<boolean> {
         if (!this.io) return false;
-        const room = `user:${userId}:machine:${machineId}`;
         try {
             const sockets = await this.io.in(room).timeout(1000).fetchSockets();
             return sockets.some(s => s.id !== excludeSocketId);

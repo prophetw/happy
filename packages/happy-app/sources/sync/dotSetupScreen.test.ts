@@ -542,4 +542,119 @@ describe('DotSetupScreen account mismatch prompt, localization, and retry flows'
         expect(findByTestID(renderer, 'dot-setup-restore-bound-account')).toBeDefined();
         await act(async () => renderer.unmount());
     });
+
+    it('re-checks /dot-setup/api/status on retryOwnerCheck and never shows completion/key/workspace while setup is still configured=false,pending=true', async () => {
+        mocks.credentials = ORIGINAL_CREDS;
+        let statusState: { configured: boolean; pending: boolean } = { configured: true, pending: false };
+        let siteOwnerStatus = 502;
+        let statusCalls = 0;
+
+        vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+            const url = String(input);
+            if (url === '/dot-setup/api/status') {
+                statusCalls++;
+                return Response.json({
+                    configured: statusState.configured,
+                    pending: statusState.pending,
+                    projectPath: '/projects/default',
+                    enableWorker: true,
+                    publicOrigin: '',
+                    lastBackup: null,
+                });
+            }
+            if (url === '/happy-control/v1/site-owner') {
+                if (siteOwnerStatus !== 200) {
+                    return new Response('502 Bad Gateway', { status: siteOwnerStatus });
+                }
+                const authHeader = (init?.headers as Record<string, string> | undefined)?.Authorization ?? '';
+                return Response.json({ version: 1, ok: true, data: { isOwner: authHeader === `Bearer ${ORIGINAL_CREDS.token}` } });
+            }
+            return new Response('not found', { status: 404 });
+        }));
+
+        let renderer: any;
+        await act(async () => { renderer = create(React.createElement(DotSetupScreen)); });
+        await flushAsync();
+
+        // 1. Control was stopped during initial check -> 502 fail-closed error + retry CTA (no completion/key/workspace)
+        expect(getErrorText(renderer)).toBe(dotSetupZhHans.errors.ownerVerifyFailed);
+        expect(JSON.stringify(renderer.toJSON())).not.toContain('配置已完成');
+        expect(findByTestID(renderer, 'dot-setup-recovery-key')).toBeUndefined();
+        expect(findByTestID(renderer, 'dot-setup-open-workspace')).toBeUndefined();
+        const retryBtn = findByTestID(renderer, 'dot-setup-retry-owner-check');
+        expect(retryBtn).toBeDefined();
+
+        // 2. Control starts listening (/site-owner ALREADY returns 200 isOwner=true),
+        //    but /dot-setup/api/status is still { configured: false, pending: true }!
+        siteOwnerStatus = 200;
+        statusState = { configured: false, pending: true };
+        const statusCallsBeforeRetry = statusCalls;
+
+        await act(async () => { retryBtn.props.onPress(); });
+        await flushAsync();
+
+        // MUST have re-fetched /dot-setup/api/status AND MUST NOT show premature completion, key, or workspace!
+        expect(statusCalls).toBeGreaterThan(statusCallsBeforeRetry);
+        const pendingTree = JSON.stringify(renderer.toJSON());
+        expect(pendingTree).not.toContain('配置已完成');
+        expect(pendingTree).not.toContain('打开 Dots 工作台');
+        expect(findByTestID(renderer, 'dot-setup-recovery-key')).toBeUndefined();
+        expect(findByTestID(renderer, 'dot-setup-open-workspace')).toBeUndefined();
+        expect(pendingTree).toContain('正在启动 Dots 工作台与服务');
+
+        // 3. Once setup actually reports configured=true, pending=false -> page unlocks completion, key, and workspace!
+        statusState = { configured: true, pending: false };
+        await act(async () => {
+            await new Promise(resolve => setTimeout(resolve, 1150));
+        });
+        await flushAsync();
+
+        const readyTree = JSON.stringify(renderer.toJSON());
+        expect(readyTree).toContain('配置已完成');
+        expect(findByTestID(renderer, 'dot-setup-recovery-key')).toBeDefined();
+        expect(findByTestID(renderer, 'dot-setup-open-workspace')).toBeDefined();
+
+        await act(async () => renderer.unmount());
+    });
+
+    it('refuses to unlock completion if /dot-setup/api/status flips to pending while /site-owner is in flight', async () => {
+        mocks.credentials = ORIGINAL_CREDS;
+        let statusPollCount = 0;
+        let releaseSiteOwner!: (res: Response) => void;
+
+        vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+            const url = String(input);
+            if (url === '/dot-setup/api/status') {
+                statusPollCount++;
+                // First load sees configured=true; by the time /site-owner finishes, setup flipped back to pending=true!
+                const configured = statusPollCount === 1;
+                return Response.json({
+                    configured,
+                    pending: !configured,
+                    projectPath: '/projects/default',
+                    enableWorker: true,
+                    publicOrigin: '',
+                    lastBackup: null,
+                });
+            }
+            if (url === '/happy-control/v1/site-owner') {
+                return new Promise<Response>(resolve => { releaseSiteOwner = resolve; });
+            }
+            return new Response('not found', { status: 404 });
+        }));
+
+        let renderer: any;
+        await act(async () => { renderer = create(React.createElement(DotSetupScreen)); });
+        await flushAsync();
+
+        releaseSiteOwner(Response.json({ version: 1, ok: true, data: { isOwner: true } }));
+        await flushAsync();
+
+        const tree = JSON.stringify(renderer.toJSON());
+        expect(tree).not.toContain('配置已完成');
+        expect(findByTestID(renderer, 'dot-setup-recovery-key')).toBeUndefined();
+        expect(findByTestID(renderer, 'dot-setup-open-workspace')).toBeUndefined();
+
+        await act(async () => renderer.unmount());
+    });
 });

@@ -2077,6 +2077,10 @@ class Sync {
         const token = this.credentials.token;
         const API_ENDPOINT = getServerUrl();
         const avatarsBeforeFetch = storage.getState().sessions;
+        const activeAtBeforeFetch: Record<string, number> = {};
+        for (const [id, session] of Object.entries(avatarsBeforeFetch)) {
+            activeAtBeforeFetch[id] = session.activeAt;
+        }
         const isCurrent = () => !signal?.aborted && this.encryption === encryption
             && this.credentials?.token === token && getServerUrl() === API_ENDPOINT;
         const scopeCurrent = () => {
@@ -2185,12 +2189,23 @@ class Sync {
         if (sessionsToHydrate.length && !decryptedSessions.length && !loadDirectory) {
             throw new Error('Session directory decryption failed');
         }
-        this.applySessions(decryptedSessions.filter(s => !avatarsBeforeFetch[s.id] || current[s.id]).map(s => ({
+        this.applySessions(decryptedSessions.filter(s => !avatarsBeforeFetch[s.id] || current[s.id]).map(s => {
+            // Only keep a local heartbeat over the freshly fetched server snapshot if local
+            // activity actually advanced AFTER this fetch started. Otherwise, an authoritative
+            // server `active: false` (e.g. after timeout or disconnect grace) must win even if
+            // the DB `lastActiveAt` predates the last unflushed ephemeral heartbeat.
+            const keepLocalActivity = Boolean(
+                current[s.id]
+                && current[s.id].activeAt > s.activeAt
+                && current[s.id].activeAt > (activeAtBeforeFetch[s.id] ?? 0),
+            );
+            const effectiveActive = keepLocalActivity ? current[s.id].active : s.active;
+            return {
             ...s,
             ...(current[s.id]?.updatedAt > s.updatedAt ? {
                 updatedAt: current[s.id].updatedAt, seq: current[s.id].seq,
             } : {}),
-            ...(current[s.id]?.activeAt > s.activeAt ? {
+            ...(keepLocalActivity ? {
                 activeAt: current[s.id].activeAt, active: current[s.id].active,
             } : {}),
             ...(current[s.id]?.agentStateVersion > s.agentStateVersion ? {
@@ -2203,12 +2218,13 @@ class Sync {
                 ? { avatarDescriptor: current[s.id]?.avatarDescriptor, avatar: current[s.id]?.avatar, avatarRevision: current[s.id]?.avatarRevision }
                 : { avatar: sameSessionAvatar(s.avatarDescriptor, current[s.id]?.avatarDescriptor) ? current[s.id]?.avatar ?? null : null }),
             avatarUpdateSeq: current[s.id]?.avatarUpdateSeq,
-            thinking: s.active ? (current[s.id]?.thinking ?? false) : false,
-            thinkingAt: s.active ? (current[s.id]?.thinkingAt ?? 0) : 0,
+            thinking: effectiveActive ? (current[s.id]?.thinking ?? false) : false,
+            thinkingAt: effectiveActive ? (current[s.id]?.thinkingAt ?? 0) : 0,
             lastTurnStatus: current[s.id]?.lastTurnStatus,
             lastTurnErrorCode: current[s.id]?.lastTurnErrorCode,
             lastTurnSeq: current[s.id]?.lastTurnSeq,
-        })));
+            };
+        }));
         if (!loadDirectory && sessionId === undefined && !storage.getState().dormantDirectoryLoaded && sessions.length >= 150) {
             storage.getState().setDormantDirectoryState({ dormantDirectoryHasMore: true });
         }

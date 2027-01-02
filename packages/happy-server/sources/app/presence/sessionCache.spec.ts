@@ -211,4 +211,35 @@ describe("ActivityCache machine heartbeats", () => {
         await expect(activityCache.isSessionValid("session-1", "user-1")).resolves.toBe(true);
         activityCache.shutdown();
     });
+
+    it("clears session cache without a stop fence and immediately persists active=true when an inactive session reconnects", async () => {
+        const now = Date.parse("2026-01-01T00:00:00.000Z");
+        vi.setSystemTime(now);
+        dbMock.session.findUnique.mockResolvedValue({
+            id: "session-reconn",
+            accountId: "user-1",
+            active: false,
+            lastActiveAt: new Date(now),
+        });
+        dbMock.session.update.mockResolvedValue({});
+
+        const { activityCache } = await import("./sessionCache");
+
+        activityCache.clearSessionCache("session-reconn");
+        await expect(activityCache.isSessionValid("session-reconn", "user-1")).resolves.toBe(true);
+        // Even within UPDATE_THRESHOLD (1s diff), inactive session must immediately queue active=true
+        expect(activityCache.queueSessionUpdate("session-reconn", now + 1000)).toBe(true);
+        expect(activityCache.getSessionLastSeen("session-reconn")).toBe(now + 1000);
+
+        await vi.advanceTimersByTimeAsync(5000);
+
+        expect(dbMock.session.update).toHaveBeenCalledWith({
+            where: { id: "session-reconn" },
+            data: {
+                lastActiveAt: new Date(now + 1000),
+                active: true,
+            },
+        });
+        activityCache.shutdown();
+    });
 });

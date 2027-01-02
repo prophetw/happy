@@ -371,7 +371,9 @@ export const zhHant: TranslationStructure = {
     session: {
         inputPlaceholder: '輸入訊息...',
         inactiveArchived: '此會話處於非活動狀態。',
+        inactiveOffline: '此會話目前離線，暫無法從此頁面直接喚醒。',
         codexSleeping: '此對話已休眠。傳送訊息後，原機器上線時會繼續處理。',
+        sleepingOffline: '此對話已休眠，目前暫無法從此頁面直接喚醒。',
         resumeFromTerminal: '若要從終端恢復它：',
         newChat: '新對話',
         statusBarContext: '上下文',

@@ -383,7 +383,9 @@ export const zhHans: TranslationStructure = {
     session: {
         inputPlaceholder: '输入消息...',
         inactiveArchived: '此会话已休眠。点击“唤醒会话”可恢复原会话继续对话。',
+        inactiveOffline: '此会话当前已离线，暂无法从此页面直接唤醒。',
         codexSleeping: '此对话已休眠。发送消息或点击“唤醒会话”后，原机器在线时会继续处理。',
+        sleepingOffline: '此对话已休眠，当前暂无法从此页面直接唤醒。',
         resumeFromTerminal: '要从终端恢复它：',
         newChat: '新对话',
         statusBarContext: '上下文',

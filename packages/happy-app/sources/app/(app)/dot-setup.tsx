@@ -57,6 +57,8 @@ function DotSetup() {
     const [ownerCheck, setOwnerCheck] = React.useState<{ token: string; state: 'owner' | 'mismatch' | 'error' } | null>(null);
     const [ownerCheckAttempt, setOwnerCheckAttempt] = React.useState(0);
     const saving = React.useRef(false);
+    const statusRequestSeqRef = React.useRef(0);
+    const ownerRequestSeqRef = React.useRef(0);
     const currentSecretRef = React.useRef<string>(auth.credentials?.secret ?? '');
     currentSecretRef.current = auth.credentials?.secret ?? '';
     const mismatchedSecretRef = React.useRef<string | null>(null);
@@ -98,7 +100,9 @@ function DotSetup() {
 
     React.useEffect(() => {
         const controller = new AbortController();
+        const requestSeq = ++statusRequestSeqRef.current;
         let pollTimer: ReturnType<typeof setTimeout> | undefined;
+        const isCurrentStatusRequest = () => !controller.signal.aborted && statusRequestSeqRef.current === requestSeq;
         const loadStatus = async () => {
             try {
                 const response = await fetch('/dot-setup/api/status', {
@@ -106,7 +110,7 @@ function DotSetup() {
                 });
                 if (!response.ok) {
                     const errBody = await response.json().catch(() => null) as { error?: string; errorCode?: string } | null;
-                    if (controller.signal.aborted) return;
+                    if (!isCurrentStatusRequest()) return;
                     const resolved = resolveDotSetupStatusError(errBody, t('dotSetup.errors.statusReadFailed'), translateSetupError);
                     setError(resolved?.message ?? t('dotSetup.errors.statusReadFailed'));
                     setAccountMismatch(Boolean(resolved?.isAccountMismatch));
@@ -118,7 +122,7 @@ function DotSetup() {
                     || !('projectPath' in result) || typeof result.projectPath !== 'string') {
                     throw new Error('setup_status_invalid');
                 }
-                if (controller.signal.aborted) return;
+                if (!isCurrentStatusRequest()) return;
                 const data = result as SetupStatusResponse;
                 const isPending = !data.configured && data.pending === true;
                 setStatus({
@@ -149,11 +153,15 @@ function DotSetup() {
                 if (data.configured) {
                     setCode('');
                     setApiKey('');
-                } else if (isPending) {
-                    pollTimer = setTimeout(loadStatus, 2000);
+                } else {
+                    // Never carry an earlier ownership result across a non-configured/pending status.
+                    setOwnerCheck(null);
+                    if (isPending) {
+                        pollTimer = setTimeout(loadStatus, 1000);
+                    }
                 }
             } catch {
-                if (!controller.signal.aborted) {
+                if (isCurrentStatusRequest()) {
                     setAccountMismatch(false);
                     mismatchedSecretRef.current = null;
                     setError(t('dotSetup.errors.statusReadFailed'));
@@ -170,6 +178,56 @@ function DotSetup() {
     React.useEffect(() => {
         if (!status?.configured || !auth.isAuthenticated || !currentToken) return;
         const controller = new AbortController();
+        const requestSeq = ++ownerRequestSeqRef.current;
+        const isCurrentOwnerRequest = () => !controller.signal.aborted && ownerRequestSeqRef.current === requestSeq;
+
+        const commitOwnerIfStillConfigured = async () => {
+            // Re-verify live /dot-setup/api/status right before unlocking completion/recovery key/workspace
+            // so a freshly restarted Control answering /site-owner cannot outrun pending setup readiness.
+            const freshStatusRes = await fetch('/dot-setup/api/status', {
+                cache: 'no-store',
+                redirect: 'error',
+                signal: controller.signal,
+            });
+            if (!isCurrentOwnerRequest()) return;
+            if (!freshStatusRes.ok) {
+                setOwnerCheck({ token: currentToken, state: 'error' });
+                return;
+            }
+            const freshStatus: unknown = await freshStatusRes.json().catch(() => null);
+            if (!isCurrentOwnerRequest()) return;
+            if (!freshStatus || typeof freshStatus !== 'object' || !('configured' in freshStatus)
+                || typeof freshStatus.configured !== 'boolean' || !('projectPath' in freshStatus)
+                || typeof freshStatus.projectPath !== 'string') {
+                setOwnerCheck({ token: currentToken, state: 'error' });
+                return;
+            }
+            const data = freshStatus as SetupStatusResponse;
+            if (!data.configured) {
+                const isPending = data.pending === true;
+                setOwnerCheck(null);
+                setStatus({
+                    configured: false,
+                    pending: isPending,
+                    enableWorker: data.enableWorker,
+                    publicOrigin: data.publicOrigin,
+                    lastBackup: data.lastBackup,
+                });
+                if (isPending) {
+                    setStatusAttempt(value => value + 1);
+                }
+                return;
+            }
+            setStatus({
+                configured: true,
+                pending: false,
+                enableWorker: data.enableWorker,
+                publicOrigin: data.publicOrigin,
+                lastBackup: data.lastBackup,
+            });
+            setOwnerCheck({ token: currentToken, state: 'owner' });
+        };
+
         const verifySiteOwner = async () => {
             try {
                 const response = await fetch('/happy-control/v1/site-owner', {
@@ -178,12 +236,16 @@ function DotSetup() {
                     redirect: 'error',
                     signal: controller.signal,
                 });
-                if (controller.signal.aborted) return;
+                if (!isCurrentOwnerRequest()) return;
                 if (response.ok) {
                     const payload = await response.json().catch(() => null) as { ok?: unknown; data?: { isOwner?: unknown } } | null;
-                    if (controller.signal.aborted) return;
+                    if (!isCurrentOwnerRequest()) return;
                     if (payload?.ok === true && typeof payload.data?.isOwner === 'boolean') {
-                        setOwnerCheck({ token: currentToken, state: payload.data.isOwner ? 'owner' : 'mismatch' });
+                        if (!payload.data.isOwner) {
+                            setOwnerCheck({ token: currentToken, state: 'mismatch' });
+                            return;
+                        }
+                        await commitOwnerIfStillConfigured();
                         return;
                     }
                     setOwnerCheck({ token: currentToken, state: 'error' });
@@ -197,16 +259,20 @@ function DotSetup() {
                         redirect: 'error',
                         signal: controller.signal,
                     });
-                    if (controller.signal.aborted) return;
+                    if (!isCurrentOwnerRequest()) return;
                     if (machinesRes.ok) {
                         const machinesPayload = await machinesRes.json().catch(() => null) as {
                             ok?: unknown;
                             data?: { workers?: Array<{ id?: unknown }> };
                         } | null;
-                        if (controller.signal.aborted) return;
+                        if (!isCurrentOwnerRequest()) return;
                         if (machinesPayload?.ok === true && Array.isArray(machinesPayload.data?.workers)) {
                             const ownsSingleHostWorker = machinesPayload.data.workers.some(w => w?.id === 'single-host-worker');
-                            setOwnerCheck({ token: currentToken, state: ownsSingleHostWorker ? 'owner' : 'mismatch' });
+                            if (!ownsSingleHostWorker) {
+                                setOwnerCheck({ token: currentToken, state: 'mismatch' });
+                                return;
+                            }
+                            await commitOwnerIfStillConfigured();
                             return;
                         }
                     }
@@ -214,7 +280,7 @@ function DotSetup() {
                 // Fail closed: never claim ownership or show completion when verification cannot succeed.
                 setOwnerCheck({ token: currentToken, state: 'error' });
             } catch {
-                if (!controller.signal.aborted) {
+                if (isCurrentOwnerRequest()) {
                     setOwnerCheck({ token: currentToken, state: 'error' });
                 }
             }
@@ -230,11 +296,17 @@ function DotSetup() {
         setAccountMismatch(false);
         mismatchedSecretRef.current = null;
         setOwnerCheck(null);
+        setStatus(prev => (prev ? { ...prev, configured: false, pending: true } : null));
         setStatusAttempt(value => value + 1);
     };
 
     const retryOwnerCheck = () => {
+        // Re-fetch both live setup readiness and current account ownership; never reuse a stale
+        // configured=true status captured before Control restarted or became unavailable.
+        setError('');
         setOwnerCheck(null);
+        setStatus(prev => (prev ? { ...prev, configured: false, pending: true } : null));
+        setStatusAttempt(value => value + 1);
         setOwnerCheckAttempt(value => value + 1);
     };
 

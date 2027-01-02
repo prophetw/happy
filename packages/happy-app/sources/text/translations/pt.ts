@@ -352,7 +352,9 @@ export const pt: TranslationStructure = {
     session: {
         inputPlaceholder: 'Digite uma mensagem ...',
         inactiveArchived: 'Esta sessão está inativa.',
+        inactiveOffline: en.session.inactiveOffline,
         codexSleeping: 'Esta conversa está suspensa. Envie uma mensagem para continuar quando o computador estiver online.',
+        sleepingOffline: en.session.sleepingOffline,
         resumeFromTerminal: 'Para retomá-la pelo terminal:',
         newChat: 'Novo chat',
         statusBarContext: 'Contexto',

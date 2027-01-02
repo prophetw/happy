@@ -518,4 +518,44 @@ describe('Happy Agent composer on send', () => {
         await expect(sending).resolves.toBe(true);
         expect(mocks.clearDraft).not.toHaveBeenCalled();
     });
+
+    it('accepts authoritative server active=false on fetchSessions even if local pre-fetch activeAt is slightly newer, while keeping live heartbeats received during the fetch', async () => {
+        const live = await sessionRecord('presence-session');
+        fetchMock.mockResolvedValueOnce({ ok: true, json: async () => ({ sessions: [{ ...live, active: true, activeAt: 100 }] }) });
+        await engine.fetchSessions();
+        // Simulate an unflushed ephemeral heartbeat cached locally BEFORE the next refresh
+        mocks.state.sessions['presence-session'] = {
+            ...mocks.state.sessions['presence-session'],
+            active: true,
+            activeAt: 120,
+            thinking: true,
+        };
+
+        // Server expired the session to active=false at DB timestamp 100 (< cached 120)
+        fetchMock.mockResolvedValueOnce({ ok: true, json: async () => ({ sessions: [{ ...live, active: false, activeAt: 100 }] }) });
+        await engine.fetchSessions();
+        expect(mocks.state.sessions['presence-session']).toMatchObject({
+            active: false,
+            activeAt: 100,
+            thinking: false,
+        });
+
+        // Now verify a live heartbeat arriving DURING an in-flight fetch still wins
+        let finish!: (response: unknown) => void;
+        fetchMock.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+        const refreshing = engine.fetchSessions();
+        mocks.state.sessions['presence-session'] = {
+            ...mocks.state.sessions['presence-session'],
+            active: true,
+            activeAt: 250,
+            thinking: true,
+        };
+        finish({ ok: true, json: async () => ({ sessions: [{ ...live, active: false, activeAt: 100 }] }) });
+        await refreshing;
+        expect(mocks.state.sessions['presence-session']).toMatchObject({
+            active: true,
+            activeAt: 250,
+            thinking: true,
+        });
+    });
 });

@@ -65,6 +65,7 @@ import { GitFileStatus } from '@/sync/gitStatusFiles';
 import { useOverlayNav } from '@/-session/sessionOverlayNav';
 import { formatPathRelativeToHome, getResumeCommandBlock, getSessionAvatarId, getSessionName, useSessionStatus } from '@/utils/sessionUtils';
 import { MISSING_SESSION, useSessionQuickActions } from '@/hooks/useSessionQuickActions';
+import { resolveInactiveSessionHint } from './inactiveSessionHint';
 import { isVersionSupported, MINIMUM_CLI_VERSION } from '@/utils/versionUtils';
 import * as Clipboard from 'expo-clipboard';
 import { Ionicons } from '@expo/vector-icons';
@@ -1092,7 +1093,9 @@ export function SessionViewLoaded({
     const sessionUsage = useSessionUsage(sessionId ?? '');
     const alwaysShowContextSize = useSetting('alwaysShowContextSize');
     const experiments = useSetting('experiments');
-    const { canResume, resumeSession, resumingSession, willStartFreshContext } = useSessionQuickActions(sessionOrMissing, { dotExecution, dotTaskId, dotSendRequestId });
+    const { canResume, resumeSession, resumingSession, willStartFreshContext, sleepAction, resumeSessionSubtitle } = useSessionQuickActions(sessionOrMissing, { dotExecution, dotTaskId, dotSendRequestId });
+    const sleepUnavailableReason = sleepAction.kind !== 'none' ? sleepAction.reason : undefined;
+    const resumeUnavailableReason = !canResume ? (sleepUnavailableReason || resumeSessionSubtitle || undefined) : undefined;
     const isDisconnected = !sessionStatus.isConnected;
     // A quota popup may ask an AGY session to re-read its account quota. Never
     // wake or wait on a chat that is offline or asleep; the popup says so and
@@ -1712,6 +1715,7 @@ export function SessionViewLoaded({
                     willStartFreshContext={willStartFreshContext}
                     resumeCommandBlock={resumeCommandBlock}
                     canResume={canResume}
+                    resumeUnavailableReason={resumeUnavailableReason}
                     resuming={resumingSession}
                     onResume={resumeSession}
                 />
@@ -1861,6 +1865,7 @@ function InactiveArchivedHint(props: {
     willStartFreshContext?: boolean;
     resumeCommandBlock: NonNullable<ReturnType<typeof getResumeCommandBlock>> | null;
     canResume: boolean;
+    resumeUnavailableReason?: string;
     resuming: boolean;
     onResume: () => void;
 }) {
@@ -1872,24 +1877,14 @@ function InactiveArchivedHint(props: {
         textAlign: 'left' as const,
     };
 
-    const sleepMeta = props.sleepMeta;
-    const hintMessage = (() => {
-        if (!props.sleeping) return t('session.inactiveArchived');
-        const notes: string[] = [];
-        if (sleepMeta?.releaseState === 'pending-offline') {
-            notes.push('会话已手动休眠（宿主机离线，待恢复在线后释放残留进程）。');
-        } else if (sleepMeta?.releaseState === 'releasing') {
-            notes.push('会话已手动休眠，正在等待目标进程退出确认。');
-        } else if (sleepMeta?.releaseState === 'failed') {
-            notes.push('会话已手动休眠，但进程释放未确认，可在会话详情页重试释放。');
-        } else if (sleepMeta?.interrupted) {
-            notes.push('会话已手动休眠（上次执行已中断，唤醒后不会自动重放旧请求）。');
-        }
-        if (props.willStartFreshContext || sleepMeta?.nativeContinuity === 'fresh-context') {
-            notes.push('无原生检查点：唤醒后将在原会话与原目录内开启新的原生上下文继续对话，原有聊天历史完整保留。');
-        }
-        return notes.length > 0 ? notes.join(' ') : t('session.codexSleeping');
-    })();
+    const { hintMessage, showWakeButton, showTerminalResume } = resolveInactiveSessionHint({
+        sleeping: props.sleeping,
+        sleepMeta: props.sleepMeta,
+        willStartFreshContext: props.willStartFreshContext,
+        canResume: props.canResume,
+        resumeUnavailableReason: props.resumeUnavailableReason,
+        hasResumeCommandBlock: Boolean(props.resumeCommandBlock),
+    });
 
     return (
         <View style={{
@@ -1902,13 +1897,13 @@ function InactiveArchivedHint(props: {
                 <Text style={hintTextStyle}>
                     {hintMessage}
                 </Text>
-                {props.canResume || props.sleeping ? null : props.resumeCommandBlock && (
+                {showTerminalResume && (
                     <Text style={hintTextStyle}>
                         {t('session.resumeFromTerminal')}
                     </Text>
                 )}
             </View>
-            {props.canResume ? (
+            {showWakeButton ? (
                 <Pressable
                     onPress={props.onResume}
                     disabled={props.resuming}
@@ -1936,7 +1931,7 @@ function InactiveArchivedHint(props: {
                         </Text>
                     )}
                 </Pressable>
-            ) : !props.sleeping && props.resumeCommandBlock && (
+            ) : showTerminalResume && props.resumeCommandBlock && (
                 <ResumeCommandCopyBlock resumeCommandBlock={props.resumeCommandBlock} />
             )}
         </View>

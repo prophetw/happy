@@ -396,7 +396,9 @@ export const en: TranslationStructure = {
     session: {
         inputPlaceholder: 'Type a message ...',
         inactiveArchived: 'This session is asleep. Wake it to continue in the original conversation.',
+        inactiveOffline: 'This session is currently offline and cannot be woken from this page.',
         codexSleeping: 'This chat is asleep. Send a message or click Wake session to continue when its machine is online.',
+        sleepingOffline: 'This chat is asleep and cannot be woken from this page right now.',
         resumeFromTerminal: 'To resume it from the terminal:',
         newChat: 'New chat',
         statusBarContext: 'Context',

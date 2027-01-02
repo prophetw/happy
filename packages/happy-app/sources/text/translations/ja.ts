@@ -354,7 +354,9 @@ export const ja: TranslationStructure = {
     session: {
         inputPlaceholder: 'メッセージを入力...',
         inactiveArchived: 'このセッションは非アクティブです。',
+        inactiveOffline: en.session.inactiveOffline,
         codexSleeping: 'このチャットはスリープ中です。メッセージを送ると、元のマシンがオンラインのときに再開します。',
+        sleepingOffline: en.session.sleepingOffline,
         resumeFromTerminal: 'ターミナルから再開するには:',
         newChat: '新規チャット',
         statusBarContext: 'コンテキスト',

@@ -353,7 +353,9 @@ export const es: TranslationStructure = {
     session: {
         inputPlaceholder: 'Escriba un mensaje ...',
         inactiveArchived: 'Esta sesión está inactiva.',
+        inactiveOffline: en.session.inactiveOffline,
         codexSleeping: 'Este chat está en reposo. Envía un mensaje para continuar cuando el equipo esté conectado.',
+        sleepingOffline: en.session.sleepingOffline,
         resumeFromTerminal: 'Para reanudarla desde la terminal:',
         newChat: 'Chat nuevo',
         statusBarContext: 'Contexto',

@@ -1,6 +1,7 @@
-import { onShutdown } from "@/utils/shutdown";
+import { isShutdown, onShutdown, shutdownSignal } from "@/utils/shutdown";
 import { Fastify } from "./types";
 import { buildMachineActivityEphemeral, ClientConnection, eventRouter } from "@/app/events/eventRouter";
+import { DISCONNECT_OFFLINE_GRACE_MS, markDisconnectedMachineOffline, markDisconnectedSessionOffline } from "@/app/presence/timeout";
 import { Server } from "socket.io";
 import { createAdapter } from "@socket.io/redis-streams-adapter";
 import { Redis } from "ioredis";
@@ -171,16 +172,39 @@ export function startSocket(app: Fastify) {
 
             log({ module: 'websocket' }, `User disconnected: ${userId}`);
 
-            // Broadcast daemon offline status only if no other socket for this machine remains connected
+            const disconnectedAt = Date.now();
+            const scheduleOfflinePersistence = (persist: () => Promise<boolean>) => {
+                if (isShutdown()) return;
+                const timer = setTimeout(() => {
+                    shutdownSignal.removeEventListener('abort', onAbort);
+                    void persist().catch((error) => {
+                        log({ module: 'websocket', level: 'error' }, `Disconnect offline persistence failed: ${error}`);
+                    });
+                }, DISCONNECT_OFFLINE_GRACE_MS);
+                const onAbort = () => clearTimeout(timer);
+                shutdownSignal.addEventListener('abort', onAbort, { once: true });
+                if (typeof timer === 'object' && timer !== null && 'unref' in timer) {
+                    (timer as NodeJS.Timeout).unref();
+                }
+            };
+
+            // Broadcast daemon offline status only if no other socket for this machine remains connected,
+            // and persist active=false after a brief reconnect grace window if it does not return.
             if (connection.connectionType === 'machine-scoped') {
                 void eventRouter.hasMachineConnection(userId, connection.machineId, socket.id).then((stillConnected) => {
                     if (stillConnected) return;
-                    const machineActivity = buildMachineActivityEphemeral(connection.machineId, false, Date.now());
+                    const machineActivity = buildMachineActivityEphemeral(connection.machineId, false, disconnectedAt);
                     eventRouter.emitEphemeral({
                         userId,
                         payload: machineActivity,
                         recipientFilter: { type: 'user-scoped-only' }
                     });
+                    scheduleOfflinePersistence(() => markDisconnectedMachineOffline(userId, connection.machineId, disconnectedAt));
+                }).catch(() => {});
+            } else if (connection.connectionType === 'session-scoped') {
+                void eventRouter.hasSessionConnection(userId, connection.sessionId, socket.id).then((stillConnected) => {
+                    if (stillConnected) return;
+                    scheduleOfflinePersistence(() => markDisconnectedSessionOffline(userId, connection.sessionId, disconnectedAt));
                 }).catch(() => {});
             }
         });
