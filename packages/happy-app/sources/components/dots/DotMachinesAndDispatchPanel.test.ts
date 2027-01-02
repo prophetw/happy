@@ -1,14 +1,13 @@
 import * as React from 'react';
 // @ts-expect-error react-test-renderer has no declarations in this workspace.
 import { act, create } from 'react-test-renderer';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { DotDispatchOverride } from '@slopus/happy-wire';
 import type { DotDispatchConfig } from '@/sync/dotsWorkspaceRead';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const mocks = vi.hoisted(() => ({
-    directoryAccess: vi.fn(),
     machines: [
         { id: 'machine-a', metadata: { displayName: '4090Wsl2', homeDir: '/home/dev' } },
         { id: 'machine-b', metadata: { displayName: 'MiniNeo', homeDir: '/Users/dev' } },
@@ -76,10 +75,6 @@ vi.mock('@/sync/storage', () => ({
     useMachine: (id: string) => mocks.machines.find(m => m.id === id) ?? null,
 }));
 
-vi.mock('@/sync/dotHostRead', () => ({
-    directoryAccess: (...args: unknown[]) => mocks.directoryAccess(...args),
-    dotHostReadError: (err: unknown) => (err instanceof Error ? err.message : 'host_read_error'),
-}));
 
 vi.mock('@/components/DirectoryPicker', () => ({
     DirectoryPicker: ({ onSelectDirectory }: any) => React.createElement(
@@ -141,7 +136,6 @@ function sampleConfig(overrides?: Partial<DotDispatchConfig>): DotDispatchConfig
                 allowedAgents: null,
                 defaultDispatch: null,
                 shortcuts: [{ machineID: 'machine-a', projectID: 'dir_1', directory: '/home/dev/ops', alias: '运维目录' }],
-                access: { revision: 0, roots: null, denied: [] },
                 rawCatalog: {
                     defaultAgent: 'codex',
                     agents: [
@@ -167,12 +161,11 @@ function sampleConfig(overrides?: Partial<DotDispatchConfig>): DotDispatchConfig
                 hostReadSupported: true,
                 enabled: true,
                 isDefault: false,
-                taskBlocker: 'DOT_EXECUTOR_NOT_ISOLATED',
-                controlBlocker: 'DOT_EXECUTOR_NOT_ISOLATED',
+                taskBlocker: 'WORKER_HOST_READ_UPGRADE_REQUIRED',
+                controlBlocker: 'WORKER_HOST_READ_UPGRADE_REQUIRED',
                 allowedAgents: null,
                 defaultDispatch: null,
                 shortcuts: [],
-                access: { revision: 2, roots: ['/Users/dev/code'], denied: [] },
                 catalogUnavailable: 'blocked',
             },
             {
@@ -229,11 +222,7 @@ describe('DotModelPolicy', () => {
 });
 
 describe('DotMachinesAndDispatchPanel', () => {
-    beforeEach(() => {
-        mocks.directoryAccess.mockReset().mockResolvedValue({});
-    });
-
-    it('renders controller badge, online/blocker/offline cards, inline isolation unblock, shortcuts and saves unified update', async () => {
+    it('renders controller badge, online/blocker/offline cards, machine access, shortcuts and saves unified update', async () => {
         const config = sampleConfig();
         const save = vi.fn().mockResolvedValue(true);
         const loadConfig = vi.fn().mockResolvedValue(config);
@@ -260,7 +249,7 @@ describe('DotMachinesAndDispatchPanel', () => {
         expect(text).not.toContain('执行器默认值：High');
         expect(text).not.toContain('跟随 Worker');
         expect(text).toContain('在线 · 可接单');
-        expect(text).toContain('在线 · 派活受阻（目录隔离拦截）');
+        expect(text).toContain('在线 · 需升级机器端软件');
         expect(text).toContain('离线 · 不可接单');
         expect(text).toContain('运维目录');
         expect(text).not.toContain('跟随机器授权');
@@ -268,16 +257,8 @@ describe('DotMachinesAndDispatchPanel', () => {
         expect(text).not.toContain('bypassPermissions');
         expect(renderer.root.findAll((node: any) => String(node.props.testID ?? '').startsWith('dot-mode-'))).toHaveLength(0);
 
-        // Clicking inline unblock on machine-b calls directoryAccess set-access with roots: null.
-        const unblockBtn = renderer.root.findByProps({ testID: 'dot-machine-unrestrict-machine-b' });
-        await act(async () => { await unblockBtn.props.onPress(); });
-        expect(mocks.directoryAccess).toHaveBeenCalledWith('ws-session', {
-            action: 'set-access',
-            dotId: config.dotId,
-            machineID: 'machine-b',
-            revision: 2,
-            roots: null,
-        });
+        expect(text).toContain('快捷目录只作收藏');
+        expect(text).not.toMatch(/目录访问范围|高级目录权限|解除目录限制/);
 
         // Disable machine-c, set default machine-a, narrow agent on machine-a to codex, remove shortcut, then save.
         const toggleC = renderer.root.findByProps({ testID: 'dot-machine-toggle-machine-c' });

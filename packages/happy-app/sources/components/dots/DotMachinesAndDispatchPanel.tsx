@@ -9,7 +9,6 @@ import { PickerSheet, PickerSheetOption } from '@/components/PickerSheet';
 import { DotChoicePicker } from './DotDispatchDefaultsFields';
 import { dotExplicitPermissionLabel, dotPermissionModeLabel } from './dotPermissionLabels';
 import { dotPanelColors } from './dotPanelColors';
-import { directoryAccess, dotHostReadError } from '@/sync/dotHostRead';
 import type { DotsWorkspaceCommandResult } from '@/sync/dotsWorkspaceCommand';
 import type { DotDispatchConfig, DotDispatchMachineItem, ReadDotDispatchConfig } from '@/sync/dotsWorkspaceRead';
 import { machineLabels } from '@/sync/machineLabel';
@@ -52,7 +51,6 @@ export type DotMachinesDispatchEditor = {
     resultFor: (requestId: string) => DotsWorkspaceCommandResult | undefined;
     checkReceipt: (requestId: string) => Promise<void>;
     onSavedConfig?: (config: DotDispatchConfig) => void;
-    onOpenConnections?: () => void;
     onOpenAutomationSettings?: () => void;
     onOpenDispatchModelsSettings?: () => void;
 };
@@ -143,19 +141,6 @@ function blockerDescription(machine: DotDispatchMachineItem, enabled: boolean): 
             detail: '目标机器当前离线或 happy-automation-worker 未连接；点名该机时会明确失败，不会静默改派其他机器。',
         };
     }
-    if (machine.controlBlocker === 'DOT_EXECUTOR_NOT_ISOLATED') {
-        const reasons: string[] = [];
-        if (machine.access?.roots !== null && machine.access?.roots !== undefined) {
-            reasons.push(`已限制到 ${machine.access.roots.length} 个目录`);
-        }
-        if (machine.access?.denied?.length) {
-            reasons.push(`保留 ${machine.access.denied.length} 条目录撤销`);
-        }
-        return {
-            label: '在线 · 派活受阻（目录隔离拦截）',
-            detail: `该机器${reasons.length ? `（${reasons.join('、')}）` : ''}处于目录限制/撤销状态，当前执行器不支持目录隔离，已被服务端拒绝派活。`,
-        };
-    }
     if (machine.controlBlocker === 'WORKER_HOST_READ_UPGRADE_REQUIRED') {
         return {
             label: '在线 · 需升级机器端软件',
@@ -171,7 +156,7 @@ function blockerDescription(machine: DotDispatchMachineItem, enabled: boolean): 
     if (!enabled) {
         return {
             label: '在线 · 本 Dot 已停用',
-            detail: '已从本 Dot 的执行机器列表中隐藏并拦截派活（不影响其他 Dot，也不改动目录权限或其他机器的网络/SSH 连通性）。可随时在此重新启用。',
+            detail: '本 Dot 已停用这台机器。重新启用后可继续派活，其他 Dot 的设置不受影响。',
         };
     }
     if (machine.taskBlocker === 'DOT_AGENT_NOT_ALLOWED') {
@@ -226,8 +211,6 @@ export function DotMachinesAndDispatchPanel({
     const [expandedMachines, setExpandedMachines] = React.useState<Record<string, boolean>>({});
     const [shortcutInputs, setShortcutInputs] = React.useState<Record<string, { directory: string; alias: string; error?: string }>>({});
 
-    const [accessBusyMachine, setAccessBusyMachine] = React.useState<string | null>(null);
-    const [accessNotice, setAccessNotice] = React.useState<string | null>(null);
     const [saveRequestId, setSaveRequestId] = React.useState<string | null>(null);
     const [saveError, setSaveError] = React.useState<string | null>(null);
     const [saveNotice, setSaveNotice] = React.useState<string | null>(null);
@@ -451,31 +434,6 @@ export function DotMachinesAndDispatchPanel({
         });
     };
 
-    const handleResolveAccess = async (machine: DotDispatchMachineItem, roots: string[] | null, restoreDirectory?: string) => {
-        if (!machine.access) return;
-        setAccessBusyMachine(machine.machineID);
-        setAccessNotice(null);
-        setSaveError(null);
-        try {
-            await directoryAccess(editor.workspaceSessionId, {
-                action: 'set-access',
-                dotId,
-                machineID: machine.machineID,
-                revision: machine.access.revision,
-                roots,
-                ...(restoreDirectory ? { restoreDirectory } : {}),
-            });
-            setAccessNotice(restoreDirectory
-                ? `已恢复目录 ${restoreDirectory} 的访问。`
-                : '已解除该机器的目录限制，恢复沿用本机默认权限。');
-            await load();
-        } catch (err) {
-            setSaveError(dotHostReadError(err));
-        } finally {
-            setAccessBusyMachine(null);
-        }
-    };
-
     const handleSave = async () => {
         if (!config || !isDirty || busy) return;
         const requestId = randomUUID();
@@ -542,7 +500,7 @@ export function DotMachinesAndDispatchPanel({
                 </Pressable>
             </View>
             <Text style={muted}>
-                直接展示账号下可见机器；机器与 执行器范围均为可选，不限制时沿用原权限且各 Dot 互不影响。快捷目录仅用于定位，增删不会改变目录权限。
+                启用机器后，本 Dot 可以在执行账号有权访问的目录中派活，仍受系统和执行器权限限制。快捷目录只作收藏，未收藏的目录也可直接指定。关闭机器会阻止本 Dot 后续派活，不会终止已启动的任务。
             </Text>
 
             {loading && !config && (
@@ -719,25 +677,8 @@ export function DotMachinesAndDispatchPanel({
                                             {statusInfo.detail}
                                         </Text>
                                         <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
-                                            {machine.controlBlocker === 'DOT_EXECUTOR_NOT_ISOLATED' && machine.access?.roots !== null && machine.access?.roots !== undefined && (
-                                                chipButton(
-                                                    accessBusyMachine === machine.machineID ? '解除中…' : '解除目录限制',
-                                                    () => void handleResolveAccess(machine, null),
-                                                    { disabled: busy || accessBusyMachine === machine.machineID, primary: true, testID: `dot-machine-unrestrict-${machine.machineID}` },
-                                                )
-                                            )}
-                                            {machine.controlBlocker === 'DOT_EXECUTOR_NOT_ISOLATED' && machine.access?.denied?.map(dir => (
-                                                <React.Fragment key={dir}>
-                                                    {chipButton(
-                                                        `恢复撤销目录 ${dir}`,
-                                                        () => void handleResolveAccess(machine, machine.access!.roots, dir),
-                                                        { disabled: busy || accessBusyMachine === machine.machineID, testID: `dot-machine-restore-denied-${machine.machineID}` },
-                                                    )}
-                                                </React.Fragment>
-                                            ))}
                                             {!machine.online && chipButton('重新检测状态', () => void load(machine.machineID), { disabled: busy || probingMachine === machine.machineID })}
                                             {!machine.online && editor.onOpenAutomationSettings && chipButton('检查自动化设置', editor.onOpenAutomationSettings)}
-                                            {machine.controlBlocker && editor.onOpenConnections && chipButton('高级目录与连接管理', editor.onOpenConnections)}
                                         </View>
                                     </View>
                                 )}
@@ -940,7 +881,7 @@ export function DotMachinesAndDispatchPanel({
                                         {/* Section C: Locator-only Shortcuts */}
                                         <View style={{ gap: 8, paddingTop: 8, borderTopWidth: 1, borderTopColor: colors.divider }}>
                                             <Text style={{ color: colors.text, fontSize: 13, fontWeight: '600' }}>
-                                                快捷目录（仅定位，增删不改权限）
+                                                快捷目录（仅收藏）
                                             </Text>
                                             {machineShortcuts.length === 0 ? (
                                                 <Text style={muted}>尚未添加快捷目录；派活时也可在消息或输入框直接填写绝对路径。</Text>
@@ -1011,25 +952,12 @@ export function DotMachinesAndDispatchPanel({
                                             </View>
                                         </View>
 
-                                        {/* Section D: Advanced Directory Access Link (Same Source) */}
-                                        {editor.onOpenConnections && (
-                                            <View style={[styles.rowBetween, { paddingTop: 6, borderTopWidth: 1, borderTopColor: colors.divider }]}>
-                                                <Text style={{ color: secondary, fontSize: 12, flex: 1 }}>
-                                                    目录访问范围：{machine.access?.roots ? `限制 ${machine.access.roots.length} 个根目录` : '沿用本机权限'}
-                                                    {machine.access?.denied?.length ? ` · 已撤销 ${machine.access.denied.length} 项` : ''}
-                                                </Text>
-                                                <Pressable accessibilityRole="button" onPress={editor.onOpenConnections} style={styles.linkBtn}>
-                                                    <Text style={{ color: colors.textLink, fontSize: 12 }}>高级目录权限</Text>
-                                                </Pressable>
-                                            </View>
-                                        )}
                                     </View>
                                 )}
                             </View>
                         );
                     })}
 
-                    {accessNotice && <Text accessibilityLiveRegion="polite" style={muted}>{accessNotice}</Text>}
                     {saveNotice && !isDirty && <Text accessibilityLiveRegion="polite" style={{ color: colors.textLink, fontSize: 13 }}>{saveNotice}</Text>}
                     {saveError && <Text accessibilityRole="alert" style={{ color: colors.textDestructive, fontSize: 13, lineHeight: 20 }}>{saveError}</Text>}
                     {saveRequestId && <Text accessibilityLiveRegion="polite" style={muted}>正在保存本 Dot 的执行机器与权限设置…</Text>}

@@ -908,7 +908,6 @@ export function DotSessionContent({ session, metadata, active, children, search,
                 resultFor: data.resultFor,
                 checkReceipt: data.checkReceipt,
                 onSavedConfig: setDispatchConfig,
-                onOpenConnections: () => setManagingConnections(true),
                 onOpenAutomationSettings: () => router.push('/settings/automation' as Href),
                 onOpenDispatchModelsSettings: () => router.push('/settings/agents' as Href),
                 save: (requestId, expectedEditVersion, payload) => {

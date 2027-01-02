@@ -1,4 +1,4 @@
-import type { DirectoryAccess } from '@/sync/dotHostRead';
+import type { FileMachines } from '@/sync/dotHostRead';
 
 // Relay accepts 10 MiB including the authenticated filename, up to 32
 // wrapped file keys, nonces and tags. Keep one stable limit for all Dots.
@@ -34,9 +34,9 @@ export function dotFileMessage(name: string, ref: string, message: string) {
     return dotFilesMessage([{ name, ref }], message);
 }
 
-// Mirror Control's assertExecutor. Offline authorized machines can receive a queued task.
-export function dotFileMachines(access: DirectoryAccess, dotId: string) {
-    const ids = new Set(access.workers.filter(w => w.roots === null && !w.denied.length).map(w => w.machineID));
+// The Host already filters these recipients by the Dot's machine switches.
+export function dotFileMachines(access: FileMachines, dotId: string) {
+    const ids = new Set(access.machineIDs);
     if (access.dotId !== dotId || !ids.size || ids.size > 32) throw new Error('No eligible Dot file recipients');
     return [...ids];
 }

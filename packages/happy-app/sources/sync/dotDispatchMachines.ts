@@ -79,7 +79,7 @@ export function dispatchMachineReader(api: Pick<ReturnType<typeof automationAppr
 
 export function machineGrantFailure(error: unknown): string {
     const code = error instanceof Error ? error.message : '';
-    if (['DOT_EXECUTOR_NOT_ISOLATED', 'SCOPE_DENIED', 'GRANT_REVOKED', 'GRANT_EXPIRED', 'GRANT_NOT_APPROVED', 'FORBIDDEN'].includes(code))
+    if (['SCOPE_DENIED', 'GRANT_REVOKED', 'GRANT_EXPIRED', 'GRANT_NOT_APPROVED', 'FORBIDDEN'].includes(code))
         return '部分授权已失效或不允许派发。请核对这台机器的授权后重试。';
     if (code === 'UNSUPPORTED_VERSION') return '请升级这台机器的 Worker 后重试。';
     if (code === 'CATALOG_TIMEOUT') return '读取派发目录超时，请稍后重试。';

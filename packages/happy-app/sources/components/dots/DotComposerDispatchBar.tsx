@@ -27,7 +27,6 @@ function shortDir(dir: string): string {
 
 export function unavailableMachineReason(machine: DotDispatchMachineItem): string | null {
     if (!machine.online) return '离线';
-    if (machine.controlBlocker === 'DOT_EXECUTOR_NOT_ISOLATED') return '目录隔离受阻';
     if (machine.controlBlocker === 'WORKER_HOST_READ_UPGRADE_REQUIRED') return '需升级 Worker';
     if (machine.controlBlocker === 'DOT_PROJECT_METHODS_UNAVAILABLE') return '权限未就绪';
     if (!machine.enabled) return '本 Dot 已停用';

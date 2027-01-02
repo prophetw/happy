@@ -31,7 +31,7 @@ import { ActivityUpdateAccumulator } from './reducer/activityUpdateAccumulator';
 import { randomUUID, getRandomBytes } from 'expo-crypto';
 import { deriveKey } from '@/encryption/deriveKey';
 import { DOT_FILE_LIMIT, dotFileMachines } from '@/utils/dotFile';
-import { directoryAccess } from './dotHostRead';
+import { dotFileRecipients } from './dotHostRead';
 import * as Notifications from 'expo-notifications';
 import { syncCurrentPushToken } from './pushRegistration';
 import { Platform, AppState, type AppStateStatus } from 'react-native';
@@ -1084,12 +1084,12 @@ class Sync {
             if (this.credentials !== credentials || getServerUrl() !== server || current?.kind !== 'dot'
                 || current.dotId !== dot.dotId || current.workspaceId !== dot.workspaceId) throw new Error('Dot changed');
         };
-        // A new Dot can dispatch to an owner directory before its first project grant exists.
+        // Encrypt only for the machines currently enabled for this Dot.
         await this.ensureSessionReady(dot.workspaceSessionId);
         check();
-        const access = await directoryAccess(dot.workspaceSessionId, { action: 'access', dotId: dot.dotId });
+        const recipients = await dotFileRecipients(dot.workspaceSessionId, dot.dotId);
         check();
-        const keys = dotFileMachines(access, dot.dotId).map(id => {
+        const keys = dotFileMachines(recipients, dot.dotId).map(id => {
             const key = this.encryption.getMachineDataKey(id);
             if (!key) throw new Error('Missing Dot machine key');
             return key;

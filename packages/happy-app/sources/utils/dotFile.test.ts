@@ -40,11 +40,9 @@ it('reserves room for the largest header and accepts binary and extensionless na
     expect(safeFileName('a.bin')).toBe('a.bin');
 });
 
-it('includes eligible first dispatch machines without existing tasks and excludes restricted executors', () => {
-    const machine = { machineID: 'fresh', name: 'new', online: false, roots: null, denied: [], revision: 0 };
-    const access = { dotId: 'dot', dots: [], workers: [machine, machine,
-        { ...machine, machineID: 'limited', roots: ['/project'] }, { ...machine, machineID: 'blocked', denied: ['/data'] }] };
+it('uses only the Host recipients and rejects an empty or mismatched Dot', () => {
+    const access = { dotId: 'dot', machineIDs: ['fresh', 'fresh'] };
     expect(dotFileMachines(access, 'dot')).toEqual(['fresh']);
     expect(() => dotFileMachines(access, 'other')).toThrow();
-    expect(() => dotFileMachines({ ...access, workers: access.workers.slice(2) }, 'dot')).toThrow();
+    expect(() => dotFileMachines({ ...access, machineIDs: [] }, 'dot')).toThrow();
 });

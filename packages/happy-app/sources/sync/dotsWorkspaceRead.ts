@@ -176,12 +176,6 @@ const dotDispatchShortcutSchema = z.object({
     alias: z.string().max(48).optional(),
 });
 
-const dotDispatchMachineAccessSchema = z.object({
-    revision: z.number().int().nonnegative(),
-    roots: z.array(z.string()).nullable(),
-    denied: z.array(z.string()),
-});
-
 const dotDispatchMachineItemSchema = z.object({
     workerID: dotMachineProject.shape.machineID,
     machineID: dotMachineProject.shape.machineID,
@@ -203,7 +197,6 @@ const dotDispatchMachineItemSchema = z.object({
     routingDispatch: dotDispatchDefaults.nullable().optional(),
     explicitDefaultDispatch: dotDispatchDefaults.nullable().optional(),
     shortcuts: z.array(dotDispatchShortcutSchema),
-    access: dotDispatchMachineAccessSchema.optional(),
     rawCatalog: dotDispatchCatalog.optional(),
     catalog: dotDispatchCatalog.optional(),
     catalogUnavailable: z.enum(['offline', 'blocked', 'denied', 'unknown']).optional(),

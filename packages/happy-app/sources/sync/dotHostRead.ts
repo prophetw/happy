@@ -28,19 +28,13 @@ export const HostReadListDataSchema = z.object({
 export type HostReadGrant = z.infer<typeof HostReadGrantSchema>;
 export type HostReadListData = z.infer<typeof HostReadListDataSchema>;
 
-const accessData = z.object({
-    dotId: z.string().optional(), dots: z.array(z.object({ id: z.string(), name: z.string() })),
-    workers: z.array(z.object({ machineID: z.string(), name: z.string(), online: z.boolean(),
-        revision: z.number().int().nonnegative(), roots: z.array(z.string()).nullable(), denied: z.array(z.string()) })),
-});
-export type DirectoryAccess = z.infer<typeof accessData>;
-type DirectoryRequest = { action: 'access'; dotId?: string }
-    | { action: 'set-access'; dotId: string; machineID: string; revision: number; roots: string[] | null; restoreDirectory?: string };
-export function directoryAccess(sessionId: string, request: DirectoryRequest) {
-    return callHostReadRpc(sessionId, request, accessData);
+const fileMachines = z.object({ dotId: z.string(), machineIDs: z.array(z.string().min(1)) });
+export type FileMachines = z.infer<typeof fileMachines>;
+export function dotFileRecipients(sessionId: string, dotId: string) {
+    return callHostReadRpc(sessionId, { action: 'file-machines', dotId }, fileMachines);
 }
 type RpcRequest =
-    | DirectoryRequest
+    | { action: 'file-machines'; dotId: string }
     | { action: 'list'; dotId?: string; includeInactive?: boolean }
     | { action: 'revoke'; grantID: string; dotId?: string; requestId: string };
 
@@ -93,7 +87,6 @@ export function formatHostReadRemaining(remainingMs: number): string {
 export function dotHostReadError(error: unknown): string {
     const code = (error as { code?: string } | null)?.code ?? (error instanceof Error ? error.message : '');
     const map: Record<string, string> = {
-        DOT_ACCESS_CHANGED: '目录范围已变化，请刷新并核对后再保存。',
         DOT_DIRECTORY_DENIED: '请使用真实目录的绝对路径，不能使用符号链接。',
         LAUNCH_POLICY_MISMATCH: 'Control 与目标机器的执行策略配置不一致或校验未通过，请核对两端配置后重试。',
         LAUNCH_POLICY_NO_INTERSECTION: 'Control 与目标机器的执行策略没有共同可用执行器或权限模式，请检查授权配置。',

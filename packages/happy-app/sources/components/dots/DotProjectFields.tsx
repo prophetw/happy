@@ -133,7 +133,7 @@ export function DotProjectFields({ editor, editing, saved, disabled, machineLabe
     }
     return <View style={{ gap: 8 }}>
         <Text accessibilityRole="header" style={{ ...text, fontSize: 18, fontWeight: '600' }}>快捷目录</Text>
-        {draft ? <Text style={muted}>{localDotHost ? '无需选择项目即可向本机派活。' : ''}已选 {selected.length} 项。添加或移除快捷目录不会改变电脑访问范围。</Text>
+        {draft ? <Text style={muted}>{localDotHost ? '无需选择项目即可向本机派活。' : ''}已选 {selected.length} 项。快捷目录只作收藏，也可以直接指定已启用机器上的其他目录。</Text>
             : error ? <Text style={muted}>{editing ? '快捷目录尚未读取，仍可保存其他设置。' : '可先创建 Dot，稍后再添加快捷目录。'}</Text>
                 : <ActivityIndicator accessibilityLabel="正在读取快捷目录" />}
         {!draft && saved && <Text style={muted}>工作台最近记录 · {saved.length

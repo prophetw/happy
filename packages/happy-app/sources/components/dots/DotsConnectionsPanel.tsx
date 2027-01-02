@@ -7,7 +7,6 @@ import { storage } from '@/sync/storage';
 import { getServerUrl } from '@/sync/serverConfig';
 import { readTestloopDotsMetadata } from '@/sync/testloopDots';
 import { DotsMcpPanel } from './DotsMcpPanel';
-import { DotDirectoryAccess } from './DotDirectoryAccess';
 import { DotsHostReadGrantsSection } from './DotsHostReadGrantsSection';
 
 /** Owner directory settings and optional service connections. */
@@ -40,8 +39,6 @@ export function DotsConnectionsPanel({ sessionId, workspaceId, dotId, onClose }:
                 </View>
                 <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 20, gap: 16 }}>
                     <DotsMcpPanel sessionId={sessionId} dotId={dotId} current={current} />
-                    <View style={{ height: 1, backgroundColor: theme.colors.divider }} />
-                    <DotDirectoryAccess sessionId={sessionId} dotId={dotId} current={current} />
                     <DotsHostReadGrantsSection sessionId={sessionId} dotId={dotId} current={current} />
                 </ScrollView>
             </View>
