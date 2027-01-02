@@ -310,7 +310,7 @@ Worker 保留四个普通并发位。双方通过 `GET /compatibility` 协商 `r
 
 结果按 `attribution:session_turn_only` 绑定执行会话和轮次。MCP 的 `happy_status({sessionID})` 默认返回进程、待输入和最近可验证的轮次，正文数组为空。`happy_result({sessionID, turnID})` 默认返回该轮次合并后的正文和终态证据。Worker 使用 Relay 的倒序读取，按文本项选择最终快照或连续偏移，拼接后的正文经过原有脱敏规则。`ready` 以实际轮次终止事件为准。
 
-合并查询最多扫描 12 页，每页最多 500 条 Relay 记录。返回最多 98 条文本和轮次起止证据，文本每条最多 16,000、总计最多 48,000 个 UTF-16 代码单元。读取覆盖不足、偏移有缺口或正文截断时返回 `data.truncated: true`。历史详情继续通过 `happy_events` 或带 `after_seq`、`cursor`、`limit` 的显式分页读取。显式分页的 `ready` 以该页包含的终止事件为准，游标按原始记录推进。REST 可用 `view=compact` 请求摘要或合并结果。旧版网关或 Worker 拒绝合并查询时，MCP 回退到原单页读取。
+合并查询默认最多扫描 12 页（6,000 条 Relay 记录）；若 Worker 在热队列或热队列未命中时的冷会话归档索引（`tasksForSession`）中找到同授权、同 Worker、同会话、同轮次的唯一已派发终态任务且发送序号与终态游标有效，则按该可信窗口从原终态游标倒扫至原发送序号（最多 48 页），避免同会话后续消息把旧轮挤出 6,000 条窗口而少读开头。返回最多 98 条文本和轮次起止证据，文本每条最多 16,000、总计最多 48,000 个 UTF-16 代码单元；超限时通过 `char_offset`/`max_chars` 有界分页读取全文。读取覆盖不足、缺少起始标记、偏移有缺口或正文截断时返回 `data.truncated: true`。历史详情继续通过 `happy_events` 或带 `after_seq`、`cursor`、`limit` 的显式分页读取。显式分页的 `ready` 以该页包含的终止事件为准，游标按原始记录推进。REST 可用 `view=compact` 请求摘要或合并结果。旧版网关或 Worker 拒绝合并查询时，MCP 回退到原单页读取。
 
 401 区分缺少/无效 proof；403 区分 scope、到期、撤销和绑定变更；409 区分 payload 冲突、批准或签名重放；426 表示旧协议；429 限流；413 过大请求；503 是服务不可用/读取结果不确定。无底层 HTTP/socket 错误对象回传。
 

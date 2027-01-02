@@ -1732,17 +1732,33 @@ export class ScopedWorker {
         const readingTurn = command.method === 'sessions.result';
         const snapshot = method === 'options.list' ? { workspaces: [], boundTurn: false, task: undefined } : this.queue.transaction((s, cold) => {
             const matches = (t: QueueTask) => t.grantID === live.id && t.workerID === live.workerID
-                && t.sessionID === command.sessionID && t.turnID === command.turnID && t.dispatched;
-            const bound = readingTurn ? target ?? s.tasks.find(matches)
-                ?? (live.dotReceiptOnly ? cold!.tasksForSession(String(command.sessionID)).find(matches) : undefined) : undefined;
-            return { workspaces: s.workspaces.filter(w => w.grantID === live.id),
-                boundTurn: !!bound, task: bound && (target || terminalTask(bound)) ? bound : undefined };
+                && t.sessionID === command.sessionID && t.turnID === command.turnID && t.dispatched === true;
+            let boundTurn = false;
+            let task: QueueTask | undefined;
+            if (readingTurn) {
+                if (target) {
+                    boundTurn = true;
+                    task = target;
+                } else if (typeof command.sessionID === 'string' && command.sessionID && typeof command.turnID === 'string' && command.turnID) {
+                    const hotMatches = s.tasks.filter(matches);
+                    if (hotMatches.length > 0) {
+                        boundTurn = hotMatches.length === 1;
+                        if (hotMatches.length === 1 && terminalTask(hotMatches[0])) task = hotMatches[0];
+                    } else {
+                        const coldMatches = cold!.tasksForSession(command.sessionID).filter(matches);
+                        boundTurn = coldMatches.length === 1;
+                        if (coldMatches.length === 1 && terminalTask(coldMatches[0])) task = coldMatches[0];
+                    }
+                }
+            }
+            return { workspaces: s.workspaces.filter(w => w.grantID === live.id), boundTurn, task };
         }, true);
         let workspaces = snapshot.workspaces;
         if (live.dotReceiptOnly && !internal && readingTurn && !snapshot.boundTurn)
             throw new ApiError('SCOPE_DENIED', 403);
         const pinned = snapshot.task;
-        const resultWindow = pinned?.seq && pinned.cursor > pinned.seq
+        const resultWindow = pinned && typeof pinned.seq === 'number' && Number.isSafeInteger(pinned.seq) && pinned.seq > 0
+            && Number.isSafeInteger(pinned.cursor) && pinned.cursor > pinned.seq
             ? { seq: pinned.seq, cursor: pinned.cursor, closeout: !!closeout } : undefined;
         const permittedDirectory = (directory: unknown) => projects.some(p => p.directory === directory) || !live.dotReceiptOnly && workspaces.some(w => w.cwd === directory && projects.some(p => p.id === w.projectID && p.directory === w.root));
         // Bound projected JSON below the worker-result byte budget; cursor advances only over this page.

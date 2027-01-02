@@ -602,3 +602,117 @@ it('limits receipt-only lookups to the requested session and denies an unrelated
     expect(lookup).toHaveBeenCalledWith('report', expect.any(Buffer));
     expect(all).not.toHaveBeenCalled();
 });
+
+it('recovers archived ordinary sessions.result scan window from cold.tasksForSession past the 6000-row window and after restart', async () => {
+    const f = observeTaskFixture('report', false);
+    const before = vi.fn<NonNullable<Transport['messagesBefore']>>(async (_session, cursor, limit) => {
+        const rows = f.messages.filter(row => row.seq < cursor).reverse();
+        return { messages: rows.slice(0, limit), hasMore: rows.length > limit };
+    });
+    f.transport.messagesBefore = before;
+    const prefix = '首部103字校验_' + '甲'.repeat(94);
+    expect(prefix.length).toBe(103);
+    const tail = '乙'.repeat(6578);
+    f.messages.push(
+        turn(251, 'original'),
+        { id: 'delta-1', seq: 252, localId: null, content: { role: 'session', content: { role: 'agent', turn: 'original', ev: { t: 'text', text: prefix } } } },
+        ...Array.from({ length: 3000 }, (_, i) => ({
+            id: `omit-${i}`, seq: 253 + i, localId: null, content: { role: 'session', content: { role: 'agent', turn: 'original', ev: { t: 'text', thinking: true, text: 't' } } },
+        })),
+        { id: 'delta-2', seq: 4149, localId: null, content: { role: 'session', content: { role: 'agent', turn: 'original', ev: { t: 'text', text: tail } } } },
+        turn(4151, 'original', 'completed'),
+    );
+    await f.worker.scheduler.tick();
+    expect(f.worker.queue.taskById(f.task.id)).toMatchObject({ state: 'completed', turnID: 'original', seq: 250, cursor: 4151 });
+
+    // Push 3650 rows after turn end (total > 6650 rows) so an unwindowed 6000-row scan reaches end (4151)
+    // and tail (4149) but misses start (251) and prefix (252, 103 chars).
+    for (let i = 0; i < 3650; i++) f.messages.push(turn(4152 + i, 'later-turn'));
+
+    // Hot hit stays on hot queue without touching cold archive.
+    const hotColdLookup = vi.spyOn(f.worker.queue as any, 'readColdTasksForSession');
+    const hotReply: any = await f.read({ method: 'sessions.result', sessionID: 'report', turnID: 'original', view: 'compact' });
+    expect(hotReply).toMatchObject({ ok: true, data: { ready: true, truncated: false, totalChars: 6683 } });
+    expect(hotColdLookup).not.toHaveBeenCalled();
+
+    // Offload the completed task to cold storage by completing >64 newer terminal tasks.
+    const auth = f.worker.queue.taskById(f.task.id)!.authorization;
+    for (let i = 0; i < 70; i++) {
+        const extra = f.worker.queue.enqueue({
+            requestID: `fill-${i}`, grantID: f.grant.id, workerID: f.registration.id, sessionID: 'other-session',
+            authorization: auth, text: 'fill', resources: [],
+        });
+        f.worker.queue.update(extra.id, t => {
+            t.dispatched = true;
+            t.state = 'completed';
+            t.finishedAt = Date.now() + i;
+            t.turnID = `fill-turn-${i}`;
+            t.seq = i + 1;
+            t.cursor = i + 2;
+        });
+    }
+    expect(f.worker.queue.hotTasks().some(t => t.id === f.task.id)).toBe(false);
+
+    // Ordinary grant (dotReceiptOnly unset) must recover the scan window via cold.tasksForSession.
+    expect(f.grant.dotReceiptOnly).toBeUndefined();
+    hotColdLookup.mockClear();
+    before.mockClear();
+    const coldReply: any = await f.read({ method: 'sessions.result', sessionID: 'report', turnID: 'original', view: 'compact' });
+    expect(hotColdLookup).toHaveBeenCalledWith('report', expect.any(Buffer));
+    expect(coldReply).toMatchObject({
+        ok: true,
+        data: { ready: true, truncated: false, totalChars: 6683, hasMoreChars: false, turnID: 'original' },
+    });
+    const joined = coldReply.data.messages.filter((m: any) => m.kind === 'text').map((m: any) => m.text).join('\n\n');
+    expect(joined).toBe(`${prefix}\n\n${tail}`);
+    expect(coldReply.data.messages[0]).toMatchObject({ kind: 'turn', seq: 251, state: 'running' });
+    expect(coldReply.data.messages.at(-1)).toMatchObject({ kind: 'turn', seq: 4151, state: 'completed' });
+    expect(before.mock.calls.length).toBeLessThanOrEqual(8);
+
+    // Survives Worker restart using the persisted encrypted cold archive.
+    const restarted = f.restart();
+    const afterRestart: any = await f.read({ method: 'sessions.result', sessionID: 'report', turnID: 'original', view: 'compact' }, restarted);
+    expect(afterRestart).toMatchObject({ ok: true, data: { ready: true, truncated: false, totalChars: 6683 } });
+    // Strict integrity still fails closed when turn-start is genuinely absent from Relay.
+    f.messages.shift();
+    const missingStart: any = await f.read({ method: 'sessions.result', sessionID: 'report', turnID: 'original', view: 'compact' }, restarted);
+    expect(missingStart).toMatchObject({ ok: true, data: { ready: true, truncated: true } });
+});
+
+it('rejects ambiguous, foreign-grant, foreign-worker, undispatched, or invalid-cursor cold tasks for sessions.result window recovery', async () => {
+    const cases: Array<{ name: string; mutate: (cold: any, base: any) => any[] }> = [
+        { name: 'duplicate', mutate: (_c, base) => [base, { ...base, id: 'dup-id', requestID: 'req-dup' }] },
+        { name: 'other grant', mutate: (_c, base) => [{ ...base, grantID: 'grant-other' }] },
+        { name: 'other worker', mutate: (_c, base) => [{ ...base, workerID: 'worker-other' }] },
+        { name: 'undispatched', mutate: (_c, base) => [{ ...base, dispatched: false }] },
+        { name: 'non-terminal', mutate: (_c, base) => [{ ...base, state: 'running' }] },
+        { name: 'invalid cursor', mutate: (_c, base) => [{ ...base, seq: 250, cursor: 250 }] },
+    ];
+    for (const entry of cases) {
+        const f = observeTaskFixture('report', false);
+        f.transport.messagesBefore = vi.fn<NonNullable<Transport['messagesBefore']>>(async (_session, cursor, limit) => {
+            const rows = f.messages.filter(row => row.seq < cursor).reverse();
+            return { messages: rows.slice(0, limit), hasMore: rows.length > limit };
+        });
+        f.messages.push(
+            turn(251, 'original'),
+            { id: 'd1', seq: 252, localId: null, content: { role: 'session', content: { role: 'agent', turn: 'original', ev: { t: 'text', text: 'PREFIX_103' } } } },
+            ...Array.from({ length: 3000 }, (_, i) => ({
+                id: `o-${i}`, seq: 253 + i, localId: null, content: { role: 'session', content: { role: 'agent', turn: 'original', ev: { t: 'text', thinking: true, text: 't' } } },
+            })),
+            { id: 'd2', seq: 4149, localId: null, content: { role: 'session', content: { role: 'agent', turn: 'original', ev: { t: 'text', text: 'TAIL_BODY' } } } },
+            turn(4151, 'original', 'completed'),
+        );
+        await f.worker.scheduler.tick();
+        const saved = { ...f.worker.queue.taskById(f.task.id)! };
+        // Remove from hot queue and push 3650 subsequent messages (total > 6650 rows)
+        // so an unpinned 6000-row scan reaches end (4151) with ready=true but misses start (251) and PREFIX_103 (252).
+        f.worker.queue.transaction(s => { s.tasks = []; });
+        for (let i = 0; i < 3650; i++) f.messages.push(turn(4152 + i, 'later-turn'));
+        vi.spyOn(f.worker.queue as any, 'readColdTasksForSession').mockReturnValue(entry.mutate(f.worker.queue, saved));
+        const reply: any = await f.read({ method: 'sessions.result', sessionID: 'report', turnID: 'original', view: 'compact' });
+        expect(reply, entry.name).toMatchObject({ ok: true, data: { ready: true, truncated: true } });
+        const joined = reply.data.messages.filter((m: any) => m.kind === 'text').map((m: any) => m.text).join('\n\n');
+        expect(joined, entry.name).not.toContain('PREFIX_103');
+    }
+});
