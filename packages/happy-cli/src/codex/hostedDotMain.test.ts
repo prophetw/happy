@@ -1371,7 +1371,8 @@ it('mounts the dedicated memory gateway on an existing thread without replacing 
         expect(instructions).toMatch(/data.receipt.stage.*retryable=false.*原会话运行不能证明本次送达.*不能从回执推断配置是否改变/);
         expect(instructions).toMatch(/首派用父请求号.*happy_send 用本次 callerRequestID.*happy_request_status.*happy_host_task_follow/);
         expect(instructions).toMatch(/自然语言分轮选择.*分组点名.*\/dispatch/);
-        expect(instructions).toMatch(/happy_host_project.*connectionID.*tool.*args.*原 projectID/);
+        expect(instructions).not.toContain('happy_host_project');
+        expect(instructions).toMatch(/历史任务.*原机器.*原目录.*happy_host_task_follow.*原 sessionID/);
         expect(instructions).toMatch(/已获用户授权.*绝对目录明确.*执行机无歧义.*已核对本轮派活模式和可用目录.*一次 happy_host_task.*稳定 requestID 和完整 firstMessage/);
         expect(instructions).toMatch(/机器名待解析.*happy_host_machines.*happy_host_task_options.*automaticDispatch.*fixedAgent.*两类都缺.*实时校验授权和配置.*禁止试派探权/);
         expect(instructions).not.toContain('用 happy_host_machines 确认机器和快捷路径，happy_host_task_options 查执行器');
@@ -2295,7 +2296,7 @@ it('forwards mandate wakeup events as task-result turns without status-notice su
             developerInstructions: expect.stringMatching(/按目标一次授权[\s\S]*省略 budget.*不得复活.*发送未决[\s\S]*自主排障.*交互桌面.*重连原通道.*核实目标窗口.*不空转/),
         }));
         expect(h.start).toHaveBeenCalledWith(expect.objectContaining({
-            developerInstructions: expect.stringMatching(/普通非授权后台结果作为宿主只读事件回来[\s\S]*outputImages[\s\S]*sessions\/<sessionID>\/attachments\/<uuid>\.enc[\s\S]*无需图床[\s\S]*dot_mandate_start[\s\S]*分别用各自 mandateId[\s\S]*等待依赖保持 active[\s\S]*dot_host_mandate_finish.*evidenceTaskId/),
+            developerInstructions: expect.stringMatching(/普通非授权后台结果作为宿主只读事件回来[\s\S]*outputImages[\s\S]*sessions\/<sessionID>\/attachments\/<uuid>\.enc[\s\S]*无需图床[\s\S]*dot_host_mandate_start[\s\S]*分别用各自 mandateId[\s\S]*等待依赖保持 active[\s\S]*dot_host_mandate_finish.*evidenceTaskId/),
         }));
     } finally { await f.stop(); }
 });
