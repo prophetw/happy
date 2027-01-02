@@ -71,6 +71,27 @@ export type ResumeAvailability = {
 };
 
 const WAKEABLE_FLAVORS = new Set(['claude', 'codex', 'agy', 'codebuddy', 'gemini', 'openclaw']);
+const RPC_METHOD_UNAVAILABLE_PATTERN = /\b(?:RPC method not available|Method not found)\b/i;
+
+export function formatResumeSessionErrorMessage(
+    errorMessage: string | undefined,
+    machine: Machine | null | undefined,
+): string {
+    const raw = (errorMessage ?? '').trim();
+    if (!raw) {
+        return t('sessionInfo.resumeSessionFailed');
+    }
+    if (!RPC_METHOD_UNAVAILABLE_PATTERN.test(raw)) {
+        return raw;
+    }
+    if (!machine) {
+        return t('sessionInfo.resumeSessionSameMachineOnly');
+    }
+    if (!isMachineOnline(machine)) {
+        return t('sessionInfo.resumeSessionMachineOffline');
+    }
+    return t('sessionInfo.resumeSessionRpcUnavailable');
+}
 
 export function getResumeAvailability(
     session: Session,
@@ -314,8 +335,10 @@ export function useSessionQuickActions(
                 }
                 case 'requestToApproveDirectoryCreation':
                     throw new HappyError(t('sessionInfo.resumeSessionUnexpectedDirectoryPrompt'), false);
-                case 'error':
-                    throw new HappyError(result.errorMessage, false);
+                case 'error': {
+                    const latestMachine = storage.getState().machines[machineId];
+                    throw new HappyError(formatResumeSessionErrorMessage(result.errorMessage, latestMachine), false);
+                }
             }
         } finally {
             sessionSleepOperationStore.getState().setInFlight(session.id, null);

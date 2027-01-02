@@ -11,6 +11,7 @@ const actionMocks = vi.hoisted(() => ({
     machineBash: vi.fn(),
     markArchiving: vi.fn(), unmarkArchiving: vi.fn(), sessionArchive: vi.fn(), sessionKill: vi.fn(), sessionSleep: vi.fn(),
     machineManualSleepSession: vi.fn(),
+    machineResumeSession: vi.fn(),
     sessionUpdateManualSleepMetadata: vi.fn(),
     sessionDeactivateOnly: vi.fn(),
     modalConfirm: vi.fn(),
@@ -92,7 +93,7 @@ vi.mock('@/sync/storage', () => ({
 vi.mock('@/sync/ops', () => ({
     machineBash: actionMocks.machineBash,
     machineManualSleepSession: actionMocks.machineManualSleepSession,
-    machineResumeSession: vi.fn(),
+    machineResumeSession: actionMocks.machineResumeSession,
     sessionArchive: actionMocks.sessionArchive,
     sessionDeactivateOnly: actionMocks.sessionDeactivateOnly,
     sessionKill: actionMocks.sessionKill,
@@ -106,10 +107,13 @@ vi.mock('@/sync/sync', () => ({
     sync: { refreshSessions: vi.fn() },
 }));
 
-vi.mock('@/sync/agentDefaults', () => ({
-    resolveMessageModeMeta: () => ({}),
-    CLI_VERSION_WITH_AUTO: '1.2.1-beta.2',
-}));
+vi.mock('@/sync/agentDefaults', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('@/sync/agentDefaults')>();
+    return {
+        ...actual,
+        CLI_VERSION_WITH_AUTO: '1.2.1-beta.2',
+    };
+});
 
 vi.mock('@/hooks/useHappyAction', () => ({
     useHappyAction: (fn: () => Promise<void>) => {
@@ -145,8 +149,11 @@ vi.mock('@/utils/sessionFork', () => ({
     getSessionForkSource: () => null,
 }));
 
-import { getResumeAvailability, useSessionQuickActions } from './useSessionQuickActions';
+import { formatResumeSessionErrorMessage, getResumeAvailability, useSessionQuickActions } from './useSessionQuickActions';
 import type { Machine, Session } from '@/sync/storageTypes';
+import { zhHans } from '@/text/translations/zh-Hans';
+import { zhHant } from '@/text/translations/zh-Hant';
+import { en } from '@/text/translations/en';
 
 function createMockSession(metadata: Partial<NonNullable<Session['metadata']>> = {}): Session {
     return {
@@ -180,6 +187,7 @@ beforeEach(() => {
     actionMocks.machineBash.mockReset();
     actionMocks.sessionSleep.mockReset();
     actionMocks.machineManualSleepSession.mockReset();
+    actionMocks.machineResumeSession.mockReset();
     actionMocks.sessionUpdateManualSleepMetadata.mockReset();
     actionMocks.sessionDeactivateOnly.mockReset();
     actionMocks.modalConfirm.mockReset();
@@ -421,5 +429,68 @@ describe('Testloop Dots lifecycle guards', () => {
         expect(actionMocks.sessionKill).not.toHaveBeenCalled();
         expect(actionMocks.sessionSleep).not.toHaveBeenCalled();
         expect(actionMocks.sessionArchive).not.toHaveBeenCalled();
+    });
+});
+
+describe('formatResumeSessionErrorMessage & wake RPC error handling', () => {
+    it('maps RPC method not available according to determinable machine state without fabricating unbind', () => {
+        expect(formatResumeSessionErrorMessage('RPC method not available', createMockMachine(true)))
+            .toBe('sessionInfo.resumeSessionRpcUnavailable');
+        expect(formatResumeSessionErrorMessage('Method not found', createMockMachine(true)))
+            .toBe('sessionInfo.resumeSessionRpcUnavailable');
+        expect(formatResumeSessionErrorMessage('RPC method not available', createMockMachine(false)))
+            .toBe('sessionInfo.resumeSessionMachineOffline');
+        expect(formatResumeSessionErrorMessage('RPC method not available', null))
+            .toBe('sessionInfo.resumeSessionSameMachineOnly');
+        expect(formatResumeSessionErrorMessage('', createMockMachine(true)))
+            .toBe('sessionInfo.resumeSessionFailed');
+        // Real daemon errors must pass through untouched.
+        expect(formatResumeSessionErrorMessage('Legacy sessions can only be resumed while tracked.', createMockMachine(true)))
+            .toBe('Legacy sessions can only be resumed while tracked.');
+    });
+
+    it('surfaces localized actionable prompt on explicit wake RPC method not available without auto-retry', async () => {
+        const machine = createMockMachine(true);
+        actionMocks.machines = { [machine.id]: machine };
+        const sleepingSession = createMockSession({
+            flavor: 'codex',
+            codexThreadId: 'thread-unbound-1',
+            lifecycleState: 'sleeping',
+            path: '/projects/default',
+        });
+        actionMocks.sessions = { [sleepingSession.id]: sleepingSession };
+        actionMocks.machineResumeSession.mockResolvedValueOnce({
+            type: 'error',
+            errorMessage: 'RPC method not available',
+        });
+
+        useSessionQuickActions(sleepingSession);
+        await expect(actionMocks.handlers[0]()).rejects.toThrow('sessionInfo.resumeSessionRpcUnavailable');
+        expect(actionMocks.machineResumeSession).toHaveBeenCalledTimes(1);
+
+        // If machine flipped offline while RPC was waiting, use the offline message instead.
+        actionMocks.handlers.length = 0;
+        actionMocks.machineResumeSession.mockReset();
+        actionMocks.machineResumeSession.mockImplementationOnce(async () => {
+            actionMocks.machines[machine.id] = createMockMachine(false);
+            return { type: 'error', errorMessage: 'RPC method not available' };
+        });
+        useSessionQuickActions(sleepingSession);
+        await expect(actionMocks.handlers[0]()).rejects.toThrow('sessionInfo.resumeSessionMachineOffline');
+        expect(actionMocks.machineResumeSession).toHaveBeenCalledTimes(1);
+    });
+
+    it('provides natural localized wake-unavailable copy in zh-Hans, zh-Hant, and en without raw RPC jargon', () => {
+        for (const loc of [zhHans, zhHant, en]) {
+            expect(loc.sessionInfo.resumeSessionRpcUnavailable).not.toMatch(/RPC method not available/i);
+            expect(loc.sessionInfo.resumeSessionRpcUnavailable.trim().length).toBeGreaterThan(20);
+            expect(loc.sessionInfo.resumeSessionFailed.trim().length).toBeGreaterThan(5);
+        }
+        // zh-Hans/zh-Hant must not claim unbind as a confirmed fact (uses conditional "可能")
+        expect(zhHans.sessionInfo.resumeSessionRpcUnavailable).toContain('可能');
+        expect(zhHans.sessionInfo.resumeSessionRpcUnavailable).toContain('守护进程');
+        expect(zhHans.sessionInfo.resumeSessionMachineOffline).toContain('离线');
+        expect(zhHant.sessionInfo.resumeSessionRpcUnavailable).toContain('可能');
+        expect(zhHant.sessionInfo.resumeSessionMachineOffline).toContain('離線');
     });
 });

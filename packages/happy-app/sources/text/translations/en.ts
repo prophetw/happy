@@ -518,6 +518,8 @@ export const en: TranslationStructure = {
         resumeSessionMissingMachine: 'This session is missing its machine metadata, so it cannot be resumed.',
         resumeSessionMissingBackendId: 'This session does not have a resumable Claude or Codex identifier.',
         resumeSessionUnexpectedDirectoryPrompt: 'Resume cannot create directories. Start the session manually from its original path.',
+        resumeSessionRpcUnavailable: 'Unable to wake this session right now: the host did not respond to the wake request (it may be stopped, offline, unbound, or not support session wake). Check the Happy daemon or Worker on the original machine, reconnect if needed, or start a new session on an available machine.',
+        resumeSessionFailed: 'Failed to wake this session. Please check the host connection and try again.',
         killSessionSubtitle: 'Immediately terminate the session',
         archiveSessionSubtitle: 'Archive this session and stop it',
         metadata: 'Metadata',
